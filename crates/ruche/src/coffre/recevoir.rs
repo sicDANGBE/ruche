@@ -128,7 +128,7 @@ pub(super) fn servir(
     });
     let droit = match tenu.but {
         But::Copier | But::Menage => Droit::Copier,
-        But::Lire => Droit::Lire,
+        But::Lire | But::Essayer => Droit::Lire,
         But::Avant(t) => Droit::Avant(UNIX_EPOCH + Duration::from_secs(t)),
     };
     let dire = voix.clone();
@@ -374,8 +374,8 @@ impl Coffre {
         admise: &mut bool,
     ) -> Result<Recu, Echec> {
         let _en_cours = self.entrer().await?;
-        // Un ménage coupé reprendra.
-        let _occupe = (q.but != But::Menage).then(|| self.occuper());
+        // Un ménage ou un essai coupé reprendra.
+        let _occupe = (!matches!(q.but, But::Menage | But::Essayer)).then(|| self.occuper());
         let place = self.confirme(&q.disque)?;
         let d = &place.0;
         let ecrit = matches!(q.but, But::Copier | But::Menage);

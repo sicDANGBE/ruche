@@ -567,6 +567,13 @@ struct Controle {
     somme: ring::digest::Context,
     /// Début de la ligne en cours, tant qu'on ne sait pas s'il faut la compter.
     debut: Vec<u8>,
+    lieu: Lieu,
+    /// Fin de la ligne en cours, si c'est un `COPY`.
+    fin: Option<Vec<u8>>,
+    /// Écrit par `mysqldump` : aucune de ses données ne commence une ligne.
+    mysql: bool,
+    /// Le mot au hasard de `pg_dump`.
+    mot: Vec<u8>,
     etat: Ligne,
     vu: Mesure,
     /// Empreinte de la ligne en cours, si elle est commencée.
@@ -579,24 +586,38 @@ enum Ligne {
     Passee,
 }
 
-/// `pg_dump` y met un mot au hasard, `mysqldump` la date ; et tous deux leur version, qui
-/// change avec l'image.
-const CHANGENT: [&[u8]; 8] = [
-    b"\\restrict ",
-    b"\\unrestrict ",
-    b"-- Dump completed on ",
+/// Où en est la lecture d'un export.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lieu {
+    /// Avant la première instruction : des commentaires.
+    Entete,
+    Corps,
+    /// Les lignes d'un `COPY … FROM stdin;`.
+    Donnees,
+}
+
+/// La version de l'outil et du serveur, dans l'en-tête : elle change avec l'image.
+const VERSIONS: [&[u8]; 3] = [
     b"-- Dumped from database version ",
     b"-- Dumped by pg_dump version ",
-    b"-- MySQL dump ",
-    b"-- MariaDB dump ",
     b"-- Server version",
 ];
+/// De même, et cela dit qui a écrit l'export.
+const MYSQL: [&[u8]; 2] = [b"-- MySQL dump ", b"-- MariaDB dump "];
+/// Fin d'une ligne qui ouvre des données.
+const COPY: &[u8] = b" FROM stdin;\n";
+/// Assez du début d'une ligne pour la reconnaître.
+const DEBUT: usize = 128;
 
 impl Controle {
     fn new() -> Self {
         Controle {
             somme: ring::digest::Context::new(&ring::digest::SHA256),
             debut: vec![],
+            lieu: Lieu::Entete,
+            fin: None,
+            mysql: false,
+            mot: vec![],
             etat: Ligne::Debut,
             vu: Mesure::default(),
             ligne: None,
@@ -606,20 +627,13 @@ impl Controle {
     fn lire(&mut self, mut octets: &[u8]) {
         while !octets.is_empty() {
             if let Ligne::Debut = self.etat {
-                let Some((o, suite)) = octets.split_first() else {
-                    return;
-                };
+                let voulu = octets.len().min(DEBUT - self.debut.len());
+                let fin = octets[..voulu].iter().position(|o| *o == b'\n');
+                let (debut, suite) = octets.split_at(fin.map_or(voulu, |f| f + 1));
+                self.debut.extend_from_slice(debut);
                 octets = suite;
-                self.debut.push(*o);
-                if CHANGENT.contains(&&self.debut[..]) {
-                    self.debut.clear();
-                    self.etat = Ligne::Passee;
-                } else if !CHANGENT.iter().any(|c| c.starts_with(&self.debut)) {
-                    let debut = std::mem::take(&mut self.debut);
-                    self.compter(&debut);
-                    if *o != b'\n' {
-                        self.etat = Ligne::Comptee;
-                    }
+                if fin.is_some() || self.debut.len() == DEBUT {
+                    self.commencer(fin.is_some());
                 }
                 continue;
             }
@@ -635,8 +649,68 @@ impl Controle {
         }
     }
 
+    /// Le début d'une ligne est là, ou toute la ligne.
+    fn commencer(&mut self, entiere: bool) {
+        let debut = std::mem::take(&mut self.debut);
+        let passee = self.passer(&debut);
+        if !passee {
+            self.compter(&debut);
+        }
+        self.etat = match (entiere, passee) {
+            (true, _) => Ligne::Debut,
+            (false, true) => Ligne::Passee,
+            (false, false) => Ligne::Comptee,
+        };
+    }
+
+    /// Vrai si la ligne change sans que la base change : `pg_dump` y met un mot au hasard,
+    /// `mysqldump` la date, et tous deux leur version. Jamais une donnée.
+    fn passer(&mut self, ligne: &[u8]) -> bool {
+        let est = |debuts: &[&[u8]]| debuts.iter().any(|d| ligne.starts_with(d));
+        if self.lieu == Lieu::Donnees {
+            if ligne == b"\\.\n" {
+                self.lieu = Lieu::Corps;
+            }
+            return false;
+        }
+        if let Some(mot) = ligne.strip_prefix(b"\\unrestrict ") {
+            return !self.mot.is_empty() && mot.trim_ascii() == self.mot;
+        }
+        if self.mysql && ligne.starts_with(b"-- Dump completed on ") {
+            return true;
+        }
+        if self.lieu == Lieu::Entete {
+            if let Some(mot) = ligne.strip_prefix(b"\\restrict ") {
+                self.mot = mot.trim_ascii().to_vec();
+                return true;
+            }
+            if est(&MYSQL) {
+                self.mysql = true;
+                return true;
+            }
+            if est(&VERSIONS) {
+                return true;
+            }
+        }
+        if ligne.starts_with(b"\\connect ") {
+            // `pg_dumpall` : l'en-tête d'une autre base suit.
+            self.lieu = Lieu::Entete;
+        } else if ligne != b"\n" && !est(&[b"--", b"/*"]) {
+            self.lieu = Lieu::Corps;
+        }
+        self.fin = (!self.mysql && ligne.starts_with(b"COPY ")).then(Vec::new);
+        false
+    }
+
     /// Un morceau d'une seule ligne, sa fin comprise si elle y est.
     fn compter(&mut self, morceau: &[u8]) {
+        if let Some(fin) = &mut self.fin {
+            fin.extend_from_slice(&morceau[morceau.len().saturating_sub(COPY.len())..]);
+            if fin.ends_with(COPY) {
+                self.lieu = Lieu::Donnees;
+            }
+            fin.drain(..fin.len().saturating_sub(COPY.len()));
+        }
         self.somme.update(morceau);
         self.vu.octets += morceau.len() as u64;
         self.ligne.get_or_insert_default().write(morceau);
@@ -646,6 +720,7 @@ impl Controle {
     }
 
     fn finir_ligne(&mut self) {
+        self.fin = None;
         if let Some(l) = self.ligne.take() {
             self.vu.lignes += 1;
             self.vu.melange = self.vu.melange.wrapping_add(l.finish());
@@ -653,9 +728,8 @@ impl Controle {
     }
 
     fn finir(mut self) -> Mesure {
-        let debut = std::mem::take(&mut self.debut);
-        if !debut.is_empty() {
-            self.compter(&debut);
+        if !self.debut.is_empty() {
+            self.commencer(false);
         }
         self.finir_ligne();
         Mesure {
@@ -680,8 +754,11 @@ pub(super) enum Recontrole {
     Sans,
     /// Il n'a pas pu être fait.
     Rate(Echec),
-    /// `change` : deux exports de suite de la même base ne sont pas identiques non plus.
-    Fait { apres: Mesure, change: bool },
+    /// `encore` : un second export de la même base, s'il a servi à voir ce qui change seul.
+    Fait {
+        apres: Mesure,
+        encore: Option<Mesure>,
+    },
 }
 
 /// Une liste bornée, et le nombre de ce qui n'y est pas.
@@ -1077,13 +1154,18 @@ impl Coffre {
             },
         };
         let appel = self.menages.ecarter(d.name.as_str()).await;
-        // Une suite dure des heures : elle n'attend qu'une autre suite.
+        // Une suite ou un essai dure des heures : personne d'autre n'attend sa fin.
         let quoi = match usage {
             Usage::Suivre => "suite",
+            Usage::Essayer => "essai",
             _ => "lecture",
         };
         let tour = self.file(&format!("{quoi} {}", d.name)).lock_owned().await;
-        let but = depuis.avant.map_or(But::Lire, But::Avant);
+        let but = match (depuis.avant, usage) {
+            (Some(t), _) => But::Avant(t),
+            (None, Usage::Essayer) => But::Essayer,
+            (None, _) => But::Lire,
+        };
         let porte = match (&depuis.depot, &source.dossier) {
             // Son dossier est sur cette machine.
             (Ou::Serveur(_), Endroit::Dossier(_)) => None,
@@ -1519,7 +1601,7 @@ impl Coffre {
         };
         coupure.sous(attendre).await?;
         let reserve = self
-            .assez_de_place(s, &choisie.copie, export, &volumes, &mut alertes)
+            .assez_de_place(s, &choisie.copie, export, &volumes, 0, &mut alertes)
             .await?;
         let neufs = Lieux::new(&racine, &service).neufs();
         let tot = s.sauvegarde.as_ref().map(|r| r.demarrer_apres.clone());
@@ -1630,13 +1712,15 @@ impl Coffre {
     }
 
     /// Dit avant de commencer s'il n'y aura pas assez de place, et la réserve. Une
-    /// taille seulement annoncée ne refuse rien : le quota et le disque trancheront.
+    /// taille seulement annoncée ne refuse rien : le quota et le disque trancheront. `garder` :
+    /// à laisser libre en plus.
     pub(super) async fn assez_de_place(
         &self,
         s: &ServiceSpec,
         copie: &Instantane,
         export: bool,
         volumes: &[String],
+        garder: u64,
         alertes: &mut Vec<String>,
     ) -> Result<Option<Reserve>, Echec> {
         // La taille d'un export ne dit pas celle de la base : elle prendra à peu
@@ -1671,7 +1755,8 @@ impl Coffre {
                 ))?;
             }
         }
-        let voulu = taille.saturating_add(taille / 20).saturating_add(MARGE);
+        let marge = MARGE.saturating_add(garder);
+        let voulu = taille.saturating_add(taille / 20).saturating_add(marge);
         let service = format!("{}/{}", s.namespace, s.name);
         let libre = || Ok(self.hote.libre()?.saturating_sub(self.a_venir()));
         let (libre, reserve) = self.reprises.reserver(&service, voulu, libre)?;
@@ -1732,14 +1817,14 @@ impl Coffre {
 
     /// Recharge un export dans une instance à part, puis l'exporte à nouveau pour
     /// comparer. C'est aussi ce que fait l'essai de chaque semaine ([`super::essai`]) :
-    /// `chercher` y exporte une fois de plus une base différente, pour savoir si son export
-    /// change à chaque fois.
+    /// `essai` y exporte une fois de plus une base différente, pour savoir ce qui y change
+    /// à chaque fois.
     pub(super) async fn recharger(
         &self,
         s: &ServiceSpec,
         c: &Choisie,
         vers: &Neufs,
-        chercher: bool,
+        essai: bool,
         poste: &Poste,
         coupure: &mut Coupure,
     ) -> Result<Rechargee, Echec> {
@@ -1755,7 +1840,8 @@ impl Coffre {
         let banc = coupure.sous(self.hote.a_part(s, neufs)).await?;
 
         let (lecture, ecriture) = tube()?;
-        let ouvert = self.relire(&c.depuis, Usage::Lire, vec![], Some(ecriture));
+        let usage = if essai { Usage::Essayer } else { Usage::Lire };
+        let ouvert = self.relire(&c.depuis, usage, vec![], Some(ecriture));
         let mut enfant = coupure.sous(ouvert).await?;
         let rate = |e: String| Echec::new("R1729", format!("`[load]` : {e}"));
         let (mut entree, mut fin) = banc.charger(load).map_err(rate)?;
@@ -1828,19 +1914,20 @@ impl Coffre {
                 match coupure.sous(exporter(&*banc, export)).await {
                     Ok(apres) if apres.pareille(&avant) => {
                         poste.avis("contrôle : contenu identique à la copie").await;
-                        let change = false;
-                        Recontrole::Fait { apres, change }
+                        let encore = None;
+                        Recontrole::Fait { apres, encore }
                     }
                     Ok(apres) => {
-                        let encore = Instant::now();
-                        let change = chercher
-                            && match coupure.sous(exporter(&*banc, export)).await {
-                                Ok(encore) => !encore.pareille(&apres),
+                        let depart = Instant::now();
+                        let mut encore = None;
+                        if essai {
+                            encore = match coupure.sous(exporter(&*banc, export)).await {
                                 Err(e) if coupee(&e) => return Err(e),
-                                Err(_) => false,
+                                r => r.ok(),
                             };
-                        en_plus = encore.elapsed();
-                        Recontrole::Fait { apres, change }
+                        }
+                        en_plus = depart.elapsed();
+                        Recontrole::Fait { apres, encore }
                     }
                     Err(e) if coupee(&e) => return Err(e),
                     Err(e) => Recontrole::Rate(e),
@@ -2767,8 +2854,8 @@ mod tests {
             t.as_bytes().chunks(pas).for_each(|b| c.lire(b));
             c.finir()
         };
-        let a = "\\restrict abc\nSET x;\n\nCOPY t;\n1\t\\N\n\\.\n\\unrestrict abc\n-- Dump completed on 1\nfin";
-        let b = a.replace("abc", "zyx").replace("on 1", "on 22");
+        let a = "\\restrict abc\nSET x;\n\nCOPY t;\n1\t\\N\n\\.\n\\unrestrict abc\nfin";
+        let b = a.replace("abc", "zyx");
         let voulu = de("SET x;\n\nCOPY t;\n1\t\\N\n\\.\nfin", 1);
         for pas in [1, 3, 7, 1000] {
             assert_eq!(de(a, pas), voulu, "{pas}");
@@ -2784,6 +2871,40 @@ mod tests {
             de("x\n", 1)
         );
         assert_eq!((voulu.lignes, voulu.octets), (6, 27));
+    }
+
+    /// Hors de l'en-tête, une ligne qui ressemble à une version est une donnée.
+    #[test]
+    fn version_lines_are_skipped_only_in_headers() {
+        let de = |t: &str| {
+            let mut c = Controle::new();
+            t.as_bytes().chunks(3).for_each(|b| c.lire(b));
+            c.finir()
+        };
+        let meme = |t: &str, de_: &str, vers: &str| {
+            assert!(t.contains(de_));
+            de(t) == de(&t.replace(de_, vers))
+        };
+        let pg = "--\n-- PostgreSQL database dump\n--\n\n\\restrict abc\n\n-- Dumped from database version 17.1\n-- Dumped by pg_dump version 17.1\n\nSET x = 0;\n\nCOPY public.notes (texte) FROM stdin;\n-- Server version A\n-- Dumped by pg_dump version B\n-- Dump completed on C\n\\restrict D\n\\unrestrict E\n\\.\n\n\\unrestrict abc\n\n";
+        assert!(meme(pg, "17.1", "17.2") && meme(pg, "abc", "xyz"));
+        for perdue in [
+            "version A",
+            "version B",
+            "on C",
+            "restrict D",
+            "unrestrict E",
+        ] {
+            assert!(!meme(pg, perdue, "perdue"), "{perdue}");
+        }
+        // Une ligne à elle seule aussi.
+        assert!(!meme(pg, "-- Server version A\n", ""));
+        // `pg_dumpall` : un en-tête par base.
+        let tous = format!("{pg}\\connect b\n\n{}", pg.replace("17.1", "17.9"));
+        assert!(meme(&tous, "17.9", "18.0") && !meme(&tous, "on C", "on F"));
+
+        let my = "/*M!999999\\- enable the sandbox mode */ \n-- MariaDB dump 10.19  Distrib 11.4.2\n--\n-- Host: localhost    Database: b\n-- ------------------------------------------------------\n-- Server version\t11.4.2-MariaDB\n\n/*!40101 SET NAMES utf8mb4 */;\nINSERT INTO `t` VALUES (1);\n-- Server version 5\n\n-- Dump completed on 2026-12-28  3:01:02\n";
+        assert!(meme(my, "11.4.2", "11.4.3") && meme(my, "3:01:02", "4:05:06"));
+        assert!(!meme(my, "version 5", "version 6"));
     }
 
     /// Les mêmes lignes dans un autre ordre : pas le même export, mais la même base.

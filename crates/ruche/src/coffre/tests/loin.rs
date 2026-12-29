@@ -15,7 +15,8 @@ use tokio::io::{
 
 use super::super::loin::{Accueil, Receveur, Route};
 use super::super::rendre;
-use super::restaurer::{accepter, demande, suite};
+use super::horaire::NUIT;
+use super::restaurer::{accepter, base_de, demande, suite};
 use super::*;
 
 const VERS: &str = "[sauvegarde]\nvers = [\"loin\"]\n";
@@ -821,4 +822,26 @@ async fn burst_of_visits_starts_one_process() {
     }
     assert_eq!((ouvertes, refusees), (1, 19));
     assert_eq!(d.b.coffre.visites.lances(), 1);
+}
+
+/// Une base se recharge ici depuis le disque de l'autre : là-bas, rien n'est retenu.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trial_does_not_hold_the_other_machine() {
+    let d = Deux::new().await;
+    let f = ["dedans", "va"].map(|n| d.a.env.dir.path().join(n));
+    let load = format!(
+        "touch {}; while ! test -e {}; do sleep 0.05; done; cat > base",
+        f[0].display(),
+        f[1].display()
+    );
+    let gros: String = hasard(3_000_000).iter().map(|o| format!("{o}\n")).collect();
+    base_de(&d.a, &load, "loin", &gros).await;
+    let (r, ()) = tokio::join!(d.a.mise(NUIT), async {
+        attendre(|| f[0].exists()).await;
+        let occupe = d.b.coffre.occupation();
+        let retenu = d.b.coffre.empechement(0);
+        std::fs::write(&f[1], "").unwrap();
+        assert_eq!((occupe, retenu), (None, None));
+    });
+    assert_eq!(r.resultat, super::super::essai::Resultat::Identique);
 }

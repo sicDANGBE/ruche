@@ -133,6 +133,8 @@ fn essai(e: &Value) -> String {
         "identique" => format!("{bon}, contenu identique"),
         "different" if e["mauvais"] == true => format!("⚠ {quand}, contenu différent"),
         "different" => format!("{bon}, rechargée"),
+        // Ni bonne, ni mauvaise : pas de signe qui rassure.
+        "incomparable" => format!("{quand}, rechargée, contenu non comparable"),
         "echec" => format!("✗ {quand}, échec"),
         "fichiers" if e["mauvais"] == true => format!("⚠ {quand}, fichiers abîmés"),
         "fichiers" => format!("{bon}, {}", part(e)),
@@ -632,6 +634,9 @@ fn essaye(v: &Value) -> (String, bool) {
     let bon = v["mauvais"] == false;
     let texte = match (text(&v["resultat"]), bon) {
         ("identique", _) => format!("✓ {service} : {quoi} rechargée, contenu identique ; {mesure}"),
+        ("incomparable", _) => format!(
+            "↳ {service} : {quoi} rechargée, contenu non comparable ; {mesure}\n  ↳ {raison}"
+        ),
         ("different", true) => format!("✓ {service} : {quoi} rechargée ; {mesure}\n  ↳ {raison}"),
         ("different", false) => {
             format!("⚠ {service} : {quoi} rechargée, contenu différent ; {mesure}\n  ↳ {raison}")
@@ -980,6 +985,12 @@ mod tests {
             t.contains("✓") && t.ends_with("rechargée\n  ↳ essai : 3 lignes"),
             "{t}"
         );
+        let t = ligne(vu("incomparable", false));
+        assert!(
+            !t.contains('✓')
+                && t.ends_with(", rechargée, contenu non comparable\n  ↳ essai : 3 lignes"),
+            "{t}"
+        );
         assert!(ligne(vu("echec", true)).ends_with("échec"));
         let fichiers = |mauvais: bool, a: i64| {
             json!({ "resultat": "fichiers", "a": a, "octets": 7u64 << 30,
@@ -1046,6 +1057,7 @@ mod tests {
         assert_eq!((t, bon), (voulu, true));
         for (r, mauvais, signe, voulu) in [
             ("different", false, "✓", true),
+            ("incomparable", false, "↳", true),
             ("different", true, "⚠", false),
             ("echec", true, "✗", false),
             ("reporte", false, "↳", false),

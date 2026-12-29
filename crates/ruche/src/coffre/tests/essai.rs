@@ -1,26 +1,27 @@
 //! Essais de restauration, sur des dossiers ordinaires. Les vraies instances :
 //! `tests/coffre_vm.rs`.
 
-use ruche_api::Trail;
+use ruche_api::{Trail, TrailError};
+use ruche_audit::AuditEntry;
 use ruche_debug::trame::Trame;
 use tokio::task::JoinHandle;
 
 use super::super::essai::{Essai as Mise, Resultat};
 use super::horaire::{Fausse, JOUR, NUIT};
-use super::restaurer::{abimer, base, demande, suite};
+use super::restaurer::{abimer, base, base_de, base_vers, demande, suite};
 use super::*;
 
 const SEMAINE: i64 = 7 * JOUR;
 const FIDELE: &str = "sed 's/restrict a/restrict b/' > base";
 
 impl Essais {
-    async fn mise(&self, a: i64) -> Mise {
+    pub(super) async fn mise(&self, a: i64) -> Mise {
         let k = cle_de("base");
         self.coffre.essayer_base(&k, None, a).await.unwrap()
     }
 
     /// Codes et titres de ce qui ne va pas dans les essais.
-    fn mauvais(&self) -> Vec<Value> {
+    pub(super) fn mauvais(&self) -> Vec<Value> {
         let p = self.coffre.problemes().into_iter();
         let codes = ["R1687", "W1688", "W1689"];
         p.filter(|p| codes.contains(&p["code"].as_str().unwrap()))
@@ -65,17 +66,55 @@ impl Essais {
         f
     }
 
-    fn suivre_essais(&self, h: &Arc<Fausse>) -> JoinHandle<()> {
-        let (coffre, h, audit) = (self.coffre.clone(), h.clone(), self.audit.clone());
-        tokio::spawn(async move { coffre.suivre_les_essais(&*h, &*audit).await })
+    pub(super) fn suivre_essais(&self, h: &Arc<Fausse>) -> JoinHandle<()> {
+        suivre(&self.coffre, h, self.audit.clone())
     }
 
-    fn lances(&self) -> usize {
+    /// Le calendrier est parti : rend la date du premier essai.
+    pub(super) async fn premier_moment(&self, service: &str) -> i64 {
+        let cle = format!("coffre/essai/{service}");
+        attendre(|| self.local.lire(&cle).unwrap().is_some()).await;
+        let moment = self.montre(service)["prochain"].as_i64();
+        // Celui de l'horloge du test, et non de la machine : au même moment de la semaine.
+        NUIT + (moment.unwrap() - NUIT).rem_euclid(SEMAINE)
+    }
+
+    /// Un essai du calendrier, réussi ou non : dit, et rien ne repart avant une heure.
+    pub(super) async fn une_fois(&self, service: &str, audit: Arc<dyn Trail>) -> Value {
+        let h = Fausse::new(NUIT);
+        let boucle = suivre(&self.coffre, &h, audit);
+        let moment = self.premier_moment(service).await;
+        h.passe(moment);
+        let vu = || {
+            let v = self.montre(service);
+            v["reporte"].is_string() || v["resultat"] != "jamais"
+        };
+        attendre(vu).await;
+        let faits = (self.lances(), self.inscrits());
+        assert!(faits.0 <= 1 && faits.1 <= 1, "{faits:?}");
+        h.passe(moment + 3599);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!((self.lances(), self.inscrits()), faits);
+        boucle.abort();
+        self.montre(service)
+    }
+
+    /// Disques essayés, du plus ancien au plus récent, d'après ce qui est gardé.
+    fn essayes(&self) -> Vec<String> {
+        let garde = self.local.lire("coffre/essai/m/base").unwrap().unwrap();
+        let garde: Value = serde_json::from_slice(&garde).unwrap();
+        let essais = garde["essais"].as_array().unwrap().iter();
+        essais
+            .map(|e| e["disque"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    pub(super) fn lances(&self) -> usize {
         self.hote.a_part.load(SeqCst)
     }
 
     /// Essais automatiques inscrits dans l'audit.
-    fn inscrits(&self) -> usize {
+    pub(super) fn inscrits(&self) -> usize {
         let mut n = 0;
         let mut noter = |e: ruche_audit::LoggedEntry| {
             n += usize::from(e.action == "sauvegarde-essayer" && e.actor == "ruche");
@@ -85,7 +124,32 @@ impl Essais {
     }
 }
 
-fn reporte(e: &Mise) -> &str {
+fn suivre(coffre: &Arc<Coffre>, h: &Arc<Fausse>, audit: Arc<dyn Trail>) -> JoinHandle<()> {
+    let (coffre, h) = (coffre.clone(), h.clone());
+    tokio::spawn(async move { coffre.suivre_les_essais(&*h, &*audit).await })
+}
+
+/// Un journal d'audit où rien ne s'écrit.
+#[derive(Default)]
+struct Refuse(AtomicUsize);
+
+impl Trail for Refuse {
+    fn record(&self, _: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>> {
+        self.0.fetch_add(1, SeqCst);
+        Box::pin(async { Err(TrailError::Write("plein".into())) })
+    }
+    fn commit(&self, e: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>> {
+        self.record(e)
+    }
+    fn visit(
+        &self,
+        _: &mut dyn FnMut(ruche_audit::LoggedEntry),
+    ) -> Result<ruche_audit::VerifyReport, ruche_audit::AuditError> {
+        unreachable!()
+    }
+}
+
+pub(super) fn reporte(e: &Mise) -> &str {
     match &e.resultat {
         Resultat::Reporte(r) => r,
         r => panic!("{r:?}"),
@@ -166,13 +230,19 @@ async fn altered_copy_is_a_failure() {
     assert!(matches!(r.resultat, Resultat::Echec(_)), "{r:?}");
     assert_eq!(e.mauvais()[0]["code"], "R1687");
     e.intacte();
+    // Rien ne se lit : pas de date inventée.
+    let copies = std::fs::read_dir(e.depot().join("snapshots")).unwrap();
+    copies.for_each(|f| std::fs::write(f.unwrap().path(), "abîmé").unwrap());
+    let r = e.mise(NUIT + 1).await;
+    assert!(matches!(r.resultat, Resultat::Echec(_)), "{r:?}");
+    assert!(!e.mauvais()[0].to_string().contains("1970"));
 }
 
 /// Ni l'ordre des lignes, ni un export qui change à chaque fois, n'est un problème.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn harmless_differences_do_not_alert() {
     let e = Essais::new().await;
-    base(&e, "sort -r > base").await;
+    base_de(&e, "sort -r > base", "coffre", "1\n2\n3\n").await;
     let r = e.mise(NUIT).await;
     assert!(r.explique.as_deref().unwrap().contains("autre ordre"));
     assert!(e.mauvais().is_empty());
@@ -190,7 +260,19 @@ async fn harmless_differences_do_not_alert() {
     e.service("base", "exemple.org/postgres", &change("")).await;
     let r = e.mise(NUIT + 1).await;
     assert!(r.explique.as_deref().unwrap().contains("change"), "{r:?}");
+    assert_eq!(e.essai_dit()["resultat"], "incomparable");
     assert!(e.mauvais().is_empty());
+
+    // Il change toujours, mais il en manque : cela se voit quand même.
+    std::fs::write(v.join("base"), "ligne\n".repeat(100)).unwrap();
+    let perd = |ou: &str| change(ou).replace("-n 20", "-n 92");
+    let ici = perd(&format!("cd {};", v.display()));
+    e.service("base", "exemple.org/postgres", &ici).await;
+    e.copier("base").await.unwrap();
+    e.service("base", "exemple.org/postgres", &perd("")).await;
+    let r = e.mise(NUIT + 2).await;
+    assert!(matches!(r.resultat, Resultat::Different { .. }), "{r:?}");
+    assert_eq!(e.mauvais()[0]["code"], "W1688");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -213,8 +295,232 @@ async fn not_enough_memory_or_disk_postpones() {
     });
     assert!(reporte(&r).contains("10 %"));
     e.intacte();
+    e.hote.memoire.store(0, SeqCst);
+    let avant = e.lances();
+    // Elle tiendrait, mais ne laisserait rien aux bases en service.
+    e.hote.taille.store(100 << 30, SeqCst);
+    e.hote.libre.store((10 << 30) + (10 << 20), SeqCst);
+    assert!(reporte(&e.mise(NUIT).await).contains("place"));
+    assert_eq!(e.lances(), avant);
+    // Un grand disque n'a pas à garder des centaines de Gio.
+    e.hote.taille.store(4 << 40, SeqCst);
+    e.hote.libre.store(21 << 30, SeqCst);
+    std::fs::remove_file(&dedans).unwrap();
+    // La place fond en route.
+    let (r, ()) = tokio::join!(e.mise(NUIT), async {
+        attendre(|| dedans.exists()).await;
+        e.hote.libre.store(19 << 30, SeqCst);
+    });
+    assert!(reporte(&r).contains("disque"), "{r:?}");
+    e.intacte();
     assert!(e.mauvais().is_empty());
     std::fs::write(va, "").unwrap();
+}
+
+/// Aucun échec, quel qu'il soit, ne fait repartir l'essai sans attendre.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_failure_tries_again_at_once() {
+    const QUOI: [&str; 12] = [
+        "charge",
+        "export",
+        "abîmée",
+        "dépôt",
+        "disque",
+        "mémoire",
+        "place",
+        "volume neuf",
+        "audit",
+        "occupé",
+        "pas un export",
+        "fichiers",
+    ];
+    for quoi in QUOI {
+        let e = Essais::new().await;
+        let perdu = e.disque.path().join("parti");
+        let service = match quoi {
+            "charge" => {
+                base(&e, "cat > /dev/null; exit 3").await;
+                "m/base"
+            }
+            "fichiers" => {
+                e.fichiers("site", "").await;
+                e.copier("site").await.unwrap();
+                "m/site"
+            }
+            "pas un export" => {
+                e.fichiers("base", "").await;
+                e.copier("base").await.unwrap();
+                let s = "[sauvegarde]\nvers = [\"coffre\"]\nexport = [\"/bin/true\"]\n[load]\ncommand = [\"/bin/cat\"]\n";
+                e.service("base", "exemple.org/postgres", s).await;
+                "m/base"
+            }
+            _ => {
+                base(&e, FIDELE).await;
+                "m/base"
+            }
+        };
+        let mut audit: Arc<dyn Trail> = e.audit.clone();
+        let refuse = Arc::new(Refuse::default());
+        let mut _tour = None;
+        match quoi {
+            "export" => {
+                let s = "[sauvegarde]\nvers = [\"coffre\"]\nexport = [\"/bin/false\"]\n[load]\ncommand = [\"/bin/sh\", \"-c\", \"cat > base\"]\n";
+                e.service("base", "exemple.org/postgres", s).await;
+            }
+            "abîmée" => abimer(&e.depot()),
+            "dépôt" | "fichiers" => std::fs::rename(e.depot(), perdu).unwrap(),
+            "disque" => std::fs::remove_dir_all(e.disque.path()).unwrap(),
+            "mémoire" => e.hote.memoire.store(99, SeqCst),
+            "place" => e.hote.libre.store(1, SeqCst),
+            "volume neuf" => e.hote.neufs_rate.store(1, SeqCst),
+            "audit" => audit = refuse.clone(),
+            "occupé" => _tour = Some(e.coffre.essais.prendre().unwrap()),
+            _ => {}
+        }
+        let v = e.une_fois(service, audit).await;
+        let mauvais = ["charge", "export", "abîmée"].contains(&quoi);
+        assert_eq!(v["resultat"] == "echec", mauvais, "{quoi} : {v}");
+        assert_eq!(v["reporte"].is_string(), !mauvais, "{quoi} : {v}");
+        assert_eq!(e.mauvais().len(), usize::from(mauvais), "{quoi}");
+        assert!(refuse.0.load(SeqCst) <= 1, "{quoi}");
+    }
+}
+
+/// L'attente compte depuis la fin : un long essai coupé ne repart pas aussitôt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_counts_from_the_end() {
+    let e = Essais::new().await;
+    let [dedans, va] = e.lente().await;
+    let h = Fausse::new(NUIT);
+    let boucle = e.suivre_essais(&h);
+    let moment = e.premier_moment("m/base").await;
+    h.passe(moment);
+    attendre(|| dedans.exists()).await;
+    h.passe(moment + 5 * 3600);
+    let copie = e.coffre.occuper();
+    attendre(|| e.essai_dit()["reporte"].is_string()).await;
+    drop(copie);
+    h.passe(moment + 6 * 3600 - 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.lances(), 1);
+    h.passe(moment + 6 * 3600);
+    attendre(|| e.lances() == 2).await;
+    std::fs::write(va, "").unwrap();
+    attendre(|| e.essai_dit()["resultat"] == "identique").await;
+    boucle.abort();
+}
+
+/// Un essai trop long n'est pas une mauvaise copie. Il attend un jour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn endless_trial_is_not_a_bad_copy() {
+    let mut e = Essais::new().await;
+    let [_, va] = e.lente().await;
+    e.coffre = e.regle(Delais {
+        essai: Duration::from_secs(1),
+        ..delais()
+    });
+    let h = Fausse::new(NUIT);
+    let boucle = e.suivre_essais(&h);
+    let moment = e.premier_moment("m/base").await;
+    h.passe(moment);
+    attendre(|| e.essai_dit()["reporte"].is_string()).await;
+    assert!(e.essai_dit()["reporte"].as_str().unwrap().contains("24 h"));
+    assert!(e.mauvais().is_empty());
+    h.passe(moment + JOUR - 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.lances(), 1);
+    std::fs::write(va, "").unwrap();
+    h.passe(moment + JOUR);
+    attendre(|| e.essai_dit()["resultat"] == "identique").await;
+    boucle.abort();
+}
+
+/// Si la machine tombe pendant un essai, le même ne recommence pas dès son retour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crash_during_a_trial_counts_as_postponed() {
+    let mut e = Essais::new().await;
+    let [dedans, va] = e.lente().await;
+    let h = Fausse::new(NUIT);
+    let boucle = e.suivre_essais(&h);
+    let moment = e.premier_moment("m/base").await;
+    h.passe(moment);
+    attendre(|| dedans.exists()).await;
+    boucle.abort();
+    let _ = boucle.await;
+    e.coffre = e.avec(ici(&e.env, &e.local, &e.audit), e.env.ring.clone());
+    let h = Fausse::new(moment + 60);
+    let boucle = e.suivre_essais(&h);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.passe(moment + 3600);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.lances(), 1);
+    assert!(
+        e.essai_dit()["reporte"]
+            .as_str()
+            .unwrap()
+            .contains("arrêté")
+    );
+    std::fs::write(va, "").unwrap();
+    h.passe(moment + 60 + 3600);
+    attendre(|| e.essai_dit()["resultat"] == "identique").await;
+    boucle.abort();
+}
+
+/// Pendant une recharge, qui peut durer des heures, les copies se listent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copies_are_listed_during_a_trial() {
+    let e = Essais::new().await;
+    let [dedans, va] = e.lente().await;
+    let (r, ()) = tokio::join!(e.mise(NUIT), async {
+        attendre(|| dedans.exists()).await;
+        let k = cle_de("base");
+        let l = tokio::time::timeout(Duration::from_secs(5), e.coffre.lister(&k)).await;
+        std::fs::write(&va, "").unwrap();
+        assert!(!l.expect("sans attendre l'essai").is_empty());
+    });
+    assert_eq!(r.resultat, Resultat::Identique);
+}
+
+/// Réparés, des fichiers s'essaient de nouveau. Si cela ne se fait jamais, c'est dit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repaired_but_never_tried_again_is_a_warning() {
+    let e = Essais::new().await;
+    base(&e, FIDELE).await;
+    e.mise(NUIT).await;
+    e.coffre.essais.refaire("m/base");
+    e.hote.memoire.store(99, SeqCst);
+    let h = Fausse::new(NUIT + 60);
+    let boucle = e.suivre_essais(&h);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.passe(NUIT + 400);
+    attendre(|| e.essai_dit()["reporte"].is_string()).await;
+    boucle.abort();
+    let sujets = e.coffre.sujets().unwrap();
+    let sans = |a: i64| e.coffre.essais.soucis(&sujets, false, a).sans;
+    assert!(sans(NUIT + 14 * JOUR - 1).is_empty());
+    assert_eq!(sans(NUIT + 14 * JOUR).len(), 1);
+}
+
+/// Un disque toujours mauvais ne prend qu'une semaine sur deux.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_disk_does_not_take_every_week() {
+    let e = Essais::new().await;
+    let usb = tempfile::tempdir_in("/dev/shm").unwrap();
+    e.declarer_disque("usb", usb.path()).await;
+    base_vers(&e, FIDELE, "coffre\", \"usb").await;
+    abimer(&usb.path().join("machine-1-1"));
+    let h = Fausse::new(NUIT);
+    let boucle = e.suivre_essais(&h);
+    let moment = e.premier_moment("m/base").await;
+    for n in 0..6 {
+        h.passe(moment + n * SEMAINE);
+        attendre(|| e.essayes().len() as i64 == n + 1).await;
+    }
+    boucle.abort();
+    let vus = e.essayes();
+    assert_eq!(vus.iter().filter(|d| *d == "usb").count(), 3, "{vus:?}");
+    // À la demande, le mauvais d'abord : quelqu'un vient de le corriger.
+    assert_eq!(e.mise(moment + 7 * SEMAINE).await.disque, "usb");
 }
 
 /// Une copie, une restauration ou l'arrêt : l'essai rend tout, et eux n'attendent pas.

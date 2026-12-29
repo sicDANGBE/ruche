@@ -8,12 +8,15 @@ use faux_s3::{CLE, SECRET};
 use ruche_config::{Object, SecretSource};
 use ruche_state::StateNode;
 
+use super::super::essai::Resultat;
 use super::super::mesure::sonder_distant;
 use super::super::s3::CleS3;
 use super::super::serveur::choix::lire;
 use super::super::serveur::lointain::{comprendre, rendre, trouver};
 use super::super::serveur::{Contenu, Endroit};
-use super::restaurer::{accepter, suite};
+use super::essai::reporte;
+use super::horaire::NUIT;
+use super::restaurer::{accepter, base_vers, suite};
 use super::serveur::Neuf;
 use super::*;
 use crate::keyring::Keyring;
@@ -411,4 +414,37 @@ async fn real_server() {
     assert_eq!(fin, 0, "{dit}");
     assert_eq!(std::fs::read_to_string(page).unwrap(), "bonsoir");
     assert_eq!(l.faux.etat().connexions, 0, "rien n'est allé au faux");
+}
+
+/// Une clé refusée ou illisible : l'essai attend, sans accuser la copie ni recommencer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_key_postpones_the_trial() {
+    for (secret, dit) in [("AUTRE:faux", "loin"), ("illisible", "`cle-s3`")] {
+        let l = Loin::new().await;
+        base_vers(&l.e, "cat > base", "loin").await;
+        l.secret(secret).await;
+        let v = l.e.une_fois("m/base", l.e.audit.clone()).await;
+        assert!(v["reporte"].as_str().unwrap().contains(dit), "{v}");
+        assert!(l.e.mauvais().is_empty() && l.e.lances() == 0);
+        l.faux.etat().fautes.clear();
+    }
+}
+
+/// De même quand un autre disque a la copie : il sert à la place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trial_moves_on_when_the_key_is_unreadable() {
+    let l = Loin::new().await;
+    base_vers(&l.e, "cat > base", "loin\", \"coffre").await;
+    l.secret("illisible").await;
+    for n in 0..2 {
+        let r = l.e.mise(NUIT + n).await;
+        assert_eq!(
+            (&r.resultat, &*r.disque),
+            (&Resultat::Identique, "coffre"),
+            "{r:?}"
+        );
+    }
+    std::fs::rename(l.e.depot(), l.e.disque.path().join("parti")).unwrap();
+    reporte(&l.e.mise(NUIT + 2).await);
+    assert!(l.e.mauvais().is_empty());
 }

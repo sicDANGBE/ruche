@@ -94,6 +94,9 @@ pub trait Hote: Send + Sync {
     ) -> BoxFuture<'a, Result<u32, Echec>>;
     /// Place libre pour les volumes, en octets.
     fn libre(&self) -> Result<u64, Echec>;
+    /// Place libre pour les volumes, et taille de leur disque, en octets ; `None` si on ne le
+    /// sait pas.
+    fn disque(&self) -> Option<(u64, u64)>;
     /// Mémoire encore disponible, et toute celle de la machine, en octets ; `None` si on ne
     /// le sait pas.
     fn memoire(&self) -> Option<(u64, u64)>;
@@ -358,6 +361,11 @@ impl Hote for Machine {
         std::fs::create_dir_all(&self.volumes).map_err(inconnue)?;
         let s = rustix::fs::statvfs(&self.volumes).map_err(|e| inconnue(e.into()))?;
         Ok(s.f_bavail * s.f_frsize)
+    }
+
+    fn disque(&self) -> Option<(u64, u64)> {
+        let s = rustix::fs::statvfs(&self.volumes).ok()?;
+        Some((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize))
     }
 
     fn memoire(&self) -> Option<(u64, u64)> {

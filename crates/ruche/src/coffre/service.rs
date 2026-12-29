@@ -102,6 +102,8 @@ pub struct Delais {
     pub relecture_debit: u64,
     /// Temps passé d'affilée sur un dépôt, avant de regarder les autres.
     pub relecture_temps: Duration,
+    /// Un essai de restauration, du début à la fin.
+    pub essai: Duration,
 }
 
 impl Default for Delais {
@@ -122,6 +124,7 @@ impl Default for Delais {
             menage_temps: Duration::from_secs(30 * 60),
             relecture_debit: 32 << 20,
             relecture_temps: Duration::from_secs(3 * 3600),
+            essai: Duration::from_secs(24 * 3600),
             oisive: Duration::from_secs(30 * 60),
             suite: Duration::from_secs(30),
             suite_fin: Duration::from_secs(60),
@@ -1638,6 +1641,7 @@ impl Lanceur {
             Usage::Relire => format!("relecture.{}", m.disque.nom),
             Usage::Lire | Usage::Rendre => format!("lecture.{}", m.disque.nom),
             // Des heures peut-être : à part, pour ne gêner aucune autre lecture.
+            Usage::Essayer => format!("essai.{}", m.disque.nom),
             Usage::Suivre => format!("suite.{}", m.disque.nom),
             Usage::Chercher(de) => format!("cherche.{}.{de}", m.disque.nom),
             // Une question à la fois.

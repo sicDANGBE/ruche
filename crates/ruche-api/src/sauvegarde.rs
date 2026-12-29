@@ -214,8 +214,8 @@ pub trait Sauvegardes: Send + Sync {
     fn restaurer(self: Arc<Self>, r: Restauration) -> Live;
     /// Recharge la dernière copie d'une base dans une instance à part, l'exporte à nouveau
     /// et compare, sans toucher au service ; `depuis` : la copie de ce disque. Rend
-    /// `resultat` (`identique`, `different`, `echec` ou `reporte`), `mauvais`, `raison`,
-    /// `disque`, `copie`, `prise`, `octets` et `secondes`. L'erreur, rien à essayer :
+    /// `resultat` (`identique`, `different`, `incomparable`, `echec` ou `reporte`), `mauvais`,
+    /// `raison`, `disque`, `copie`, `prise`, `octets` et `secondes`. L'erreur, rien à essayer :
     /// `code`, `erreur` et `aide`.
     fn mettre_a_l_essai(
         self: Arc<Self>,
