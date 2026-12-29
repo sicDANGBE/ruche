@@ -6,6 +6,7 @@
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use ruche_api::ApiClient;
 use ruche_cli::UpdateArgs;
@@ -24,6 +25,9 @@ const SOURCE: &str = "https://github.com/sicDANGBE/ruche/releases";
 const DOSSIER: &str = "/usr/local/bin/.ruche-update";
 /// Bien plus qu'un binaire, bien moins qu'une mémoire.
 pub const MAX: usize = 256 << 20;
+
+/// Attente de la fin d'une copie ou d'une restauration.
+const COPIE: Duration = Duration::from_secs(3600);
 
 /// Dossier provisoire, effacé quoi qu'il arrive.
 struct Provisoire(PathBuf);
@@ -179,6 +183,52 @@ pub fn poser(neuf: &Path, binaire: &[u8], v: Version) -> Result<(), String> {
     Ok(())
 }
 
+/// Ce que devient une `copie` ou une `restauration` coupée par la mise à jour.
+pub fn apres_coupure(quoi: &str) -> &'static str {
+    match quoi {
+        "restauration" => "relancez `ruche restaurer` ensuite",
+        _ => "une copie prévue repartira seule",
+    }
+}
+
+/// Laisse finir une copie ou une restauration : installer relance Ruche, et la couperait.
+async fn laisser_finir(api: &ApiClient) {
+    // Sans réponse, ou d'un Ruche qui n'en dit rien, il n'y a rien à attendre.
+    let occupation = async || {
+        let r = api.request("GET", "/v1/status", None, &[]).await;
+        let (200, b) = r.ok()? else { return None };
+        let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
+        let quoi = v["occupation"].as_str()?;
+        ["copie", "restauration"].into_iter().find(|q| *q == quoi)
+    };
+    attendre(occupation, |l| println!("{l}")).await;
+}
+
+/// Attend que `occupation` ne rende plus rien, [`COPIE`] au plus, et le dit.
+async fn attendre(
+    occupation: impl AsyncFn() -> Option<&'static str>,
+    mut dire: impl FnMut(String),
+) {
+    let debut = tokio::time::Instant::now();
+    let mut dit = false;
+    while let Some(quoi) = occupation().await {
+        if debut.elapsed() >= COPIE {
+            dire(format!(
+                "⚠ une {quoi} dure encore : elle est coupée ; {}",
+                apres_coupure(quoi)
+            ));
+            return;
+        }
+        if !dit {
+            dire(format!(
+                "  une {quoi} est en cours : attente de sa fin, 1 h au plus (Ctrl-C : rien n'a changé)"
+            ));
+            dit = true;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 /// Ce que feront les autres machines d'un cluster, si celle-ci en est le maître.
 async fn suivantes(api: &ApiClient, v: Version) -> Option<String> {
     let r = api.request("GET", "/v1/noeuds", None, &[]).await;
@@ -253,11 +303,14 @@ pub async fn update(a: &UpdateArgs, socket: &Path) -> Result<(), String> {
     let paquet = Paquet::trouver(&web, cible).await?;
     let binaire = paquet.telecharger(&web).await?;
 
+    println!("✓ téléchargé, signature vérifiée");
+    // Avant le dossier provisoire : une autre `ruche update` l'effacerait pendant l'attente.
+    laisser_finir(&api).await;
+
     let dossier = Provisoire::ouvrir()?;
     let neuf = dossier.0.join("ruche");
     poser(&neuf, &binaire, cible)?;
     drop(binaire);
-    println!("✓ téléchargé, signature vérifiée");
 
     let mut install = Command::new(&neuf);
     install.arg("install");
@@ -281,6 +334,29 @@ pub async fn update(a: &UpdateArgs, socket: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `fin` : secondes que dure l'occupation. Rend le temps attendu, et ce qui est dit.
+    async fn attente(quoi: &'static str, fin: u64) -> (u64, Vec<String>) {
+        let debut = tokio::time::Instant::now();
+        let occupee = async || (debut.elapsed().as_secs() < fin).then_some(quoi);
+        let mut dits = vec![];
+        attendre(occupee, |l| dits.push(l)).await;
+        (debut.elapsed().as_secs(), dits)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn update_waits_for_a_copy_for_one_hour_at_most() {
+        assert_eq!(attente("copie", 0).await, (0, vec![]));
+        let (temps, dits) = attente("copie", 60).await;
+        assert_eq!((temps, dits.len()), (60, 1), "{dits:?}");
+        assert!(dits[0].contains("une copie est en cours"), "{dits:?}");
+        let (temps, dits) = attente("copie", u64::MAX).await;
+        assert_eq!((temps, dits.len()), (3600, 2), "{dits:?}");
+        assert!(dits[1].ends_with("une copie prévue repartira seule"));
+        // Une restauration, elle, ne repart pas.
+        let (_, dits) = attente("restauration", u64::MAX).await;
+        assert!(dits[1].ends_with("relancez `ruche restaurer` ensuite"));
+    }
 
     #[test]
     fn only_the_master_announces_the_others() {

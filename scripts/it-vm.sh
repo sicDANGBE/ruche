@@ -75,6 +75,12 @@ EOF
   # SSH répond parfois avant que cloud-init ait créé /ruche ; il peut aussi le monter
   # entre l'essai et la commande.
   ssh_vm 'mkdir -p /ruche; mountpoint -q /ruche || mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 ruche /ruche || mountpoint -q /ruche'
+  # Un vrai serveur NFS, celui du noyau : les essais le démarrent eux-mêmes.
+  ssh_vm 'command -v exportfs > /dev/null || {
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -qq update && apt-get -qq install -y nfs-kernel-server > /dev/null
+    systemctl disable -q --now nfs-server rpcbind.socket rpcbind
+  }' || echo "serveur NFS non installé : les essais NFS échoueront" >&2
 }
 
 tests() {

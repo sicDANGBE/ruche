@@ -3,7 +3,7 @@
 //!
 //! Le code `unsafe` se limite à `fork` dans l'assistant de lancement (processus
 //! à un seul fil), à `mount_setattr` et `ioprio_set` (absents de rustix), aux ioctl
-//! fscrypt, aux quotas et à un appel `keyctl` de la sonde de test, chacun justifié.
+//! fscrypt, aux quotas, aux descripteurs confiés à tokio et à un appel `keyctl` de la sonde de test, chacun justifié.
 #![deny(unsafe_code)]
 
 mod cgroup;
@@ -18,6 +18,8 @@ pub mod groupe;
 mod instance;
 pub mod journal;
 mod landlock;
+pub mod minuterie;
+pub mod montages;
 pub mod prereq;
 pub mod probe;
 pub mod quota;

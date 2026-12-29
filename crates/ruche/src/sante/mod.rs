@@ -185,6 +185,7 @@ fn examiner(m: &Machine, data: &Path, r: &demon::Reponses, noyau: &Result<Noyau,
 fn servis(m: &Machine, r: &demon::Reponses, b: &mut Bilan) {
     if let Ok(s) = &r.statut {
         demon::services(s, b);
+        demon::copies(s, b);
         demon::quotas(s, r.namespaces.as_ref(), b);
         let verrou = s["verrouille"] == true;
         match &r.sante {
@@ -301,8 +302,9 @@ struct Autres(Result<Vec<(String, Etat)>, String>);
 impl Autres {
     fn demander(socket: &Path, garder: Option<Theme>, ici: &Bilan) -> Self {
         let mut r = distant::doctor(socket);
-        // Chaque machine connaît les services de toutes : une fois suffit.
-        let service = |c: &Constat| c.theme == Theme::Services;
+        // Chaque machine connaît les services de toutes : une fois suffit. Ses copies ne
+        // parlent que d'elle.
+        let service = |c: &Constat| c.theme == Theme::Services && !ronde::copie(c.code);
         let titres = ici.constats.iter().filter(|c| service(c));
         let mut dits: BTreeSet<String> = titres.map(|c| c.titre.clone()).collect();
         for (_, e) in r.iter_mut().flatten() {

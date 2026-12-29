@@ -26,6 +26,54 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Copies à heure fixe** : `heure = "03:00"` et `fuseau = "Europe/Paris"`, ou `toutes_les = "6h"`, dans un
+  `disque` pour tout ce qui y va, ou dans `[sauvegarde]` pour un seul service. Machine éteinte ou Ruche
+  verrouillé à l'heure dite : une seule copie au retour. `ruche sauvegarde` donne la prochaine, et
+  l'audit les inscrit au nom de Ruche. Si un `cron` le faisait, retirez-le.
+  [Guide](docs/guide-sauvegarde.md#laisser-ruche-copier).
+- **Une copie ratée se réessaie et se dit** : disque débranché, dépôt occupé, autre machine ou serveur
+  absent, Ruche recommence après 15 min, 30 min, 1 h, puis toutes les 2 h, et dès que le disque est
+  remonté. Un service à `arret = true` n'est jamais arrêté pour un disque absent.
+  [Référence](docs/reference-sauvegarde.md#à-heure-fixe).
+- **Les problèmes de copies arrivent sur votre téléphone** si `ruche alerte` est réglé : deux copies
+  prévues manquées, dernière copie complète trop vieille, données copiées nulle part ou seulement sur la
+  même machine, disque bientôt plein, ménage arrêté. `ruche sauvegarde`, `ruche status`, `ruche doctor` et
+  `ruche monitor` disent la même chose. [Codes](docs/guide-sante.md#sauvegardes).
+- **Copier sur le disque d'une autre machine du cluster** : nommez-le dans `vers`, puis lancez
+  `ruche disque accepter` sur la machine qui l'a, et de nouveau si son dossier ou sa part change. Une machine piratée ne
+  peut pas y détruire ses anciennes copies : ce qu'elle efface reste 30 jours chez l'autre, et
+  `ruche restaurer --avant <date>` retrouve tout ce qui y était arrivé. Un témoin peut porter le disque, et
+  n'en lit rien. Le débit laisse la moitié du lien aux sites (`debit_max`), et une machine prend au plus
+  la moitié du disque (`part_max`). `ruche disque rendre` rend les copies d'une machine perdue, et
+  `ruche disque mettre-de-cote` laisse repartir dans un dépôt neuf une machine qui a été piratée.
+  [Référence](docs/reference-sauvegarde.md#sur-le-disque-dune-autre-machine).
+- **Copier dans un stockage S3**, AWS ou compatible (`type = "s3"`) : chiffré avant de partir, avec une clé d'accès
+  gardée dans un `secret`. `ruche disque` signale un seau sans versions, ou une clé qui peut effacer les
+  anciennes. Un cache sur la machine tient le coût : 20 requêtes au plus pour une copie sans rien de neuf.
+  `ruche restaurer --machine --depuis https://…` remonte un serveur neuf sans rien y déclarer ; la clé est
+  tapée, ou lue dans un fichier (`--cle-s3`), et remplace celle de la copie. Deux Ruche sans lien ne
+  se mêlent pas au même endroit (`R1744`). Essayé avec MinIO, pas avec AWS.
+  [Référence](docs/reference-sauvegarde.md#dans-un-stockage-s3).
+- **Copier sur un NAS en NFS 4.2 ou 4.1** (`type = "nfs"`), sans rien monter ni installer : seul le processus qui copie
+  voit le dossier, et le NAS ne reçoit que des données chiffrées. S'il ne répond plus, ni les services, ni
+  les autres disques, ni l'arrêt de Ruche ne l'attendent. Il n'a pas d'effacement différé : un pirate qui tient la
+  machine peut y détruire les copies. `ruche restaurer --machine --depuis nfs://serveur/export` remonte un
+  serveur neuf. Essayé avec le serveur NFS de Linux, pas avec un NAS du commerce.
+  [Référence](docs/reference-sauvegarde.md#sur-un-serveur-nfs).
+- **Repartir avant la fin d'une restauration** : `demarrer_apres = "data/config"`, dans `[sauvegarde]`, relance
+  le service dès que ces dossiers sont revenus ; les vidéos arrivent pendant qu'il tourne. Ce que l'application
+  écrit entre-temps reste, une coupure reprend là où elle en était, `ruche status` dit ce qui manque,
+  et `--annuler` reste possible. Aucune copie du service pendant ce temps (`R1750`) ;
+  celles d'après se disent incomplètes s'il manque des fichiers. `ruche restaurer <service> --renoncer` n'attend
+  plus le reste, pour de bon. Pas pour une base de données, et pas essayé avec
+  une vraie application. [Guide](docs/guide-sauvegarde.md#repartir-avant-la-fin).
+- **Les vieilles copies partent seules** : Ruche garde 7 jours, 4 semaines et 6 mois de copies pour
+  chaque service, et toujours la dernière complète. Ce qu'il retire reste 30 jours dans la `corbeille`
+  du dépôt et peut être remis. Si une copie rétrécit de plus de moitié, plus rien n'est retiré pour ce
+  service jusqu'à `ruche sauvegarde accepter <service>`, qui montre d'abord ce que vous acceptez ; de
+  même si ses données sont abîmées. Une horloge qui saute ne vide pas la corbeille. `ruche status` dit
+  quand le ménage n'y arrive plus. Au premier ménage, les copies déjà accumulées suivent la même règle.
+  [Référence](docs/reference-sauvegarde.md#le-ménage-des-vieilles-copies).
 - **Un quota par équipe** : `[quota]` dans un `namespace` limite la mémoire, le disque et le
   nombre de projets d'une équipe. Son responsable y fait ce qu'il veut ; ce qui prendrait la part des
   voisins est refusé à l'envoi, avec le compte exact. Le processeur (`cpu`) et le débit du disque
@@ -61,8 +109,28 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - `ruche restart` ou `ruche tache lancer`, juste après `ruche apply`, pouvait être refusé (`R1531`) par
   l'autre machine du cluster, qui n'avait pas encore reçu la déclaration. Elle l'attend maintenant.
 
+### Changé
+
+- Une mise à jour, demandée ou ordonnée par le maître, laisse finir la copie ou la restauration en cours
+  au lieu de la couper. L'attente est bornée, et dite.
+- `ruche apply` ne prévient plus (`W0248`) quand `vers` nomme le disque d'une autre machine du cluster :
+  la copie y va. Il prévient encore si cette machine n'est pas dans le cluster, et (`W0252`) quand un service
+  commence à se copier chez une autre machine, qui doit d'abord l'accepter.
+- `ruche --sur <machine> disque accepter` est refusé : lancez `sudo ruche disque accepter <nom>` sur la machine
+  qui a le disque. Elle ouvre un de ses dossiers aux autres, un compte à distance ne suffit plus.
+
 ### À faire en mettant à jour
 
+- Dès le premier `disque` de type `s3` ou `nfs`, le premier `heure`, `toutes_les`, `debit_max` ou `part_max` d'un `disque`, ou le premier horaire
+  ou `demarrer_apres` dans `[sauvegarde]`, l'état ne se relit plus avec une 0.5 : **y revenir devient impossible**, même après les
+  avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas en 0.6.0.
+- Tant que rien de cette liste n'a servi, revenir à la 0.5.0 : `sudo systemctl stop ruche ruche-entree`, puis son
+  `ruche install`, puis `sudo ruche unlock`.
+- Attendez que la mise à jour se dise réussie avant de vous servir de cette liste : dans les 5 premières minutes,
+  un retour automatique trouverait un état que la 0.5 ne lit pas.
+- Un service nommait déjà dans `vers` le disque d'une autre machine du cluster ? Sur celle-ci, lancez
+  `sudo ruche disque accepter <nom>` : rien n'y part avant.
+- Une 0.3 ou une 0.4 passe d'abord par la 0.5.
 - Dès le premier `[quota]`, l'état ne se relit plus avec la 0.5.0 : revenir en arrière devient
   impossible. Dans un cluster, Ruche le refuse (`R1523`) tant qu'une machine n'est pas à jour.
 

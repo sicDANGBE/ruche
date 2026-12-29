@@ -3,7 +3,8 @@
 Ruche copie vos services sur un disque, chiffrés, et sait remonter un serveur entier avec ce
 disque et **2 de vos 3 parts** de la clé maître. Sans 2 parts, les copies sont perdues aussi.
 
-**Ruche ne copie pas encore de lui-même** : c'est vous, ou un `cron`, qui lancez la commande.
+**Ruche copie de lui-même dès qu'un disque a un horaire** : deux lignes, au premier chapitre. Sans
+elles, rien ne part seul.
 
 Dans l'ordre : [le premier disque](#1-le-premier-disque), [ce qu'il faut copier](#2-dire-quoi-copier),
 [la copie](#3-copier), [remettre un service](#4-restaurer-un-service),
@@ -50,16 +51,25 @@ machine = "serveur"
 dossier = "/mnt/coffre"
 usage = "sauvegarde"
 defaut = true
+heure = "03:00"
+fuseau = "Europe/Paris"
 ```
 
 ```sh
 sudo ruche apply -f coffre.toml
 ```
 
-`defaut = true` : il reçoit tous les services qui ont un volume, même sans réglage.
+- `defaut = true` : il reçoit tous les services qui ont un volume, même sans réglage.
+- `heure` et `fuseau` : chaque nuit à 3 h, Ruche y copie tout ce qui y va, et son propre état.
+  [Autres horaires](#laisser-ruche-copier).
 
 Un disque branché au serveur ne protège ni du feu, ni du vol, ni d'un pirate devenu root. Ayez-en
-deux, et gardez-en toujours un ailleurs.
+deux, et gardez-en toujours un ailleurs. Avec une seconde machine reliée, copiez aussi
+[sur son disque](reference-sauvegarde.md#sur-le-disque-dune-autre-machine) : la première, même piratée,
+ne peut pas y détruire ses anciennes copies. Sans seconde machine, [un stockage S3](reference-sauvegarde.md#dans-un-stockage-s3)
+fait le même travail, **si le seau garde les anciennes versions et si la clé ne peut pas les effacer** : c'est à
+vous de le régler. [Un NAS en NFS](reference-sauvegarde.md#sur-un-serveur-nfs) convient aussi, mais un pirate peut y
+détruire les copies.
 
 ## 2. Dire quoi copier
 
@@ -113,7 +123,11 @@ path = "/data"
 vers = ["coffre"]
 dossiers = ["config", "data"]
 exclure = ["data/tmp"]
+demarrer_apres = "config"
 ```
+
+Avec `demarrer_apres`, une restauration relance PeerTube dès que ses réglages sont là ; ses vidéos
+arrivent ensuite : [repartir avant la fin](#repartir-avant-la-fin).
 
 `dossiers` et `exclure` s'écrivent « nom du volume, puis chemin ». Un volume que `dossiers` ne nomme pas
 n'est pas copié : `ruche apply` le dit (`W0249`). Quand vous copiez tout le projet,
@@ -142,13 +156,45 @@ sudo ruche sauvegarde                   # où en sont les copies
 écrit, les copies d'avant sont intactes. La première copie est longue ; les suivantes n'ajoutent que
 ce qui a changé.
 
-Chaque nuit, en attendant que Ruche le fasse seul, dans `/etc/cron.d/ruche-sauvegarde` :
+### Laisser Ruche copier
 
-```
-0 3 * * * root /usr/local/bin/ruche sauvegarde lancer 2>&1 | logger -t ruche-sauvegarde
+L'horaire s'écrit dans le disque. Il vaut pour l'état de Ruche et pour chaque service qui y va :
+
+```toml
+heure = "03:00"                       # ou, à la place des trois : toutes_les = "6h"
+fuseau = "Europe/Paris"
+jours = ["lundi", "jeudi"]            # sans cette ligne : tous les jours
 ```
 
-Rien ne vous prévient d'un échec : regardez `sudo ruche sauvegarde` de temps en temps.
+Un service qui doit suivre un autre rythme a le sien dans `[sauvegarde]`, avec les mêmes mots ; il
+passe alors avant celui du disque :
+
+```toml
+[sauvegarde]
+vers = ["coffre"]
+toutes_les = "1h"
+```
+
+- `sudo ruche sauvegarde` donne la date de la prochaine copie, au fuseau du serveur, ou
+  dit qu'il n'y a pas d'horaire.
+- Machine éteinte à l'heure dite : une seule copie, 5 minutes après son retour. Ruche verrouillé :
+  elle attend `sudo ruche unlock`, et `ruche sauvegarde` le dit.
+- Disque débranché, dépôt occupé, autre machine ou serveur absent : Ruche réessaie seul après 15 min,
+  30 min, 1 h, puis toutes les 2 h, jusqu'à l'heure suivante ; et dès que le disque est remonté.
+- **Pour être prévenu sur votre téléphone** si deux copies de suite manquent :
+  [`sudo ruche alerte set`](guide-sante.md#être-prévenu-sur-son-téléphone). `ruche status` et
+  `ruche sauvegarde` [le disent aussi](guide-sante.md#sauvegardes).
+- Vous aviez un `cron` pour cela ? Retirez-le : `sudo rm /etc/cron.d/ruche-sauvegarde`.
+
+**Les vieilles copies partent seules.** Ruche garde, pour chaque service, une copie par jour pendant
+7 jours, par semaine pendant 4 semaines et par mois pendant 6 mois, et toujours la dernière complète. Ce qu'il retire
+reste 30 jours dans la `corbeille` du dépôt : [comment le remettre](reference-sauvegarde.md#la-corbeille).
+La place n'est rendue qu'après : surveillez-la avec `sudo ruche disque`.
+
+Si une copie fait moins de la moitié de la précédente, Ruche ne retire plus rien pour ce service et
+le dit dans `ruche status`. Vérifiez ses données, puis, si c'est voulu :
+`sudo ruche sauvegarde accepter base -n maison/site`. Même chose si des données sont abîmées :
+[que faire](reference-sauvegarde.md#quand-le-ménage-refuse).
 
 ## 4. Restaurer un service
 
@@ -174,6 +220,40 @@ sudo ruche restaurer base -n maison/site --annuler            # revient à l'anc
 
 Il faut la place d'un second volume. Essayez une fois, un jour calme : une copie jamais restaurée
 n'est qu'un espoir.
+
+### Repartir avant la fin
+
+200 Go de vidéos mettent des heures à revenir d'un disque USB. Si l'application supporte qu'elles
+manquent un moment, nommez les dossiers dont elle a besoin pour démarrer :
+
+```toml
+[sauvegarde]
+vers = ["coffre"]
+demarrer_apres = ["data/config"]
+```
+
+`ruche restaurer`, et `ruche restaurer --machine`, relancent alors le service dès que ces dossiers sont
+revenus et vérifiés. Tous les autres dossiers existent déjà, mais vides, et se remplissent pendant qu'il
+tourne. Un fichier n'apparaît qu'une fois entier.
+
+- **Ce que l'application écrit reste** : un fichier qu'elle a créé ou modifié n'est jamais remplacé.
+- **Un fichier créé puis effacé avant l'arrivée de celui de la copie revient** : Ruche ne peut pas savoir
+  qu'il a été effacé.
+- **Un dossier que l'application efface, déplace ou refait** avant l'arrivée de ses fichiers ne les reçoit
+  pas. `ruche status` donne leur nombre, `ruche sauvegarde` nomme le dossier.
+- `ruche status` et `ruche sauvegarde` disent ce qui manque, et le temps estimé.
+- Machine éteinte, disque débranché, service arrêté : tout reprend là où cela en était, seul. Rebranché,
+  un disque est réessayé dans les 10 minutes.
+- **Aucune copie du service pendant ce temps** (`R1750`) : elle n'aurait pas tout. Les copies reprennent à la fin.
+- S'il manque alors des fichiers, elles se disent incomplètes, et la dernière complète est gardée.
+- **Aucun ménage non plus sur ce disque**, pour aucun service : si la suite reste bloquée, il se remplit.
+- `--annuler` marche toujours, pendant et après.
+- Le disque ne reviendra pas, ou ces fichiers ne servent plus ? `sudo ruche restaurer video -n maison/site --renoncer`
+  garde le service sans eux, et les copies se disent complètes. **C'est définitif** : pour les ravoir, il
+  faudra tout restaurer à nouveau.
+
+**Jamais pour une base de données**, ni pour une application qui, au démarrage, efface de sa base ce
+qu'elle ne trouve pas sur le disque. [Les détails](reference-sauvegarde.md#repartir-avant-la-fin).
 
 ## 5. Déménager sur un serveur neuf
 
@@ -215,7 +295,8 @@ Avec un disque USB, préparé [comme le premier](#1-le-premier-disque), et vos p
    reviennent d'abord, puis les autres services, du plus petit au plus gros.
 6. Contrôlez : `sudo ruche status`, puis chaque site et ses données.
 7. Faites pointer vos noms de domaine, ou le port 443 de la box, vers le neuf.
-8. Remettez la ligne de `/etc/fstab`, et le `cron`. Ruche ne les copie pas.
+8. Remettez la ligne de `/etc/fstab` : Ruche ne la copie pas. L'horaire, lui, revient avec le disque
+   déclaré.
 
 - **Coupée ou en partie ratée ?** Relancez la même commande : elle reprend, et ne réessaie que ce
   qui manque. Un bilan qui commence par `⚠` nomme ce qui n'est pas revenu, ou revenu d'une copie plus
@@ -235,6 +316,14 @@ Avec un disque USB, préparé [comme le premier](#1-le-premier-disque), et vos p
 
 Il vous faut ce disque et 2 parts. Sur une machine neuve, faites les étapes 4 à 8 ci-dessus : ce sont
 les mêmes. Vous retrouvez l'état de la dernière copie.
+
+**Le disque a brûlé aussi, mais vous copiez dans un stockage S3** : à l'étape 5, rien à monter. Il faut
+2 parts et la clé d'accès du stockage, qu'on vous demande :
+[la commande](reference-sauvegarde.md#depuis-un-stockage-s3). De même avec un NAS en NFS, sans clé d'accès :
+[la commande](reference-sauvegarde.md#depuis-un-serveur-nfs).
+
+**Vos copies sont chez une autre machine reliée** : elle les rend dans un dossier, avec `ruche disque rendre` :
+[la marche à suivre](reference-sauvegarde.md#la-machine-des-services-est-perdue).
 
 **Sans Ruche**, sur n'importe quelle machine Linux : les copies sont au format de
 [restic](https://restic.net). Avec le programme `ruche`, sans l'installer, et le dossier
@@ -272,11 +361,10 @@ n'abîme pas celles d'avant.
 
 ## 7. Limites
 
-**Pas encore là** : l'horaire, les copies sur une autre machine, NFS ou S3, l'effacement des vieilles
-copies et les essais de restauration automatiques. Donc :
+**Pas encore là** : les essais de restauration automatiques.
 
-- **les copies s'accumulent** : surveillez la place avec `sudo ruche disque` ;
-- **un pirate devenu root efface aussi le disque branché** : gardez-en un débranché.
+**Un pirate devenu root efface aussi le disque branché** : gardez-en un débranché, ou copiez aussi
+[sur une autre machine](reference-sauvegarde.md#sur-le-disque-dune-autre-machine).
 
 **Le format**
 
@@ -295,4 +383,4 @@ mesure ne prouve pas qu'un disque est sain.
 
 **Essayé, et pas essayé** : à chaque changement de Ruche, une machine est détruite puis remontée depuis son
 disque, avec PostgreSQL 18, Redis, des fichiers de toutes sortes et une image `local/…`, et tout est
-comparé. Pas essayés : un vrai PeerTube, MySQL et MariaDB, des volumes de plusieurs centaines de Go.
+comparé. Un serveur est aussi effacé par un faux pirate, puis perdu : ses fichiers reviennent de l'autre machine. Pas essayés : un vrai PeerTube, `demarrer_apres` avec une vraie application, MySQL et MariaDB, des volumes de plusieurs centaines de Go.

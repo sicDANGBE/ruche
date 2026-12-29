@@ -3,7 +3,7 @@
 use super::*;
 
 /// La commande sur ce serveur, avec ces lignes en entrée.
-fn remonter(e: &Essai, args: &[&str], lignes: &[&str]) -> (bool, String) {
+pub(super) fn remonter(e: &Essai, args: &[&str], lignes: &[&str]) -> (bool, String) {
     let mut c = Command::new(bin());
     c.arg("--socket").arg(e.data().join("api.sock"));
     c.args(["restaurer", "--machine", "--data"]).arg(e.data());

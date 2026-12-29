@@ -3,6 +3,7 @@
 use super::*;
 
 mod deux;
+mod loin;
 
 /// Dossier ext4 en boucle, qui sait chiffrer des volumes.
 struct Ext4(tempfile::TempDir);

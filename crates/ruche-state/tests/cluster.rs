@@ -485,14 +485,16 @@ async fn a_partial_copy_does_not_say_what_runs() {
     b.copie("avant", &[2]).await;
     assert!(inconnu(&b, 2), "le maître n'a pas dit où il en est");
     let derniere = b.vue(1).derniere;
+    let annonce = b.n(2).placement_change();
     b.n(2).completer(derniere + 1).unwrap();
-    assert!(inconnu(&b, 2));
+    assert!(inconnu(&b, 2) && !annonce.has_changed().unwrap());
     b.jusqu_a("tout reçu", |b| {
         b.n(2).completer(derniere).unwrap();
         !b.n(2).partielle()
     })
     .await;
-    assert!(!inconnu(&b, 2));
+    assert!(!inconnu(&b, 2) && annonce.has_changed().unwrap());
+    drop(annonce);
     b.eteindre(2).await;
     b.allumer(2).await;
     assert!(!b.n(2).partielle(), "retenu");

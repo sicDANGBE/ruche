@@ -13,7 +13,7 @@ use crate::fail;
 use crate::master::{Screen, give_up, line, read_shares, send};
 use crate::mfa::{Echo, call, refused};
 use crate::rendu::jour;
-use crate::restaurer::reste;
+use crate::restaurer::{attendus, reste};
 use crate::status::{json as brut, text};
 
 pub(crate) async fn cle(api: &ApiClient, machine: Option<&Name>) -> ExitCode {
@@ -58,10 +58,37 @@ pub(crate) async fn table(api: &ApiClient, en_json: bool) -> ExitCode {
         Ok(v) if en_json => brut(&v),
         Ok(v) => {
             print!("{}", tableau(&v));
+            let soucis = problemes(&v["problemes"], |_| true);
+            if !soucis.is_empty() {
+                println!();
+            }
+            soucis.iter().for_each(|l| println!("{l}"));
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
     }
+}
+
+/// Ce qui ne va pas dans les copies : une ligne chacun, et quoi faire en dessous.
+pub(crate) fn problemes(v: &Value, garder: impl Fn(&Value) -> bool) -> Vec<String> {
+    let tous = v.as_array().into_iter().flatten().filter(|p| garder(p));
+    tous.flat_map(|p| {
+        let mot = |n: &str| printable(text(&p[n]));
+        let signe = match text(&p["code"]).starts_with('R') {
+            true => "✗",
+            false => "⚠",
+        };
+        [
+            format!(
+                "{signe} {} ({}) : {}",
+                mot("titre"),
+                mot("code"),
+                mot("detail")
+            ),
+            format!("  = aide : {}", mot("remede")),
+        ]
+    })
+    .collect()
 }
 
 /// Une copie dans sa case : sa date et son disque.
@@ -130,6 +157,42 @@ fn tableau(v: &Value) -> String {
                     printable(r)
                 ));
             }
+            for m in c["menage"].as_array().into_iter().flatten() {
+                fin.push(format!(
+                    "⚠ {} : {}",
+                    printable(text(&c["disque"])),
+                    printable(text(m))
+                ));
+            }
+        }
+        fin.extend(horaire(copies).filter(|_| l["sur"].is_null()));
+        let r = &l["reste"];
+        if r.is_object() {
+            fin.push(format!(
+                "⚠ restauration de la copie du {} pas finie, il manque encore {} ; aucune copie avant la fin",
+                jour(r["date"].as_u64().unwrap_or_default()),
+                attendus(r)
+            ));
+            if let Some(e) = r["attend"].as_str() {
+                fin.push(format!(
+                    "⚠ elle attend, et réessaie seule : {}",
+                    printable(e)
+                ));
+                fin.push(format!(
+                    "⚠ d'ici là, aucun ménage sur « {} », qui se remplit",
+                    printable(text(&r["disque"]))
+                ));
+            }
+        }
+        let m = &l["manques"];
+        if let Some(total) = m["total"].as_u64() {
+            let noms = m["fichiers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let (ns, n) = service.rsplit_once('/').unwrap_or_default();
+            fin.push(format!(
+                "⚠ {total} fichier(s) de la copie du {} ne sont pas revenus ; les copies se disent incomplètes jusqu'à `ruche restaurer {n} -n {ns} --renoncer`",
+                jour(m["copie"].as_u64().unwrap_or_default())
+            ));
+            fin.extend(fichiers(noms, total).lines().map(str::to_owned));
         }
         if let Some(d) = l["restaurable"].as_u64() {
             let (ns, n) = service.rsplit_once('/').unwrap_or_default();
@@ -154,6 +217,39 @@ fn tableau(v: &Value) -> String {
         }
     }
     t
+}
+
+/// Quand partent les prochaines copies d'un service. Un Ruche plus ancien ne le dit pas.
+fn horaire(copies: &[Value]) -> Option<String> {
+    if copies.iter().any(|c| c["verrouille"] == true) {
+        return Some(
+            "⚠ copie automatique en attente : Ruche est verrouillé, elle partira après `ruche unlock`"
+                .into(),
+        );
+    }
+    let (encore, prevues): (Vec<&Value>, _) = copies.iter().partition(|c| c["encore"] == true);
+    let essais = encore.iter().filter_map(|c| c["prochaine"].as_u64());
+    if let Some(t) = essais.min() {
+        return Some(format!("↳ nouvel essai : {}", jour(t)));
+    }
+    let mut a_venir: Vec<(u64, String)> = prevues
+        .iter()
+        .filter_map(|c| Some((c["prochaine"].as_u64()?, printable(text(&c["disque"])))))
+        .collect();
+    a_venir.sort();
+    let (premiere, _) = match a_venir.first() {
+        Some(p) => p,
+        None if !copies.is_empty() && copies.iter().all(|c| c["horaire"] == false) => {
+            return Some("↳ pas d'horaire : seul `ruche sauvegarde lancer` le copie".into());
+        }
+        None => return None,
+    };
+    if a_venir.iter().all(|(t, _)| t == premiere) {
+        return Some(format!("↳ prochaine copie : {}", jour(*premiere)));
+    }
+    let chacune = a_venir.iter().map(|(t, d)| format!("{} ({d})", jour(*t)));
+    let chacune: Vec<String> = chacune.collect();
+    Some(format!("↳ prochaines copies : {}", chacune.join(", ")))
 }
 
 /// Un service dont les volumes sont sur une autre machine. `copies` d'ici : il y est
@@ -347,9 +443,68 @@ fn resultat(c: &Value) -> (String, bool) {
 pub(crate) async fn accepter(api: &ApiClient, nom: &Name) -> ExitCode {
     let chemin = format!("/v1/disques/{nom}/accepter");
     match call(api, "POST", &chemin, Value::Null).await {
-        Ok(_) => {
+        Ok(v) => {
             println!("✓ disque « {nom} » accepté : la prochaine copie y crée son dépôt");
+            if let Some(d) = v["dossier"].as_str() {
+                println!(
+                    "  les autres machines du cluster peuvent y copier : dossier {}, {} % au plus chacune",
+                    crate::debug::printable(d),
+                    v["part"]
+                );
+            }
+            if v["systeme"] == true {
+                println!(
+                    "  ⚠ ce dossier est sur le disque du système. Si un autre disque devait y être, branchez-le, puis relancez cette commande"
+                );
+            }
+            if v["loin"] == true {
+                println!(
+                    "  lancez aussi cette commande sur la machine qui a ce disque : elle seule l'ouvre aux autres"
+                );
+            }
             println!("  `ruche disque` le mesurera après cette copie");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// Ce qu'il y a à accepter pour ce service, dans le tableau des copies.
+fn a_accepter(v: &Value, nom: &str) -> Vec<String> {
+    let lignes = v["services"].as_array().into_iter().flatten();
+    let siennes = lignes.filter(|l| l["service"] == nom);
+    let copies = siennes.flat_map(|l| l["copies"].as_array().into_iter().flatten());
+    let dites = copies.flat_map(|c| c["a_accepter"].as_array().into_iter().flatten());
+    dites.map(|d| text(d).to_owned()).collect()
+}
+
+/// `ruche sauvegarde accepter <service>`
+pub(crate) async fn accepter_petite(api: &ApiClient, service: &str, projet: &str) -> ExitCode {
+    let nom = format!("{projet}/{service}");
+    let vues = match call(api, "GET", "/v1/sauvegarde", Value::Null).await {
+        Ok(v) => a_accepter(&v, &nom),
+        Err((_, code)) => return code,
+    };
+    // Vide, le serveur dit pourquoi.
+    if !vues.is_empty() {
+        eprintln!("`{}` :", printable(&nom));
+        for v in &vues {
+            eprintln!("  ⚠ {}", printable(v));
+        }
+        eprintln!("Accepter fait partir ses vieilles copies, 30 jours plus tard pour de bon.\n");
+        if std::io::stdin().is_terminal() {
+            eprint!("Pour continuer, tapez « accepter » : ");
+        }
+        if line().await.as_deref() != Some("accepter") {
+            eprintln!("Rien n'a changé.");
+            return ExitCode::FAILURE;
+        }
+    }
+    let chemin = format!("/v1/sauvegarde/accepter/{nom}");
+    match call(api, "POST", &chemin, json!({ "vues": vues })).await {
+        Ok(_) => {
+            println!("✓ accepté : le ménage des vieilles copies de `{nom}` reprend");
+            println!("  ce qu'il retire reste 30 jours dans la corbeille du dépôt");
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
@@ -428,6 +583,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_what_concerns_this_service_is_accepted() {
+        let v = json!({ "services": [
+            { "service": "m/a", "copies": [
+                { "disque": "un", "a_accepter": ["petite"], "menage": ["petite", "panne"] },
+                { "disque": "deux", "a_accepter": ["abîmée"] },
+                { "disque": "trois" },
+            ] },
+            { "service": "m/b", "copies": [{ "disque": "un", "a_accepter": ["autre"] }] },
+        ] });
+        assert_eq!(a_accepter(&v, "m/a"), ["petite", "abîmée"]);
+        assert!(a_accepter(&v, "m/c").is_empty());
+    }
+
+    #[test]
     fn unsafe_copy_is_never_shown_as_good() {
         let bonne = json!({
             "service": "m/site", "disque": "coffre", "octets": 2048, "nouveaux": 1024,
@@ -496,12 +665,82 @@ mod tests {
             l[5].starts_with("m/site") && l[6].contains("⚠ aucune sauvegarde"),
             "{t}"
         );
+        let menage = json!({ "services": [{ "service": "m/base", "copies": [
+            { "disque": "usb", "etat": "jamais", "menage": ["la copie a rétréci"] },
+        ] }] });
+        let dit = tableau(&menage);
+        assert!(dit.ends_with("  ⚠ usb : la copie a rétréci\n"), "{dit}");
         assert!(l[7].starts_with("m/loin   -"), "{t}");
         assert_eq!(
             l[8],
             "  ↳ sur « b » : `ruche sauvegarde` y montre ses copies"
         );
         assert!(tableau(&json!({ "services": [] })).contains("Rien à copier"));
+    }
+
+    #[test]
+    fn table_tells_what_is_still_coming_and_what_is_lost() {
+        let v = json!({ "services": [
+            { "service": "m/video", "copies": [], "reste": { "date": 0, "fichiers": 12,
+                "octets": 3 << 20, "secondes": 90, "attend": null } },
+            { "service": "m/photo", "copies": [], "reste": { "date": 0, "fichiers": 1,
+                "octets": 0, "secondes": null, "attend": "R1720 : absent",
+                "disque": "coffre" } },
+            { "service": "m/site", "copies": [], "manques": { "copie": 0, "total": 2,
+                "fichiers": [{ "chemin": "v/a", "raison": "abîmé" }] } },
+        ] });
+        let t = tableau(&v);
+        for m in [
+            "il manque encore 3 Mio en 12 fichier(s), environ 1 min ; aucune copie",
+            "elle attend, et réessaie seule : R1720 : absent",
+            "aucun ménage sur « coffre »",
+            "2 fichier(s) de la copie du",
+            "v/a : abîmé",
+            "`ruche restaurer site -n m --renoncer`",
+        ] {
+            assert!(t.contains(m), "{m} : {t}");
+        }
+        assert_eq!(t.matches("elle attend").count(), 1, "{t}");
+    }
+
+    #[test]
+    fn table_tells_when_the_next_copy_starts() {
+        let dit = |copies: Value| horaire(copies.as_array().unwrap());
+        let (t, u) = (1_800_000_000, 1_800_003_600);
+        let c = |d: &str, t: u64| json!({ "disque": d, "horaire": true, "prochaine": t });
+        assert_eq!(
+            dit(json!([c("a", t), c("b", t)])).unwrap(),
+            format!("↳ prochaine copie : {}", jour(t))
+        );
+        assert_eq!(
+            dit(json!([c("a", u), c("b", t)])).unwrap(),
+            format!("↳ prochaines copies : {} (b), {} (a)", jour(t), jour(u))
+        );
+        let attend = json!([{ "disque": "a", "horaire": true, "verrouille": true }]);
+        assert!(dit(attend).unwrap().contains("`ruche unlock`"));
+        let rate =
+            json!([{ "disque": "a", "horaire": true, "prochaine": t, "encore": true }, c("b", u)]);
+        assert_eq!(dit(rate).unwrap(), format!("↳ nouvel essai : {}", jour(t)));
+        let sans = json!([{ "disque": "a", "horaire": false }]);
+        assert!(dit(sans).unwrap().contains("pas d'horaire"));
+        // Un Ruche plus ancien, ou aucun disque.
+        assert_eq!(dit(json!([{ "disque": "a" }])), None);
+        assert_eq!(dit(json!([])), None);
+    }
+
+    #[test]
+    fn each_problem_takes_one_line_and_says_what_to_do() {
+        let v = json!([
+            { "code": "R1680", "titre": "a", "detail": "b", "remede": "c", "dit": false },
+            { "code": "W1682", "titre": "d", "detail": "e", "remede": "f", "dit": true },
+        ]);
+        let l = problemes(&v, |p| p["dit"] != true);
+        assert_eq!(l, ["✗ a (R1680) : b", "  = aide : c"]);
+        assert_eq!(problemes(&v, |_| true)[2], "⚠ d (W1682) : e");
+        assert!(
+            problemes(&Value::Null, |_| true).is_empty(),
+            "un Ruche plus ancien"
+        );
     }
 
     #[test]

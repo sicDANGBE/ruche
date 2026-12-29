@@ -7,7 +7,7 @@ fn disque(m: &Machine, nom: &str, dossier: &Path) {
 }
 
 /// Refusé tant que la version des autres n'est pas connue.
-fn disque_sur(m: &Machine, nom: &str, machine: &str, dossier: &Path) {
+pub(super) fn disque_sur(m: &Machine, nom: &str, machine: &str, dossier: &Path) {
     let f = m.data.with_extension("toml");
     let toml = format!(
         "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"{nom}\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"{machine}\"\ndossier = \"{}\"\nusage = \"sauvegarde\"\ndefaut = true\n",
@@ -21,7 +21,7 @@ fn disque_sur(m: &Machine, nom: &str, machine: &str, dossier: &Path) {
 }
 
 /// Écrit un fichier dans le volume `donnees` de ce service, sur cette machine.
-fn garnir(m: &Machine, service: &str, texte: &str) {
+pub(super) fn garnir(m: &Machine, service: &str, texte: &str) {
     let v = m.data.join(format!("volumes/maison_{service}/donnees"));
     std::fs::create_dir_all(&v).unwrap();
     std::fs::write(v.join("page"), texte).unwrap();
@@ -35,14 +35,14 @@ fn avis(m: &Machine, service: &str) -> String {
 }
 
 /// Déclare, et rend ce que Ruche en dit.
-fn declarer(m: &Machine, toml: &str) -> String {
+pub(super) fn declarer(m: &Machine, toml: &str) -> String {
     let f = m.data.with_extension("toml");
     std::fs::write(&f, toml).unwrap();
     let o = m.commande().args(["apply", "-f"]).arg(&f).output().unwrap();
     bon(&o) + &err(&o)
 }
 
-const DONNEES: &str = "[volumes.donnees]\npath = \"/d\"\n";
+pub(super) const DONNEES: &str = "[volumes.donnees]\npath = \"/d\"\n";
 
 #[test]
 fn each_machine_copies_its_own_services_to_its_own_disk() {
@@ -86,7 +86,10 @@ fn each_machine_copies_its_own_services_to_its_own_disk() {
     );
     assert_eq!(combien(db.path(), 2), 1);
     let t = a.ok(&["sauvegarde"]);
-    assert!(t.contains("↳ sur « b »") && !t.contains("⚠"), "{t}");
+    // Rien d'autre à dire que : tout est sur la même machine.
+    let soucis: Vec<_> = t.lines().filter(|l| l.contains('⚠')).collect();
+    assert!(t.contains("↳ sur « b »") && soucis.len() == 1, "{t}");
+    assert!(soucis[0].contains("(W1683) : maison/web :"), "{t}");
 
     // Rien à copier ici, mais tout l'est ailleurs : pas un échec.
     a.appliquer(&MAISON.replace("\"maison\"", "\"cave\""));
@@ -108,12 +111,18 @@ fn each_machine_copies_its_own_services_to_its_own_disk() {
     let dit = b.ok(&["sauvegarde", "lister", "base", "-n", "maison"]);
     assert!(dit.contains("chez-b") && !dit.contains("chez-a"), "{dit}");
 
-    // Un disque d'une autre machine, nommé exprès : dit à la déclaration.
-    let fin = format!("{DONNEES}[sauvegarde]\nvers = [\"chez-a\"]\n");
-    let dit = declarer(&a, &service("base", Some("b"), &fin));
-    assert!(dit.contains("W0248") && dit.contains("chez-a"), "{dit}");
-    let dit = declarer(&a, &service("web", None, &fin));
+    // Un disque d'une autre machine du cluster, nommé exprès, sert. D'une machine
+    // inconnue : dit à la déclaration.
+    disque_sur(&a, "perdu", "partie", Path::new("/mnt/perdu"));
+    let vers = |d: &str| format!("{DONNEES}[sauvegarde]\nvers = [\"{d}\"]\n");
+    let dit = declarer(&a, &service("base", Some("b"), &vers("chez-a")));
     assert!(!dit.contains("W0248"), "{dit}");
+    assert!(
+        dit.contains("W0252") && dit.contains("disque accepter chez-a"),
+        "{dit}"
+    );
+    let dit = declarer(&a, &service("web", None, &vers("perdu")));
+    assert!(dit.contains("W0248") && dit.contains("perdu"), "{dit}");
 }
 
 /// Un témoin n'a aucune clé de copie : ce qu'il porte n'est pas sauvegardé, et
@@ -217,14 +226,14 @@ fn a_folder_follows_the_rules_of_disks() {
     assert!(bien, "{dit}");
 
     let ailleurs = [
-        service("web", None, &vers("chez-b")),
+        service("web", None, &vers("chez-c")),
         echange[1].clone(),
-        loin,
+        disque("chez-c", "partie", false),
         MAISON.into(),
     ];
     let (bien, dit) = envoyer(&ailleurs);
     assert!(
-        bien && dit.contains("W0248") && dit.contains("chez-b"),
+        bien && dit.contains("W0248") && dit.contains("chez-c"),
         "{dit}"
     );
     // Retiré alors qu'il est encore cité.

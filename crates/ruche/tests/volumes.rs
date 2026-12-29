@@ -170,6 +170,20 @@ fn empty_files_hit_a_limit() {
     assert_eq!(vides(&remise, "f", 1500).0, 1500);
     let u = quota::prepare(&remise, Some(16 * MIB), true).unwrap();
     assert!(u.file_limit.is_none(), "{u:?}");
+
+    // De même quand le reste arrive après le départ du service, qui a remis le plafond.
+    let (tot, atelier) = (fs.mnt.path().join("tot"), fs.mnt.path().join("atelier"));
+    for d in [&tot, &atelier] {
+        std::fs::create_dir(d).unwrap();
+        std::os::unix::fs::chown(d, Some(1500), Some(1500)).unwrap();
+    }
+    let u = quota::prepare(&tot, Some(16 * MIB), true).unwrap();
+    assert_eq!(u.file_limit, Some(1024));
+    quota::joindre(&tot, &atelier).unwrap();
+    assert_eq!(vides(&atelier, "f", 1500).0, 1500);
+    std::fs::rename(atelier.join("f0"), tot.join("f0")).unwrap();
+    let u = quota::usage(&tot).unwrap().unwrap();
+    assert_eq!((u.limit, u.file_limit), (Some(16 * MIB), None));
 }
 
 /// Un service qui remplit son volume ne gêne pas son voisin ; un volume déjà

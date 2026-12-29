@@ -146,7 +146,8 @@ Vérifiez qu'un message arrive : `sudo ruche alerte essai`
 ```
 
 Ruche envoie à cette adresse ce que ses contrôles réguliers voient apparaître et ce qui est réglé.
-S'y ajoutent ce que `doctor` sait des services, des certificats, du verrou et des autres machines.
+S'y ajoutent ce que `doctor` sait des services, [des copies](#sauvegardes), des certificats, du verrou
+et des autres machines.
 
 | Adresse | Où la trouver |
 |---|---|
@@ -232,12 +233,34 @@ partout : seulement ce que cette machine voit. Avec `--cluster`, vos autres mach
 ## Services
 
 - `R1620` : un service ne marche pas. `W1620` : il marche, avec une réserve : ancienne version, volume
-  presque plein, ou une de ses copies qui ne répond pas.
+  presque plein, une de ses copies qui ne répond pas, ou ses sauvegardes à regarder
+  (`ruche sauvegarde`).
 - `W1621` : le noyau l'a tué parce qu'il dépassait son `memory`.
 - `W1670` : une équipe, ou un projet, a promis 90 % de sa mémoire ou plus. Le prochain envoi peut
   être refusé : [les quotas](guide-demarrage.md#8-partager-la-machine-entre-équipes).
 - `W1671` : des équipes n'ont pas de limite de mémoire, de processeur ou de débit du disque, alors
   que d'autres en ont une.
+
+## Sauvegardes
+
+Dès qu'un disque de sauvegarde est déclaré. `ruche sauvegarde`, `ruche status`, `ruche doctor`,
+`ruche monitor` et les alertes disent la même chose, chaque machine pour ses propres copies.
+
+- `R1680` : deux copies prévues de suite ont manqué, ou une seule que rien n'a refaite en un jour ; ou
+  la machine s'éteint à chaque fois avant la fin de la copie. Le
+  détail dit pour quels services, depuis quand, et pourquoi. Avant cela, `ruche sauvegarde` montre
+  déjà l'échec et l'heure du nouvel essai.
+- `W1681` : la dernière copie complète est trop vieille. Les suivantes sont écrites, mais il y manque
+  quelque chose ; ou, sans horaire, rien n'a été copié depuis 30 jours.
+- `W1682` : un service garde des données et n'est copié nulle part ; ou il n'a ni copie, ni horaire.
+- `W1683` : toutes les copies d'un service sont sur la machine où il tourne. Un vol ou un feu
+  emporterait tout. Une autre machine, un S3 ou un NFS suffit. Vous gardez un second disque ailleurs ?
+  Ruche ne peut pas le savoir : `sudo ruche alerte set --sans W1683`.
+- `W1684` : le disque sera plein dans 14 jours ou moins, d'après la place libre après chaque jour de
+  copies. Seulement si la baisse est régulière, sur 5 jours au moins. Une fois dit, il le reste tant
+  que ce n'est pas à plus de 21 jours.
+- `W1685` : [le ménage ne peut plus se faire](reference-sauvegarde.md#quand-le-ménage-refuse). Les copies
+  continuent, mais les vieilles restent.
 
 ## Réseau
 

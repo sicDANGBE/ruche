@@ -104,8 +104,10 @@ struct Fichier {
     tags: Vec<String>,
     #[serde(default)]
     summary: Resume,
-    #[serde(default)]
-    ruche: Suite,
+    /// Absent : l'instantané n'est pas de nous, ou restic l'a récrit
+    /// (`restic tag`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ruche: Option<Suite>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -148,6 +150,21 @@ pub(crate) struct Precedent {
     pub(crate) arbre: Empreinte,
     pub(crate) date: SystemTime,
     pub(crate) memoire: bool,
+    /// Écrit par ce crate, pour un service, et pas récrit depuis.
+    pub(crate) a_nous: bool,
+}
+
+/// Ce que le ménage regarde d'un instantané.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Vue {
+    pub(crate) id: Empreinte,
+    pub(crate) arbre: Empreinte,
+    pub(crate) a_nous: bool,
+    pub(crate) machine: String,
+    pub(crate) service: String,
+    pub(crate) date: SystemTime,
+    pub(crate) octets: u64,
+    pub(crate) complet: bool,
 }
 
 impl Instantane {
@@ -174,7 +191,7 @@ impl Instantane {
                 total_files_processed: interne.fichiers,
                 total_bytes_processed: self.octets,
             },
-            ruche: Suite {
+            ruche: Some(Suite {
                 sautes: self.sautes,
                 changes: self.changes,
                 changes_pendant: self.changes_pendant.clone(),
@@ -184,7 +201,7 @@ impl Instantane {
                 alertes: self.alertes.clone(),
                 memoire: interne.memoire,
                 occupe: self.occupe,
-            },
+            }),
         };
         let json = serde_json::to_vec(&fichier)
             .map_err(|_| CoffreError::Interne("instantané impossible à écrire"))?;
@@ -197,6 +214,9 @@ impl Instantane {
         let f: Fichier = serde_json::from_slice(json).ok()?;
         let service = f.tags.iter().find_map(|t| t.strip_prefix(ETIQUETTE));
         let date = date_lue(&f.time)?;
+        let services = f.tags.iter().filter(|t| t.starts_with(ETIQUETTE)).count();
+        let a_nous = f.ruche.is_some() && services == 1 && service != Some("");
+        let ruche = f.ruche.unwrap_or_default();
         let instantane = Instantane {
             id,
             machine: f.hostname,
@@ -204,22 +224,23 @@ impl Instantane {
             date,
             chemins: f.paths,
             octets: f.summary.total_bytes_processed,
-            occupe: f.ruche.occupe,
+            occupe: ruche.occupe,
             nouveaux: f.summary.data_added_packed,
-            sautes: f.ruche.sautes,
-            changes: f.ruche.changes,
-            changes_pendant: f.ruche.changes_pendant,
+            sautes: ruche.sautes,
+            changes: ruche.changes,
+            changes_pendant: ruche.changes_pendant,
             complet: !f.tags.iter().any(|t| t == INCOMPLET),
-            non_copies_total: f.ruche.non_copies_total,
-            non_copies: f.ruche.non_copies,
-            remplaces: f.ruche.remplaces,
-            alertes: f.ruche.alertes,
+            non_copies_total: ruche.non_copies_total,
+            non_copies: ruche.non_copies,
+            remplaces: ruche.remplaces,
+            alertes: ruche.alertes,
         };
         let precedent = Precedent {
             id,
             arbre: f.tree,
             date,
-            memoire: f.ruche.memoire,
+            memoire: ruche.memoire,
+            a_nous,
         };
         Some((instantane, precedent))
     }
@@ -240,7 +261,7 @@ impl Depot {
     /// part.
     pub fn instantanes(&self) -> Result<Copies, CoffreError> {
         let mut instantanes = Vec::new();
-        let mut abimes = self.chaque_instantane(|i, _| instantanes.push(i))?;
+        let (mut abimes, _) = self.chaque_instantane(|i, _| instantanes.push(i))?;
         instantanes.sort_by_key(|i| (i.date, i.id));
         abimes.sort_unstable();
         let dates = abimes
@@ -254,6 +275,30 @@ impl Depot {
         })
     }
 
+    /// Tous les instantanés, en bref. Un seul illisible est une erreur : on ne
+    /// saurait pas ce dont il a besoin. De même s'il est listé puis introuvable, quand
+    /// `seuls` dit que personne d'autre ne peut l'avoir effacé.
+    pub(crate) fn vues(&self, seuls: bool) -> Result<Vec<Vue>, CoffreError> {
+        let mut vues = Vec::new();
+        let (abimes, absents) = self.chaque_instantane(|i, p| {
+            vues.push(Vue {
+                id: i.id,
+                arbre: p.arbre,
+                a_nous: p.a_nous,
+                machine: i.machine,
+                service: i.service,
+                date: i.date,
+                octets: i.octets,
+                complet: i.complet,
+            });
+        })?;
+        let absents = absents.iter().filter(|_| seuls);
+        match abimes.iter().chain(absents).next() {
+            Some(id) => Err(CoffreError::Altere(format!("{INSTANTANES}/{id}"))),
+            None => Ok(vues),
+        }
+    }
+
     /// Dernière copie du même service sur la même machine, et les instantanés
     /// abîmés.
     pub(crate) fn precedent(
@@ -262,7 +307,7 @@ impl Depot {
         service: &str,
     ) -> Result<(Option<Precedent>, Vec<Empreinte>), CoffreError> {
         let mut dernier: Option<Precedent> = None;
-        let abimes = self.chaque_instantane(|i, p| {
+        let (abimes, _) = self.chaque_instantane(|i, p| {
             if i.machine == machine
                 && i.service == service
                 && dernier.as_ref().is_none_or(|d| d.date <= p.date)
@@ -273,18 +318,27 @@ impl Depot {
         Ok((dernier, abimes))
     }
 
-    /// Passe chaque instantané à `faire`, et rend les noms des illisibles.
+    /// Passe chaque instantané à `faire`, et rend les noms des illisibles, puis de ceux
+    /// qui étaient listés et ne sont plus là.
     fn chaque_instantane(
         &self,
         mut faire: impl FnMut(Instantane, Precedent),
-    ) -> Result<Vec<Empreinte>, CoffreError> {
-        let mut abimes = Vec::new();
-        for (id, json) in self.instantanes_json()? {
-            match json.ok().and_then(|j| Instantane::lire(id, &j)) {
+    ) -> Result<(Vec<Empreinte>, Vec<Empreinte>), CoffreError> {
+        let (mut abimes, mut absents) = (Vec::new(), Vec::new());
+        for id in self.noms_instantanes()? {
+            let lu = match self.instantane_json(&id) {
+                Ok(None) => {
+                    absents.push(id);
+                    continue;
+                }
+                Ok(Some(j)) => Instantane::lire(id, &j),
+                Err(_) => None,
+            };
+            match lu {
                 Some((instantane, precedent)) => faire(instantane, precedent),
                 None => abimes.push(id),
             }
         }
-        Ok(abimes)
+        Ok((abimes, absents))
     }
 }

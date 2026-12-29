@@ -93,7 +93,7 @@ fn write_the_reference_export() {
 }
 
 fn exemple() -> Value {
-    serde_json::from_slice(&rejouer(JOURNAUX[1]).0.snapshot().exporter()).unwrap()
+    serde_json::from_slice(&rejouer(JOURNAUX[2]).0.snapshot().exporter()).unwrap()
 }
 
 fn lire(v: &Value) -> Result<Snapshot, StateError> {
@@ -181,7 +181,7 @@ fn audit_heads_of_one_machine_can_be_forgotten() {
 
 /// L'état de référence, qui accepte encore des ordres non signés.
 fn sans_signature() -> Store {
-    let mut s = rejouer(JOURNAUX[1]).0;
+    let mut s = rejouer(JOURNAUX[2]).0;
     let mut e = s.snapshot();
     e.poser("cluster/signe", None);
     s.restore(e);

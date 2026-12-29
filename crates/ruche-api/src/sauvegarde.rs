@@ -11,7 +11,7 @@ use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Decision, Identity, Verb, authorize};
-use ruche_config::{DisqueSpec, Genre, Kind, Lieu, Object, ObjectKey, ServiceSpec, UsageDisque};
+use ruche_config::{DisqueSpec, Genre, Kind, Object, ObjectKey, ServiceSpec, UsageDisque};
 use ruche_core::{Name, NameError, NamespacePath};
 use ruche_debug::trame::Trame;
 use ruche_state::{Placement, Store};
@@ -181,9 +181,22 @@ pub trait Sauvegardes: Send + Sync {
     fn etat_a_copier(&self) -> bool;
     /// Copie l'état de Ruche, ces services, puis l'état encore s'il a changé.
     fn tout<'a>(&'a self, services: &'a [ObjectKey]) -> BoxFuture<'a, Vec<Value>>;
-    /// Reconnaît un disque neuf ; faux s'il n'est pas déclaré. L'erreur : `code`,
-    /// `erreur` et `aide`.
-    fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, Value>>;
+    /// Reconnaît un disque neuf ; rien s'il n'est pas déclaré. S'il est ici : `dossier` et
+    /// `part`, ouverts aux autres machines. L'erreur : `code`, `erreur` et `aide`.
+    fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<Option<Value>, Value>>;
+    /// Accepte que la copie d'un service ait rétréci de plus de moitié, ou renonce à ses
+    /// données abîmées : le ménage de ses vieilles copies reprend. `vues` : les
+    /// `a_accepter` du tableau, tels que montrés ; autre chose est refusé. L'erreur :
+    /// `code`, `erreur` et `aide`.
+    fn accepter_petite(&self, service: &ObjectKey, vues: &[String]) -> Result<(), Value>;
+    /// Ce que `ruche status` doit dire du ménage : disques en panne, état de Ruche.
+    fn menage(&self) -> Vec<String>;
+    /// Ce qui ne va pas dans les copies de cette machine, un objet JSON par problème :
+    /// `code`, `titre`, `detail`, `remede`, et `dit` si la ligne du service le dit déjà. Le
+    /// titre ne change pas tant que le problème est le même.
+    fn problemes(&self) -> Vec<Value>;
+    /// Ce qu'un arrêt de Ruche couperait en ce moment : `copie` ou `restauration`.
+    fn occupation(&self) -> Option<&'static str>;
     /// Change la clé des copies de cette machine ; rend le nom du dépôt neuf.
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>>;
     /// Où en sont les copies de chaque service, sans toucher aux disques.
@@ -233,6 +246,11 @@ pub struct Restauration {
     /// Revenir au volume d'avant la dernière restauration, ou arrêter celle en
     /// cours.
     pub annuler: bool,
+    /// Ne plus attendre les fichiers qui arrivent encore (`demarrer_apres`).
+    pub renoncer: bool,
+    /// La dernière copie d'avant cette heure, en secondes Unix. Sur le disque d'une autre
+    /// machine, tout ce qui y est arrivé depuis est ignoré, et ce qui en a été jeté revient.
+    pub avant: Option<u64>,
 }
 
 /// La machine qui a les volumes d'un service, et donc le copie.
@@ -273,11 +291,10 @@ impl Porteur {
         }
     }
 
-    /// Vrai si ce disque est branché sur elle. Seule, une machine peut avoir changé
-    /// de nom : le disque est le sien.
+    /// Vrai si elle copie sur ce disque sans passer par une autre. Seule, une machine peut
+    /// avoir changé de nom : le disque est le sien.
     pub fn a(&self, d: &DisqueSpec) -> bool {
-        let Lieu::Vm { machine, .. } = &d.lieu;
-        !self.perdue && self.nom.as_ref().is_none_or(|n| machine.as_str() == n)
+        !self.perdue && self.nom.as_ref().is_none_or(|n| d.lieu.joint_de(n))
     }
 }
 
@@ -294,7 +311,8 @@ fn a_garder(s: &ServiceSpec) -> bool {
 }
 
 /// Pourquoi les données d'un service ne sont copiées nulle part ; `None` si elles
-/// ont un disque où aller, sur la machine qui les a, ou s'il n'y en a pas.
+/// ont un disque où aller, ou s'il n'y en a pas. Un disque par défaut ne sert qu'à sa
+/// machine ; un disque nommé, à toutes celles du cluster.
 pub fn sans_copie(state: &Store, p: &Placement, s: &ServiceSpec) -> Option<String> {
     let porteur = Porteur::de(state, p, s);
     // Sa machine est perdue : c'est dit autrement.
@@ -308,15 +326,23 @@ pub fn sans_copie(state: &Store, p: &Placement, s: &ServiceSpec) -> Option<Strin
         ));
     }
     let choisi = |d: &DisqueSpec| match &s.sauvegarde {
-        Some(r) => r.vers.contains(&d.name),
-        None => d.defaut,
+        Some(r) => r.vers.contains(&d.name) && (porteur.a(d) || dans_le_cluster(p, d)),
+        None => d.defaut && porteur.a(d),
     };
-    let un = disques(state).any(|d| choisi(d) && porteur.a(d));
+    let un = disques(state).any(choisi);
     (!un).then(|| "aucune sauvegarde : ses données ne sont copiées nulle part".into())
 }
 
-/// Disques que `vers` nomme et qui sont sur une autre machine que le service, avec
-/// leur machine ; et celle du service.
+/// Vrai si la machine de ce disque se joint d'ici.
+fn dans_le_cluster(p: &Placement, d: &DisqueSpec) -> bool {
+    let Some(machine) = d.lieu.machine() else {
+        return true;
+    };
+    matches!(p, Placement::Cluster { registre, .. } if registre.nommee(machine.as_str()).is_some())
+}
+
+/// Disques que `vers` nomme et dont la machine n'est pas dans le cluster, avec leur
+/// machine ; et celle du service.
 pub(crate) fn vers_ailleurs(
     state: &Store,
     p: &Placement,
@@ -327,13 +353,46 @@ pub(crate) fn vers_ailleurs(
     if porteur.temoin || porteur.perdue {
         return None;
     }
-    let loin = disques(state).filter(|d| r.vers.contains(&d.name) && !porteur.a(d));
-    let loin = loin.map(|d| {
-        let Lieu::Vm { machine, .. } = &d.lieu;
-        (d.name.clone(), machine.clone())
-    });
+    let loin = disques(state)
+        .filter(|d| r.vers.contains(&d.name) && !porteur.a(d) && !dans_le_cluster(p, d));
+    let loin = loin.filter_map(|d| Some((d.name.clone(), d.lieu.machine()?.clone())));
     let loin: Vec<_> = loin.collect();
     (!loin.is_empty()).then(|| (porteur.nom.unwrap_or_default(), loin))
+}
+
+/// Ceux de [`chez_les_autres`] que ce service n'avait pas avant.
+pub(crate) fn nouveaux_ailleurs(
+    (avant, p_avant): (&Store, &Placement),
+    (apres, p_apres): (&Store, &Placement),
+    s: &ServiceSpec,
+) -> BTreeMap<Name, Name> {
+    let mut chez = chez_les_autres(apres, p_apres, s);
+    let k = ObjectKey {
+        kind: Kind::Service,
+        namespace: s.namespace.clone(),
+        name: s.name.clone(),
+    };
+    if let Some(Object::Service(a)) = avant.get(&k).map(|v| &v.value) {
+        let deja = chez_les_autres(avant, p_avant, a);
+        chez.retain(|d, _| !deja.contains_key(d));
+    }
+    chez
+}
+
+/// Disques d'autres machines du cluster où ce service se copie, avec leur machine : elles
+/// n'y ouvrent rien sans `ruche disque accepter`.
+fn chez_les_autres(state: &Store, p: &Placement, s: &ServiceSpec) -> BTreeMap<Name, Name> {
+    let porteur = Porteur::de(state, p, s);
+    let Some(r) = s.sauvegarde.as_ref().filter(|_| !porteur.temoin) else {
+        return BTreeMap::new();
+    };
+    if porteur.perdue {
+        return BTreeMap::new();
+    }
+    let loin = disques(state)
+        .filter(|d| r.vers.contains(&d.name) && !porteur.a(d) && dans_le_cluster(p, d));
+    let loin = loin.filter_map(|d| Some((d.name.clone(), d.lieu.machine()?.clone())));
+    loin.collect()
 }
 
 /// Ce qui ne se copie pas d'ici, par machine : `machine`, `services`, et `temoin` ou
@@ -414,8 +473,20 @@ impl Sauvegardes for SansSauvegardes {
     fn tout<'a>(&'a self, _: &'a [ObjectKey]) -> BoxFuture<'a, Vec<Value>> {
         Box::pin(async { vec![] })
     }
-    fn accepter<'a>(&'a self, _: &'a Name) -> BoxFuture<'a, Result<bool, Value>> {
-        Box::pin(async { Ok(false) })
+    fn accepter<'a>(&'a self, _: &'a Name) -> BoxFuture<'a, Result<Option<Value>, Value>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn accepter_petite(&self, _: &ObjectKey, _: &[String]) -> Result<(), Value> {
+        Err(json!({ "code": "R1724", "erreur": "pas de copies sur ce serveur" }))
+    }
+    fn menage(&self) -> Vec<String> {
+        vec![]
+    }
+    fn problemes(&self) -> Vec<Value> {
+        vec![]
+    }
+    fn occupation(&self) -> Option<&'static str> {
+        None
     }
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async { Err("pas de copies sur ce serveur".into()) })
@@ -630,13 +701,61 @@ pub(crate) async fn accept(ctx: &ApiContext, id: &Identity, nom: &str) -> Respon
         return unavailable(&e);
     }
     match ctx.sauvegardes.accepter(&nom).await {
-        Ok(true) => json_body(StatusCode::OK, json!({ "disque": nom })),
-        Ok(false) => error(
+        Ok(Some(mut v)) => {
+            v["disque"] = json!(nom);
+            json_body(StatusCode::OK, v)
+        }
+        Ok(None) => error(
             StatusCode::NOT_FOUND,
             format!("aucun disque de sauvegarde « {nom} »"),
             Some("les disques déclarés : `ruche get disque`"),
         ),
         Err(e) => json_body(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Acceptees {
+    vues: Vec<String>,
+}
+
+/// `POST /v1/sauvegarde/accepter/<namespace>/<service>` : la copie a rétréci, et c'est
+/// voulu ; ou ses données abîmées ne reviendront pas.
+pub(crate) async fn accept_smaller(
+    ctx: &ApiContext,
+    id: &Identity,
+    namespace: NamespacePath,
+    name: Name,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "sauvegarde-accepter";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let v = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Acceptees { vues } = match serde_json::from_value(v) {
+        Ok(d) => d,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string(), None),
+    };
+    let k = ObjectKey {
+        kind: Kind::Service,
+        namespace,
+        name,
+    };
+    if let Some(r) = pas_ici(ctx, &k, "ruche sauvegarde accepter") {
+        note(ctx, id, ACTION, &k.to_string(), Outcome::Refus).await;
+        return r;
+    }
+    if let Err(e) = commit(ctx, id, ACTION, &k.to_string(), Outcome::Ok, None).await {
+        return unavailable(&e);
+    }
+    match ctx.sauvegardes.accepter_petite(&k, &vues) {
+        Ok(()) => json_body(StatusCode::OK, json!({ "service": k.to_string() })),
+        Err(e) => json_body(StatusCode::CONFLICT, e),
     }
 }
 
@@ -685,6 +804,56 @@ mod tests {
         assert_eq!(&*mot, "tres-secret");
         let texte = format!("{:?}", Ok::<_, ()>(mot));
         assert_eq!(texte, "Ok(MotDePasse(***))");
+    }
+
+    /// Dit une fois, quand le service commence à s'y copier.
+    #[test]
+    fn a_disk_of_another_machine_is_new_only_once() {
+        use ruche_lien::{ClePublique, Role};
+        use ruche_state::{Bus, Command, Registre};
+        let k = |n: u8| ClePublique::depuis([n; 32]);
+        let mut registre = Registre::nouveau("dsm01".parse().unwrap(), k(1), vec![]);
+        registre.ajouter("pc".parse().unwrap(), k(2), Role::Confiance, vec![]);
+        let p = Placement::Cluster { moi: 1, registre };
+        let mettre = |etat: &mut Store, toml: &str| {
+            let o = ruche_config::load("t.toml".as_ref(), toml).unwrap().object;
+            etat.apply(Command::Put(Box::new(o.clone())));
+            o
+        };
+        let mut etat = Store::new(Bus::new(4));
+        for (nom, machine) in [("coffre", "dsm01"), ("chez-pc", "pc"), ("parti", "vieux")] {
+            mettre(
+                &mut etat,
+                &format!(
+                    "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"{nom}\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"{machine}\"\ndossier = \"/mnt/{nom}\"\nusage = \"sauvegarde\"\n"
+                ),
+            );
+        }
+        let mut poser = |vers: &str| {
+            let avant = etat.copie();
+            let toml = format!(
+                "api = \"ruche/v1\"\nkind = \"service\"\nname = \"base\"\nnamespace = \"a/x\"\nnode = \"dsm01\"\n[image]\nref = \"docker.io/x/y@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.data]\npath = \"/data\"\n[sauvegarde]\nvers = [{vers}]\n",
+                "a".repeat(64)
+            );
+            let Object::Service(s) = mettre(&mut etat, &toml) else {
+                panic!("un service");
+            };
+            etat.apply(Command::choisir(&s.namespace, &s.name, Some(1)));
+            let neufs = nouveaux_ailleurs((&avant, &p), (&etat, &p), &s).into_iter();
+            neufs
+                .map(|(d, m)| format!("{d} {m}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for (vers, attendu) in [
+            ("\"coffre\"", ""),
+            ("\"coffre\", \"chez-pc\", \"parti\"", "chez-pc pc"),
+            ("\"coffre\", \"chez-pc\"", ""),
+            ("\"coffre\"", ""),
+            ("\"chez-pc\"", "chez-pc pc"),
+        ] {
+            assert_eq!(poser(vers), attendu, "{vers}");
+        }
     }
 
     #[test]

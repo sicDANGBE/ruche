@@ -27,6 +27,11 @@ pub async fn lire(
                 continue;
             }
         };
+        c.loin = depots
+            .iter()
+            .filter(|d| d.loin.is_some())
+            .cloned()
+            .collect();
         let (vides, fermes): (Vec<_>, Vec<_>) =
             refuses.into_iter().partition(|(_, e)| e.code == "R1726");
         if copie.is_none() {

@@ -470,6 +470,9 @@ impl<F: Fn(&str) -> io::Result<()> + Send + Sync> Support for Espion<F> {
     fn effacer(&self, nom: &str) -> io::Result<()> {
         self.0.effacer(nom)
     }
+    fn deplacer(&self, de: &str, vers: &str) -> io::Result<()> {
+        self.0.deplacer(de, vers)
+    }
 }
 
 #[test]

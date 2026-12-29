@@ -3,14 +3,16 @@
 //! disque avance ou qu'il n'en attend rien ; au bout d'un silence, le démon
 //! renonce.
 
-use std::io;
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, SystemTime};
 
-use ruche_coffre::{Avance, Dossier, Support};
+use ruche_coffre::{Avance, Distant, Dossier, Support};
+
+use super::processus::{Lieu, Place};
 
 /// Où en sont les appels au disque.
 #[derive(Debug, Default)]
@@ -20,10 +22,20 @@ struct Appels {
     avance: Avance,
 }
 
+/// Où est le dépôt.
+#[derive(Debug)]
+enum Depot {
+    Ici(Dossier),
+    /// Chez une autre machine.
+    Loin(Distant<UnixStream>),
+    /// Dans un stockage S3.
+    S3(Arc<ruche_coffre::s3::S3>),
+}
+
 /// Le dépôt, et le compte de ce qu'on lui demande.
 #[derive(Debug)]
 pub struct Surveille {
-    dossier: Dossier,
+    depot: Depot,
     appels: Arc<Appels>,
     #[cfg(test)]
     racine: std::path::PathBuf,
@@ -32,22 +44,44 @@ pub struct Surveille {
 impl Surveille {
     /// Ouvre un dépôt. À faire après [`Battement::lancer`] : ouvrir attend déjà
     /// le disque.
-    pub fn ouvrir(racine: &Path, b: &Battement) -> io::Result<Self> {
-        let appels = b.appels.clone();
-        let dossier = appels.compter(|| Dossier::suivi(racine, appels.avance.clone()))?;
+    pub fn ouvrir(place: &Place, b: &Battement) -> io::Result<Self> {
+        let (appels, avance) = (b.appels.clone(), b.appels.avance.clone());
+        let depot = appels.compter(|| match (&place.loin, &place.lieu) {
+            (_, Lieu::S3(s)) => Ok(Depot::S3(s.clone())),
+            (Some((canal, loin)), _) => {
+                let canal = canal.try_clone()?;
+                let d = Distant::new(canal, avance, loin.patience, loin.fige);
+                Ok(Depot::Loin(d))
+            }
+            (None, _) => Dossier::suivi(&place.depot, avance).map(Depot::Ici),
+        })?;
         Ok(Surveille {
-            dossier,
+            depot,
             appels,
             #[cfg(test)]
-            racine: racine.to_owned(),
+            racine: place.depot.clone(),
         })
     }
 
-    fn faire<T>(&self, f: impl FnOnce(&Dossier) -> T) -> T {
+    fn faire<T>(&self, f: impl FnOnce(&dyn Support) -> T) -> T {
         self.appels.compter(|| {
             #[cfg(test)]
             super::tests::attendre_le_disque(&self.racine);
-            f(&self.dossier)
+            match &self.depot {
+                Depot::Ici(d) => f(d),
+                Depot::Loin(d) => f(d),
+                Depot::S3(d) => f(&**d),
+            }
+        })
+    }
+
+    /// Octets libres, et taille du disque. Chez une autre machine : ce qu'elle nous laisse.
+    /// Dans un stockage S3, la place n'a pas de limite connue : l'erreur le dit.
+    pub fn libre(&self) -> io::Result<(u64, u64)> {
+        self.appels.compter(|| match &self.depot {
+            Depot::Ici(d) => d.libre(),
+            Depot::Loin(d) => d.place(),
+            Depot::S3(_) => Err(io::ErrorKind::Unsupported.into()),
         })
     }
 }
@@ -84,8 +118,23 @@ impl Support for Surveille {
     fn effacer(&self, nom: &str) -> io::Result<()> {
         self.faire(|d| d.effacer(nom))
     }
+    fn deplacer(&self, de: &str, vers: &str) -> io::Result<()> {
+        self.faire(|d| d.deplacer(de, vers))
+    }
+    fn effacer_vides(&self, dossier: &str) -> io::Result<()> {
+        self.faire(|d| d.effacer_vides(dossier))
+    }
     fn nettoyer(&self) -> io::Result<()> {
-        self.faire(Support::nettoyer)
+        self.faire(|d| d.nettoyer())
+    }
+    fn cache(&self) -> bool {
+        self.faire(|d| d.cache())
+    }
+    fn sans_cache(&self) {
+        self.faire(|d| d.sans_cache())
+    }
+    fn garde(&self) -> bool {
+        matches!(self.depot, Depot::Loin(_))
     }
 }
 
@@ -120,6 +169,65 @@ impl Battement {
             arret: Some(arret),
             fil: Some(fil),
         }
+    }
+}
+
+/// Canal de la machine dont on tient le dépôt : l'attendre, elle, n'est pas attendre le
+/// disque. Tout le reste du temps, si.
+pub struct Client<'a> {
+    canal: &'a UnixStream,
+    appels: &'a Appels,
+}
+
+impl Battement {
+    /// Attend le disque pendant tout `f`.
+    pub(super) fn compter<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.appels.compter(f)
+    }
+
+    /// Le disque sert à ce client, jusqu'à ce qu'on le lâche.
+    pub fn client<'a>(&'a self, canal: &'a UnixStream) -> Client<'a> {
+        self.appels.en_cours.fetch_add(1, SeqCst);
+        Client {
+            canal,
+            appels: &self.appels,
+        }
+    }
+
+    /// Compte ce que le disque avance.
+    pub fn avance(&self) -> Avance {
+        self.appels.avance.clone()
+    }
+}
+
+impl Client<'_> {
+    fn attendre<T>(&mut self, f: impl FnOnce(&UnixStream) -> T) -> T {
+        self.appels.en_cours.fetch_sub(1, SeqCst);
+        let r = f(self.canal);
+        self.appels.en_cours.fetch_add(1, SeqCst);
+        r
+    }
+}
+
+impl Drop for Client<'_> {
+    fn drop(&mut self) {
+        self.appels.en_cours.fetch_sub(1, SeqCst);
+    }
+}
+
+impl Read for Client<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.attendre(|mut c| c.read(b))
+    }
+}
+
+impl Write for Client<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.attendre(|mut c| c.write(b))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
