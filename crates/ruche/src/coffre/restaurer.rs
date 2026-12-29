@@ -251,9 +251,19 @@ pub(super) struct Coupure {
     pub(super) arret: watch::Receiver<bool>,
     pub(super) annule: watch::Receiver<bool>,
     pub(super) recu: mpsc::Receiver<Trame>,
+    /// Ce n'est qu'un essai : il ne retient ni le disque, ni la machine d'où il lit.
+    pub(super) essai: bool,
 }
 
 impl Coupure {
+    /// Pour quoi lire un dépôt.
+    fn lire(&self) -> Usage {
+        match self.essai {
+            true => Usage::Essayer,
+            false => Usage::Lire,
+        }
+    }
+
     /// Attend une raison d'arrêter. `accord` : ou l'accord, rendu par `None`.
     async fn ecouter(&mut self, accord: bool) -> Option<Echec> {
         let client = async {
@@ -900,6 +910,7 @@ impl Coffre {
             arret: self.arret.subscribe(),
             annule,
             recu,
+            essai: false,
         };
         let s = self.service(&r.service)?;
         if r.annuler {
@@ -974,7 +985,7 @@ impl Coffre {
                 let mut date = None;
                 if !muet {
                     match coupure
-                        .sous(self.copies(&depuis, &nom(&r.service), Usage::Lire))
+                        .sous(self.copies(&depuis, &nom(&r.service), coupure.lire()))
                         .await
                     {
                         Ok((l, _)) => date = l.last().map(|i| secondes(i.date)),
@@ -1160,13 +1171,13 @@ impl Coffre {
         // Une suite ou un essai dure des heures : personne d'autre n'attend sa fin.
         let quoi = match usage {
             Usage::Suivre => "suite",
-            Usage::Essayer => "essai",
+            Usage::Essayer | Usage::RendreAPart => "essai",
             _ => "lecture",
         };
         let tour = self.file(&format!("{quoi} {}", d.name)).lock_owned().await;
         let but = match (depuis.avant, usage) {
             (Some(t), _) => But::Avant(t),
-            (None, Usage::Essayer) => But::Essayer,
+            (None, Usage::Essayer | Usage::RendreAPart) => But::Essayer,
             (None, _) => But::Lire,
         };
         let porte = match (&depuis.depot, &source.dossier) {
@@ -1410,7 +1421,7 @@ impl Coffre {
             let mut visee = None;
             let essai = async {
                 let (copies, abimees) = coupure
-                    .sous(self.copies(&depuis, &service, Usage::Lire))
+                    .sous(self.copies(&depuis, &service, coupure.lire()))
                     .await?;
                 illisibles.push((d.name.clone(), abimees));
                 // Chez une autre machine, l'heure d'arrivée a déjà trié, à son horloge.
@@ -1515,7 +1526,7 @@ impl Coffre {
         coupure: &mut Coupure,
     ) -> Result<(), Echec> {
         let mut e = coupure
-            .sous(self.relire(&c.depuis, Usage::Lire, vec![], None))
+            .sous(self.relire(&c.depuis, coupure.lire(), vec![], None))
             .await?;
         e.dire(&Ordre::Verifier(c.copie.id.to_string())).await?;
         let quoi = format!(
@@ -1611,7 +1622,7 @@ impl Coffre {
         let reserve = self
             .assez_de_place(s, &choisie.copie, export, &volumes, 0, &mut alertes)
             .await?;
-        let neufs = Lieux::new(&racine, &service).neufs();
+        let neufs = Lieux::new(&racine, &service).neufs(coupure.essai);
         let tot = s.sauvegarde.as_ref().map(|r| r.demarrer_apres.clone());
         let mut tot = tot.unwrap_or_default();
         if !tot.is_empty() && self.vidable(&choisie.depuis)? {
@@ -1657,7 +1668,8 @@ impl Coffre {
                 if !abimee(&r) {
                     self.essais.mesurer(&service, |m| {
                         let disque = choisie.depuis.disque.name.as_str();
-                        m.noter(disque, Mesuree::new(r.octets, debut.elapsed(), true));
+                        let lu = Mesuree::new(r.octets, debut.elapsed(), true);
+                        m.noter(disque, lu);
                         if !r.restes.is_empty() {
                             m.noter_premiers(&tot, r.octets);
                         }
@@ -1811,7 +1823,11 @@ impl Coffre {
                 (vec![(TOUT.to_owned(), vers.dossier.clone())], ordre)
             }
         };
-        let ouvert = self.relire(&c.depuis, Usage::Rendre, dossiers, None);
+        let usage = match coupure.essai {
+            true => Usage::RendreAPart,
+            false => Usage::Rendre,
+        };
+        let ouvert = self.relire(&c.depuis, usage, dossiers, None);
         let mut e = coupure.sous(ouvert).await?;
         e.dire(&ordre).await?;
         let suivi = self.suivre(&mut e, "restauration", reserve, poste, coupure);
@@ -1845,11 +1861,12 @@ impl Coffre {
         let neufs = self.hote.neufs(s, noms, &vers.dossier);
         let neufs = coupure.sous(neufs).await?;
         poste.avis("démarrage de la base à part, sans réseau").await;
-        let banc = coupure.sous(self.hote.a_part(s, neufs)).await?;
+        let banc = coupure
+            .sous(self.hote.a_part(s, neufs, coupure.essai))
+            .await?;
 
         let (lecture, ecriture) = tube()?;
-        let usage = if essai { Usage::Essayer } else { Usage::Lire };
-        let ouvert = self.relire(&c.depuis, usage, vec![], Some(ecriture));
+        let ouvert = self.relire(&c.depuis, coupure.lire(), vec![], Some(ecriture));
         let mut enfant = coupure.sous(ouvert).await?;
         let rate = |e: String| Echec::new("R1729", format!("`[load]` : {e}"));
         let (mut entree, mut fin) = banc.charger(load).map_err(rate)?;
@@ -1947,7 +1964,7 @@ impl Coffre {
         self.essais.mesurer(&nom(&cle_objet(s)), |m| {
             let duree = debut.elapsed().saturating_sub(en_plus);
             let disque = c.depuis.disque.name.as_str();
-            m.noter(disque, Mesuree::new(c.copie.octets, duree, true));
+            m.noter(disque, Mesuree::new(c.copie.octets, duree, true).base());
         });
         Ok(Rechargee {
             sans_verrou,
@@ -2517,7 +2534,7 @@ impl Coffre {
                     .map_or(0, |c| c.octets);
                 let tot = s.sauvegarde.as_ref().filter(|_| !sujet.base);
                 let tot = tot.map_or(&[][..], |r| &r.demarrer_apres);
-                l["reprise"] = self.essais.estimer(&nom, premier, octets, tot);
+                l["reprise"] = self.essais.estimer(&nom, premier, octets, tot, sujet.base);
             }
             [l["reste"], l["manques"]] = self.reste_json(&nom);
             lignes.push(l);

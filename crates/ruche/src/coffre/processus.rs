@@ -93,6 +93,8 @@ pub enum Usage {
     Essayer,
     /// Relire un dépôt, et rendre une copie dans des volumes neufs.
     Rendre,
+    /// De même, pour un essai de restauration.
+    RendreAPart,
     /// Relire un dépôt, et finir de rendre une copie à un service qui tourne.
     Suivre,
     /// Dire quels dépôts de cette machine sont sur le disque, sans en ouvrir un.
@@ -261,6 +263,7 @@ impl Mission {
             | Usage::Essayer
             | Usage::Relire
             | Usage::Rendre
+            | Usage::RendreAPart
             | Usage::Suivre
             | Usage::Chercher(_)
             | Usage::Sonder
@@ -669,7 +672,7 @@ fn mener(canal: &UnixStream) -> Result<(), Echec> {
         distant: monte,
         cache: m.cache,
         volumes: m.volumes,
-        rendre: matches!(m.usage, Usage::Rendre | Usage::Suivre),
+        rendre: matches!(m.usage, Usage::Rendre | Usage::RendreAPart | Usage::Suivre),
     };
     enfermer(vue).map_err(interne)?;
     servir(canal, place)

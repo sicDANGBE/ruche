@@ -51,6 +51,9 @@ const RELANCE: Duration = Duration::from_secs(15);
 const DERNIERS: u32 = 5;
 /// Début du nom de tout ce qui est à part.
 const DEBUT: &str = "reprise-";
+/// Ce que les instances d'un essai lisent, et écrivent, par seconde, toutes ensemble : le
+/// disque est aussi celui des services.
+const DEBIT: u64 = 64 << 20;
 /// Fin de la sortie d'une commande, gardée pour dire pourquoi elle a échoué.
 const DERNIERS_MOTS: usize = 2 << 10;
 
@@ -89,6 +92,9 @@ pub struct Bancs {
     pub dossier: PathBuf,
     /// cgroup des applications ; le leur est à côté.
     pub cgroup: PathBuf,
+    /// Dossier de leurs réseaux, à part de ceux des vrais services : un service peut
+    /// s'appeler `reprise`.
+    pub reseaux: PathBuf,
     /// Secrets des services.
     pub secrets: SecretReader,
 }
@@ -138,6 +144,16 @@ fn appreter(s: &ServiceSpec, secrets: &impl Secrets) -> Result<Apprete, Echec> {
 }
 
 impl Bancs {
+    /// Ceux de ce dossier de données ; `cgroup` : celui des applications.
+    pub fn new(data: &Path, cgroup: PathBuf, secrets: SecretReader) -> Self {
+        Bancs {
+            dossier: data.join("reprises"),
+            cgroup,
+            reseaux: reseaux(data),
+            secrets,
+        }
+    }
+
     fn outil(&self) -> Result<DebugRuntime, Echec> {
         let mut cgroup = self.cgroup.as_os_str().to_owned();
         cgroup.push("-reprise");
@@ -147,42 +163,31 @@ impl Bancs {
 
     /// Efface ce qu'un démon tué a laissé.
     pub async fn balayer(&self, driver: &RuntimeDriver) {
-        self.balayer_instances(driver).await;
-        // Celui d'un projet n'est à aucune instance.
-        let reseaux = driver.netns("");
-        for r in std::fs::read_dir(reseaux).into_iter().flatten().flatten() {
-            let a_part = r.file_name().to_string_lossy().starts_with(DEBUT);
-            if a_part && let Err(e) = link::delete_netns(&r.path()) {
-                ruche_journal::warn!("réseau d'un essai coupé non effacé : {e}");
+        if self.dossier.exists() {
+            let nettoye = async { self.outil()?.prepare().await.map_err(rate) };
+            match nettoye.await {
+                // Jusqu'à la 0.5.0, leurs réseaux étaient avec ceux des services.
+                Ok(ids) => ids.iter().for_each(|id| oublier_reseau(&driver.netns(id))),
+                Err(e) => {
+                    ruche_journal::warn!("instance d'une restauration coupée non effacée : {e}");
+                }
             }
         }
+        balayer_reseaux(&self.reseaux);
     }
 
-    async fn balayer_instances(&self, driver: &RuntimeDriver) {
-        if !self.dossier.exists() {
-            return;
-        }
-        let nettoye = async {
-            let ids = self.outil()?.prepare().await.map_err(rate)?;
-            for id in ids {
-                let _ = link::delete_netns(&driver.netns(&id));
-            }
-            Ok::<_, Echec>(())
-        };
-        if let Err(e) = nettoye.await {
-            ruche_journal::warn!("instance d'une restauration coupée non effacée : {e}");
-        }
-    }
-
-    /// Lance `s` sur ces volumes, et attend qu'il soit prêt.
+    /// Lance `s` sur ces volumes, et attend qu'il soit prêt. `essai` : son disque est freiné ;
+    /// une vraie restauration va aussi vite qu'elle peut.
     pub async fn lancer(
         &self,
         driver: &RuntimeDriver,
         s: &ServiceSpec,
         volumes: Vec<(String, PathBuf)>,
         plage: UidRange,
+        essai: bool,
     ) -> Result<Base, Echec> {
-        let base = self.demarrer(driver, s, &volumes, plage, None).await?;
+        let ou = if essai { Ou::Essai } else { Ou::Seul };
+        let base = self.demarrer(driver, s, &volumes, plage, ou).await?;
         let max = patience(s);
         match base.attendre(s, Instant::now() + max).await {
             Ok(()) => Ok(base),
@@ -212,7 +217,7 @@ impl Bancs {
         self.outil()?.creer_cgroups().map_err(rate)?;
         let net = driver.project_net(ns).await.map_err(rate)?;
         let noms = services.iter().map(|(s, _)| s.name.clone()).collect();
-        let salle = Salle::ouvrir(driver, ns, net, noms).await?;
+        let salle = Salle::ouvrir(&self.reseaux, ns, net, noms).await?;
         let vies = services.iter().enumerate().map(|(i, (s, volumes))| {
             let place = (&salle, i);
             async move {
@@ -254,7 +259,7 @@ impl Bancs {
         let addr = salle.adresse(place)?;
         let mut attente = RYTHME;
         loop {
-            let lance = self.demarrer(driver, s, volumes, plage, Some((salle, addr)));
+            let lance = self.demarrer(driver, s, volumes, plage, Ou::Salle(salle, addr));
             let base = lance.await.map_err(|e| e.sans_detail().to_string())?;
             let code = match base.attendre(s, limite).await {
                 Ok(()) => {
@@ -276,37 +281,37 @@ impl Bancs {
         }
     }
 
-    /// Lance `s` sans attendre qu'il soit prêt ; seul, ou dans cette salle, à cette adresse.
+    /// Lance `s` sans attendre qu'il soit prêt.
     async fn demarrer(
         &self,
         driver: &RuntimeDriver,
         s: &ServiceSpec,
         volumes: &[(String, PathBuf)],
         plage: UidRange,
-        salle: Option<(&Salle, Ipv4Addr)>,
+        ou: Ou<'_>,
     ) -> Result<Base, Echec> {
         let rt = self.outil()?;
         // Une seconde restauration a peut-être sa propre instance : ne rien balayer.
         rt.creer_cgroups().map_err(rate)?;
         let mut id = nouvel_id();
-        if let Some((_, addr)) = salle {
+        if let Ou::Salle(_, addr) = ou {
             // Lancés au même instant, ils n'ont pas le même nom.
             id = format!("{id}-{}", addr.octets()[3]);
         }
-        let netns = driver.netns(&id);
+        let a = appreter(s, &self.secrets)?;
+        let netns = Reseau::creer(link::netns_path(&self.reseaux, &id)).await?;
+        let espace = netns.0.clone();
         let mut base = Base {
-            sonde: match salle {
+            sonde: match ou {
                 // Comme en vrai : jointe de dehors, à son adresse.
-                Some((salle, addr)) => (salle.netns.clone(), addr),
-                None => (netns.clone(), Ipv4Addr::LOCALHOST),
+                Ou::Salle(salle, addr) => (salle.netns.0.clone(), addr),
+                Ou::Seul | Ou::Essai => (espace.clone(), Ipv4Addr::LOCALHOST),
             },
-            netns,
+            netns: Some(netns),
             id,
             rt,
             _garde: None,
-            fermee: false,
         };
-        let a = appreter(s, &self.secrets)?;
         let montes = s.volumes.iter().filter_map(|(n, v)| {
             let (_, host) = volumes.iter().find(|(m, _)| m == n.as_str())?;
             Some(VolumeMount {
@@ -315,14 +320,12 @@ impl Bancs {
             })
         });
         let montes: Vec<_> = montes.collect();
-        let netns = base.netns.clone();
-        sur_le_reseau(move || link::create_netns(&netns)).await?;
-        let (addr, passerelle) = match salle {
-            Some((salle, addr)) => {
-                salle.relier(&base.id, &base.netns, addr).await?;
+        let (addr, passerelle) = match ou {
+            Ou::Salle(salle, addr) => {
+                salle.relier(&base.id, &espace, addr).await?;
                 (addr, salle.net.gateway)
             }
-            None => (Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST),
+            Ou::Seul | Ou::Essai => (Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST),
         };
         let dossier = base.rt.dir(&base.id);
         let pret = driver.apart(
@@ -331,19 +334,72 @@ impl Bancs {
             &a.service,
             plage,
             montes,
-            (&base.netns, addr, passerelle),
+            (&espace, addr, passerelle),
             &a.env,
             &a.fichiers,
         );
         let (spec, secret) = pret.await.map_err(rate)?;
+        if !matches!(ou, Ou::Seul) {
+            let freine = base.rt.freiner(&base.id, driver.racine_volumes(), DEBIT);
+            if let Err(e) = freine {
+                ruche_journal::info!("{} : disque de l'essai non freiné : {e}", s.name);
+            }
+        }
         base._garde = Some(base.rt.copy(&spec, secret, VIE).await.map_err(rate)?);
         Ok(base)
+    }
+}
+
+fn reseaux(data: &Path) -> PathBuf {
+    data.join("netns-reprises")
+}
+
+/// Aucune instance à part ne tourne encore : tout y est à effacer.
+fn balayer_reseaux(dossier: &Path) {
+    for r in std::fs::read_dir(dossier).into_iter().flatten().flatten() {
+        oublier_reseau(&r.path());
     }
 }
 
 fn nouvel_id() -> String {
     let heure = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     format!("{DEBUT}{:x}", heure.map_or(0, |d| d.as_nanos()))
+}
+
+/// Où lancer une instance à part.
+#[derive(Clone, Copy)]
+enum Ou<'a> {
+    /// Seule, pour une vraie restauration.
+    Seul,
+    /// Seule, pour un essai.
+    Essai,
+    /// Avec tout son projet, à cette adresse, pour un essai.
+    Salle(&'a Salle, Ipv4Addr),
+}
+
+/// Un espace réseau à part, effacé quand il disparaît.
+#[derive(Debug)]
+struct Reseau(PathBuf);
+
+impl Reseau {
+    async fn creer(chemin: PathBuf) -> Result<Reseau, Echec> {
+        Reseau::avec(chemin, link::create_netns).await
+    }
+
+    /// Le crée par `f`. Coupé pendant ce temps, il est effacé dès que `f` a fini.
+    async fn avec(
+        chemin: PathBuf,
+        f: impl FnOnce(&Path) -> Result<(), NetError> + Send + 'static,
+    ) -> Result<Reseau, Echec> {
+        let r = Reseau(chemin);
+        sur_le_reseau(move || f(&r.0).map(|()| r)).await
+    }
+}
+
+impl Drop for Reseau {
+    fn drop(&mut self) {
+        oublier_reseau(&self.0);
+    }
 }
 
 async fn sur_le_reseau<T: Send + 'static>(
@@ -374,42 +430,32 @@ pub struct Releve {
 /// fassent les services : il n'y a pas de chemin, et non une règle qui le ferme.
 #[derive(Debug)]
 struct Salle {
-    netns: PathBuf,
+    netns: Reseau,
     net: ProjectNet,
     ns: NamespacePath,
     /// Adresses des services, vides tant qu'ils ne sont pas prêts.
     prets: Mutex<BTreeMap<Name, Vec<Ipv4Addr>>>,
     zone: watch::Sender<Arc<Zone>>,
-    dns: Option<JoinHandle<()>>,
-    fermee: bool,
+    dns: JoinHandle<()>,
 }
 
 impl Salle {
     async fn ouvrir(
-        driver: &RuntimeDriver,
+        reseaux: &Path,
         ns: &NamespacePath,
         net: ProjectNet,
         noms: Vec<Name>,
     ) -> Result<Salle, Echec> {
         let prets: BTreeMap<_, _> = noms.into_iter().map(|n| (n, vec![])).collect();
         let (zone, vue) = watch::channel(Arc::new(Zone::fermee(ns, &prets)));
-        let mut salle = Salle {
-            netns: driver.netns(&nouvel_id()),
-            net,
-            ns: ns.clone(),
-            prets: Mutex::new(prets),
-            zone,
-            dns: None,
-            fermee: false,
-        };
-        let (netns, net) = (salle.netns.clone(), salle.net.clone());
+        let netns = Reseau::creer(link::netns_path(reseaux, &nouvel_id())).await?;
+        let (dedans, pont) = (netns.0.clone(), net.clone());
         let ici = tokio::runtime::Handle::current();
         let dns = sur_le_reseau(move || {
-            link::create_netns(&netns)?;
-            link::in_netns(&netns, move || {
-                link::ensure_bridge(&net)?;
+            link::in_netns(&dedans, move || {
+                link::ensure_bridge(&pont)?;
                 // Ouvert ici, il n'entend et ne répond que dans la salle.
-                let ecoute = SocketAddr::from((net.gateway, 53));
+                let ecoute = SocketAddr::from((pont.gateway, 53));
                 let personne = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
                 let _entre = ici.enter();
                 let reserve = Reserve::aucune();
@@ -417,8 +463,14 @@ impl Salle {
             })
         });
         let dns = dns.await?.map_err(rate)?;
-        salle.dns = Some(tokio::spawn(dns.run()));
-        Ok(salle)
+        Ok(Salle {
+            netns,
+            net,
+            ns: ns.clone(),
+            prets: Mutex::new(prets),
+            zone,
+            dns: tokio::spawn(dns.run()),
+        })
     }
 
     /// Adresse du énième service.
@@ -431,7 +483,7 @@ impl Salle {
 
     /// Relie l'espace d'une instance au pont. L'autre bout du câble reste dans la salle.
     async fn relier(&self, id: &str, netns: &Path, addr: Ipv4Addr) -> Result<(), Echec> {
-        let (salle, net) = (self.netns.clone(), self.net.clone());
+        let (salle, net) = (self.netns.0.clone(), self.net.clone());
         let (id, netns) = (id.to_owned(), netns.to_owned());
         sur_le_reseau(move || link::in_netns(&salle, move || link::attach(&id, &netns, &net, addr)))
             .await
@@ -445,23 +497,14 @@ impl Salle {
     }
 
     async fn fermer(mut self) {
-        self.fermee = true;
-        if let Some(dns) = self.dns.take() {
-            dns.abort();
-            let _ = dns.await;
-        }
-        oublier_reseau(&self.netns);
+        self.dns.abort();
+        let _ = (&mut self.dns).await;
     }
 }
 
 impl Drop for Salle {
     fn drop(&mut self) {
-        if let Some(dns) = &self.dns {
-            dns.abort();
-        }
-        if !self.fermee {
-            oublier_reseau(&self.netns);
-        }
+        self.dns.abort();
     }
 }
 
@@ -476,28 +519,29 @@ fn oublier_reseau(netns: &Path) {
 pub struct Base {
     id: String,
     rt: DebugRuntime,
-    netns: PathBuf,
+    /// Vide une fois qu'elle est fermée.
+    netns: Option<Reseau>,
     /// D'où la sonder, et à quelle adresse.
     sonde: (PathBuf, Ipv4Addr),
     /// La tue si le démon meurt.
     _garde: Option<Garde>,
-    fermee: bool,
 }
 
 impl Drop for Base {
     fn drop(&mut self) {
-        if !self.fermee {
-            let (rt, id, netns) = (self.rt.clone(), self.id.clone(), self.netns.clone());
-            tokio::spawn(async move { fermer(&rt, &id, &netns).await });
+        if let Some(netns) = self.netns.take() {
+            let (rt, id) = (self.rt.clone(), self.id.clone());
+            tokio::spawn(async move { fermer(&rt, &id, Some(netns)).await });
         }
     }
 }
 
-async fn fermer(rt: &DebugRuntime, id: &str, netns: &Path) {
+/// Son réseau part après elle.
+async fn fermer(rt: &DebugRuntime, id: &str, netns: Option<Reseau>) {
     if let Err(e) = rt.close(id).await {
         ruche_journal::warn!("instance {id} non effacée : {e}");
     }
-    oublier_reseau(netns);
+    drop(netns);
 }
 
 /// Pourquoi une instance n'est pas prête.
@@ -564,8 +608,8 @@ impl Base {
 
     /// La tue, et n'en laisse rien. Ses volumes ne servent plus.
     async fn finir(mut self) {
-        self.fermee = true;
-        fermer(&self.rt, &self.id, &self.netns).await;
+        let netns = self.netns.take();
+        fermer(&self.rt, &self.id, netns).await;
     }
 
     fn derniers_mots(&self) -> String {
@@ -654,8 +698,8 @@ impl Banc for Base {
         Box::pin(async move {
             let debut = Instant::now();
             let arret = self.rt.stop(&self.id, ARRET).await;
-            self.fermee = true;
-            fermer(&self.rt, &self.id, &self.netns).await;
+            let netns = self.netns.take();
+            fermer(&self.rt, &self.id, netns).await;
             arret.map_err(rate)?;
             match debut.elapsed() >= ARRET {
                 true => Err(rate(format!(
@@ -715,5 +759,48 @@ mod tests {
         // Absente : refusée, jamais lancée sans.
         let e = appreter(&s, &Faux(None)).unwrap_err();
         assert!(e.code == "R1729" && e.texte.contains("pg"), "{e}");
+    }
+
+    /// Un vrai service a le droit de s'appeler `reprise` : ses réseaux restent.
+    #[test]
+    fn sweep_spares_a_service_named_reprise() {
+        let d = tempfile::tempdir().unwrap();
+        let vrai = link::netns_path(&d.path().join("netns"), "reprise-52f08ac6-8da305eb-0");
+        let coupes = ["reprise-18c1", "reprise-18c1-2"].map(|n| reseaux(d.path()).join(n));
+        for r in coupes.iter().chain([&vrai]) {
+            std::fs::create_dir_all(r.parent().unwrap()).unwrap();
+            std::fs::write(r, "").unwrap();
+        }
+        balayer_reseaux(&reseaux(d.path()));
+        assert!(vrai.exists(), "le réseau du vrai service est effacé");
+        assert!(coupes.iter().all(|r| !r.exists()));
+    }
+
+    /// Coupé pendant qu'il se crée, un réseau ne reste pas jusqu'au démarrage suivant.
+    #[tokio::test]
+    async fn network_cut_while_created_is_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let chemin = d.path().join("reprise-1");
+        let (cree, vu) = std::sync::mpsc::channel();
+        let (va, attendre) = std::sync::mpsc::channel::<()>();
+        let creer = Reseau::avec(chemin.clone(), move |p| {
+            std::fs::write(p, "").unwrap();
+            cree.send(()).unwrap();
+            let _ = attendre.recv();
+            Ok(())
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), creer)
+                .await
+                .is_err()
+        );
+        vu.recv().unwrap();
+        assert!(chemin.exists());
+        va.send(()).unwrap();
+        let debut = Instant::now();
+        while chemin.exists() {
+            assert!(debut.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }

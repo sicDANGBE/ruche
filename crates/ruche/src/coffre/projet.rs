@@ -63,7 +63,7 @@ impl Coffre {
         let (roles, absents) = self.troupe(ns)?;
         let reporter =
             |raison: String| Ok(json!({ "projet": ns, "resultat": "reporte", "raison": raison }));
-        if let Some(raison) = self.empechement(0) {
+        if let Some(raison) = self.empechement(0, true) {
             return reporter(raison.into());
         }
         let limites = roles.iter().map(|r| r.spec.resources.memory.0).sum();
@@ -153,6 +153,9 @@ impl Coffre {
             if !s.containers.is_empty() {
                 notes.push("sans ses conteneurs ajoutés".into());
             }
+            if s.copies > 1 {
+                notes.push(format!("une seule copie sur {}", s.copies));
+            }
             let mut spec = s.clone();
             if let Some(r) = &mut spec.sauvegarde {
                 // Tout doit être là avant de le lancer.
@@ -164,6 +167,12 @@ impl Coffre {
                 notes,
                 manque: sans_copie(&state, &placement, s),
             });
+        }
+        for v in state.list(Kind::Tache, Some(ns)) {
+            let k = v.value.key();
+            if k.namespace == *ns {
+                absents.push((k.name, "une tâche : elle n'est pas lancée".into()));
+            }
         }
         if !loin.is_empty() {
             return Err(rien(format!(
@@ -293,7 +302,7 @@ impl Coffre {
             p.alertes.extend(pannes);
             Rendu::Copie(Box::new(p))
         } else {
-            Rendu::Vide(Lieux::new(&self.hote.racine(), &nom(&k)).neufs())
+            Rendu::Vide(Lieux::new(&self.hote.racine(), &nom(&k)).neufs(true))
         };
         let dossier = match &rendu {
             Rendu::Copie(p) => p.dossier(),

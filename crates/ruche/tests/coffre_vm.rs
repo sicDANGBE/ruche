@@ -35,9 +35,12 @@ impl Essai {
     }
 
     async fn avec(reg: &TestRegistry, donnees: Ext4) -> Essai {
+        Essai::sur(reg, donnees, ext4()).await
+    }
+
+    async fn sur(reg: &TestRegistry, donnees: Ext4, disque: Ext4) -> Essai {
         assert!(std::env::var_os("RUCHE_IT").is_some());
         let registre = reg.registry();
-        let disque = ext4();
         Purge::now();
         let data = donnees.mnt.path().join("data");
         let mut e = Essai {
@@ -376,7 +379,8 @@ async fn clean_stop_restarts_the_paused_service() {
 #[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
 async fn served_page_is_not_slowed_down() {
     let reg = TestRegistry::start().await;
-    let e = Essai::new(&reg).await;
+    // Chaque copie doit durer plus que les 300 pages.
+    let e = Essai::sur(&reg, ext4_de("1G"), ext4_de("4G")).await;
     let (_, addr) = e.service(FICHIERS);
     // Médiane et centile 95 de 300 pages.
     let mesurer = || {
@@ -398,7 +402,7 @@ async fn served_page_is_not_slowed_down() {
         let f = format!("{}/gros", e.volume().display());
         ok(Command::new("sh")
             .arg("-c")
-            .arg(format!("head -c 50M /dev/urandom > {f}; sync")));
+            .arg(format!("head -c 300M /dev/urandom > {f}; sync")));
         let mut client = e.lancer_a_part();
         let coffre = PathBuf::from(CGROUP).join("_coffre-coffre");
         attendre("copie", || !procs(&coffre).is_empty());
@@ -417,7 +421,10 @@ async fn served_page_is_not_slowed_down() {
         }
     }
     ratios.sort_by(f64::total_cmp);
-    eprintln!("ralentissements : {ratios:?}");
+    eprintln!(
+        "ralentissements : {ratios:?} ; médiane {:?}",
+        ratios.get(ratios.len() / 2)
+    );
     assert!(ratios.len() >= 3, "copie trop courte pour mesurer");
     assert!(ratios[ratios.len() / 2] < 1.10, "{ratios:?}");
 }

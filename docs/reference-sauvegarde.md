@@ -786,11 +786,16 @@ réparée la nuit suivante, puis essayée de nouveau ; sinon, `W1690`.
   mise à jour de Ruche passe devant : l'essai s'arrête et reprend plus tard.
 - **Reporté** s'il ne resterait pas 10 % de la mémoire libre, ou, la base écrite une seconde fois, 10 % du
   disque des volumes (20 Gio au plus). Si l'une ou l'autre vient à manquer en route, il s'arrête et rend tout.
+  Des fichiers sont comparés sans rien écrire : un disque des volumes presque plein ne les gêne pas.
+- **Vos services d'abord** : processeur au poids le plus bas, et 64 Mio lus et autant d'écrits par seconde au
+  plus sur le disque des volumes. Ce frein demande le contrôleur `io` des cgroups et un disque simple, comme
+  `debit_disque` ; sinon, le journal dit « disque de l'essai non freiné » et l'essai a lieu quand même. Une vraie
+  restauration n'est pas freinée. Un essai ne compte dans le quota d'aucune équipe.
   De même si le disque de sauvegarde n'est pas là ou refuse l'accès, ou si l'essai n'a pas fini en 24 h
   (retenté le lendemain). Sinon, il est retenté après 1 h, puis de moins en moins souvent, au moins une fois par jour. Deux semaines sans essai : `W1689`.
 - **Une base sur plusieurs disques** : chacun son tour. Celui dont la copie était mauvaise passe d'abord, une semaine
   sur deux, et toujours si vous lancez l'essai à la main. Une mauvaise copie reste dite tant qu'une autre du
-  même disque n'est pas passée.
+  même disque n'est pas passée ; « non comparable » n'y suffit pas après un « contenu différent ».
 - **Le résultat reste sur cette machine**, avec la durée, pour les 10 derniers. Aucune donnée : des
   tailles et des nombres de lignes.
 
@@ -852,7 +857,7 @@ Ruche ne le lance jamais seul. Ce qu'il ne montre pas :
 - Un service à qui il faut Internet, ou un service d'un autre projet, pour démarrer échoue ici, et ce n'est
   pas la faute de la copie.
 - Les tâches, les conteneurs ajoutés et les services arrêtés ne sont pas lancés ; un service à plusieurs
-  copies n'en a qu'une.
+  copies n'en a qu'une. La réponse les nomme.
 - Un volume sans copie démarre vide : c'est dit.
 - Entre eux, les services à l'essai se joignent sur tous leurs ports, déclarés ou non.
 - Un projet dont une partie tourne sur une autre machine ne s'essaie pas (`R1724`).
@@ -864,11 +869,13 @@ Ruche ne devine rien : il retient la durée de la dernière vraie mesure, par di
 - **Une base** : toute la recharge à part, celle d'un essai ou d'une restauration.
 - **Des fichiers** : la dernière restauration ; à défaut, la vitesse de lecture du dernier essai.
 - **Avec `demarrer_apres`**, deux temps : avant que le service reparte, puis pour le reste.
-- **« Inconnue »** : jamais mesuré, ou la mesure est trop petite pour la taille d'aujourd'hui.
+- **« Inconnue »** : jamais mesuré, ou la mesure est trop petite pour la taille d'aujourd'hui, ou le service
+  est passé des fichiers à un `export` depuis, ou l'inverse.
 
 Le premier disque de `vers` compte. Le temps de donner votre accord et celui que met le service à
 démarrer n'y sont pas. Juste après une copie, un essai peut lire plus vite que le disque : l'estimation est
-alors trop courte.
+alors trop courte. Une grosse base peut au contraire revenir plus vite que dit : son essai est freiné, sa
+restauration non.
 
 ## Remonter un serveur entier
 

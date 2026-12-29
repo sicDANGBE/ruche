@@ -389,7 +389,11 @@ impl Attente {
                     r.a_nous()?;
                     r.relire()?;
                 }
-                Usage::Lire | Usage::Essayer | Usage::Rendre | Usage::Suivre => r.relire()?,
+                Usage::Lire
+                | Usage::Essayer
+                | Usage::Rendre
+                | Usage::RendreAPart
+                | Usage::Suivre => r.relire()?,
                 Usage::Chercher(machine) => {
                     let siens = r.presents(machine)?;
                     return Ok(Ouvert::Reponse(Nouvelle::Depots(siens)));

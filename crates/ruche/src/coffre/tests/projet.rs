@@ -31,7 +31,8 @@ pub(super) async fn ensemble(
             for (_, d) in v.dossiers {
                 assert!(d.starts_with(f.volumes.join("_neufs")), "{d:?}");
                 for x in std::fs::read_dir(d).unwrap().flatten() {
-                    let texte = std::fs::read_to_string(x.path()).unwrap();
+                    let texte = std::fs::read(x.path()).unwrap();
+                    let texte = String::from_utf8_lossy(&texte);
                     fichiers.push(texte.lines().last().unwrap_or_default().to_owned());
                 }
             }
@@ -223,4 +224,29 @@ async fn stopped_services_are_left_out() {
     let vide = "ailleurs".parse().unwrap();
     let r = e.coffre.essayer_projet(&vide, NUIT).await.unwrap_err();
     assert_eq!(r.code, "R1726");
+}
+
+/// Ce que l'essai ne lance pas est dit : une tâche, et les copies d'un service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answer_tells_what_was_not_started() {
+    let e = Essais::projet().await;
+    let zeros = "0".repeat(64);
+    let commun = format!(
+        "namespace = \"m\"\n[image]\nref = \"exemple.org/web@sha256:{zeros}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n"
+    );
+    e.poser(&format!(
+        "api = \"ruche/v1\"\nkind = \"tache\"\nname = \"nuit\"\n{commun}[horaire]\nheure = \"03:00\"\nfuseau = \"Europe/Paris\"\n"
+    ))
+    .await;
+    e.poser(&format!(
+        "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\ncopies = 3\n{commun}[probe]\ntcp = true\nport = 80\n"
+    ))
+    .await;
+    let v = e.relancer().await;
+    assert_eq!(v["resultat"], "pret", "{v}");
+    assert_eq!(
+        v["absents"],
+        json!([{ "service": "nuit", "raison": "une tâche : elle n'est pas lancée" }])
+    );
+    assert_eq!(v["services"][2]["notes"], json!(["une seule copie sur 3"]));
 }

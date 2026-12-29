@@ -160,6 +160,10 @@ impl Essai {
         matches!(self.resultat, Resultat::Reporte(_))
     }
 
+    fn est_incomparable(&self) -> bool {
+        matches!(self.resultat, Resultat::Incomparable { .. })
+    }
+
     /// Vrai si la copie ne vaut peut-être rien.
     fn mauvais(&self) -> bool {
         match self.resultat {
@@ -264,16 +268,28 @@ impl Histoire {
         }
         self.essais.push(e);
         if self.essais.len() > GARDES {
-            // Un vieux report n'apprend rien.
-            let vieux = self.essais.iter().position(Essai::est_reporte);
-            self.essais
-                .remove(vieux.filter(|i| *i < GARDES).unwrap_or(0));
+            // Un vieux report n'apprend rien ; « non comparable », pas grand-chose.
+            let vieux = |f: fn(&Essai) -> bool| self.essais[..GARDES].iter().position(f);
+            let i = vieux(Essai::est_reporte).or(vieux(Essai::est_incomparable));
+            self.essais.remove(i.unwrap_or(0));
         }
     }
 
     fn sur(&self, disque: &str) -> Option<&Essai> {
         let mut siens = self.essais.iter().rev();
         siens.find(|e| !e.est_reporte() && e.disque == disque)
+    }
+
+    /// Ce qu'on sait de la copie de ce disque. « Non comparable » ne dit pas qu'elle est
+    /// bonne : ce qui n'allait pas avant reste dit.
+    fn verdict(&self, disque: &str) -> Option<&Essai> {
+        let dernier = self.sur(disque)?;
+        let siens = self.essais.iter().rev();
+        let mut siens = siens.filter(|e| !e.est_reporte() && e.disque == disque);
+        let connu = siens.find(|e| !e.est_incomparable());
+        let mauvais =
+            connu.filter(|e| e.mauvais() && matches!(e.resultat, Resultat::Different { .. }));
+        Some(mauvais.unwrap_or(dernier))
     }
 
     /// Le dernier mené au bout.
@@ -408,8 +424,9 @@ impl Essais {
         disque: &str,
         octets: u64,
         tot: &[String],
+        base: bool,
     ) -> Value {
-        self.lire(service).mesures.json(disque, octets, tot)
+        self.lire(service).mesures.json(disque, octets, tot, base)
     }
 
     fn ecrire(&self, service: &str, octets: &[u8]) {
@@ -507,7 +524,7 @@ impl Essais {
             return v;
         }
         // Un disque dont la copie est mauvaise ne se cache pas derrière un autre.
-        let mauvais = disques.iter().filter_map(|d| h.sur(d.as_str()));
+        let mauvais = disques.iter().filter_map(|d| h.verdict(d.as_str()));
         let mauvais = mauvais.filter(|e| e.mauvais()).max_by_key(|e| e.a);
         let mut v = match mauvais.or(h.dernier()) {
             Some(e) => e.json(),
@@ -524,7 +541,7 @@ impl Essais {
             let h = self.lire(service);
             // Des fichiers abîmés sont dits, et réparés, par la relecture de nuit.
             for d in sujet.disques.iter().filter(|_| sujet.base) {
-                let Some(e) = h.sur(d.as_str()).filter(|e| e.mauvais()) else {
+                let Some(e) = h.verdict(d.as_str()).filter(|e| e.mauvais()) else {
                     continue;
                 };
                 let raison = e.raison().unwrap_or_default();
@@ -782,7 +799,7 @@ impl Coffre {
             true => self.service(k).map_or(0, |s| s.resources.memory.0),
             false => 0,
         };
-        if let Some(raison) = self.empechement(limite) {
+        if let Some(raison) = self.empechement(limite, sujet.base) {
             return reporter(raison.into());
         }
         let entree = AuditEntry {
@@ -825,21 +842,25 @@ impl Coffre {
         (prochaine <= maintenant + marge).then(|| prochaine.max(maintenant) + AVANT_COPIE)
     }
 
-    /// Pourquoi un essai qui prend au plus cette mémoire ne peut pas commencer.
-    pub(super) fn empechement(&self, limite: u64) -> Option<&'static str> {
+    /// Pourquoi un essai qui prend au plus cette mémoire ne peut pas commencer. `ecrit` : il lui
+    /// faut des volumes neufs.
+    pub(super) fn empechement(&self, limite: u64, ecrit: bool) -> Option<&'static str> {
         if *self.essais.appels.borrow() > 0 || !self.reprises.aucune() {
             return Some(PASSE_AVANT);
         }
         if self.a_venir() > 0 {
             return Some("une restauration n'a pas fini de rendre ses fichiers");
         }
-        self.a_l_etroit(limite)
+        self.a_l_etroit(limite, ecrit)
     }
 
     /// Ce qui manquerait aux services, `memoire` prise.
-    fn a_l_etroit(&self, memoire: u64) -> Option<&'static str> {
+    fn a_l_etroit(&self, memoire: u64, ecrit: bool) -> Option<&'static str> {
         if self.memoire_basse(memoire) {
             return Some(MEMOIRE_PRISE);
+        }
+        if !ecrit {
+            return None;
         }
         let (libre, _) = self.hote.disque()?;
         (libre < self.place_gardee()).then_some(DISQUE_PRIS)
@@ -875,12 +896,12 @@ impl Coffre {
         })
     }
 
-    /// Attend une raison de céder.
-    pub(super) async fn ceder(&self) -> &'static str {
+    /// Attend une raison de céder. `ecrit` : l'essai remplit des volumes neufs.
+    pub(super) async fn ceder(&self, ecrit: bool) -> &'static str {
         let mut appels = self.essais.appels.subscribe();
         let etroit = async {
             loop {
-                if let Some(raison) = self.a_l_etroit(0) {
+                if let Some(raison) = self.a_l_etroit(0, ecrit) {
                     return raison;
                 }
                 tokio::time::sleep(REGARD).await;
@@ -927,7 +948,7 @@ impl Coffre {
         if disques.is_empty() {
             return Err(Echec::new("R1726", format!("aucune copie de `{service}`")));
         }
-        if let Some(raison) = self.empechement(s.resources.memory.0) {
+        if let Some(raison) = self.empechement(s.resources.memory.0, true) {
             return Ok(Essai::reporte(&service, maintenant, raison));
         }
         let _tour = self.essais.prendre()?;
@@ -996,7 +1017,7 @@ impl Coffre {
             return Ok(self.essayer_base(k, depuis, maintenant).await?.json());
         }
         let service = nom(k);
-        if let Some(raison) = self.empechement(0) {
+        if let Some(raison) = self.empechement(0, false) {
             return Ok(Essai::reporte(&service, maintenant, raison).json());
         }
         match self.comparer_fichiers(k, depuis, None, maintenant).await {
@@ -1124,6 +1145,7 @@ impl Coffre {
             arret: self.arret.subscribe(),
             annule: vu,
             recu,
+            essai: true,
         };
         let fil = Fil {
             annule,
@@ -1142,7 +1164,7 @@ impl Coffre {
         let mut pourquoi = None;
         let r = tokio::select! {
             r = &mut essai => r,
-            p = self.ceder() => {
+            p = self.ceder(true) => {
                 pourquoi = Some(p);
                 fil.annule.send_replace(true);
                 essai.await
@@ -1211,7 +1233,7 @@ impl Coffre {
             self.assez_de_place(s, &copie, true, &volumes, self.place_gardee(), &mut alertes);
         let _reserve = place.await?;
         // Balayés au démarrage, comme l'instance à part, si Ruche est tué.
-        let neufs = Lieux::new(&racine, &service).neufs();
+        let neufs = Lieux::new(&racine, &service).neufs(true);
         let choisie = Choisie {
             depuis: depuis.clone(),
             copie,

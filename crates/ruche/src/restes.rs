@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ruche_api::NoeudError;
@@ -11,6 +11,8 @@ use ruche_core::{Name, NamespacePath};
 use ruche_runtime::{quota, volume};
 use ruche_state::restes::{self, declare, inconnus, nom};
 use ruche_state::{Command, Placement, StateNode, VolumeKey};
+
+use crate::coffre::reprise::A_L_ESSAI;
 
 /// Service à qui est ce dossier : `<equipe>_<service>` ou
 /// `<equipe>_<projet>_<service>`. Un nom n'a jamais de `_`.
@@ -63,6 +65,20 @@ fn occupe(dossier: &Path) -> io::Result<u64> {
         }
     }
     Ok(total)
+}
+
+/// Volumes neufs des essais de restauration en cours.
+fn a_l_essai(racine: &Path) -> Vec<PathBuf> {
+    let dans = |d: PathBuf| {
+        let l = std::fs::read_dir(d).into_iter().flatten().flatten();
+        l.map(|e| e.path())
+    };
+    let essais = dans(racine.join("_neufs")).flat_map(dans);
+    let essais = essais.filter(|d| {
+        let nom = d.file_name().map(|n| n.to_string_lossy());
+        nom.is_some_and(|n| n.starts_with(A_L_ESSAI))
+    });
+    essais.flat_map(dans).collect()
 }
 
 /// Place d'un volume, si le noyau la compte.
@@ -161,7 +177,12 @@ pub(crate) fn place_des_images(
         });
         (n, occupe)
     });
-    Some(place_libre(s.f_bavail * s.f_frsize, volumes))
+    // Un essai de restauration rend sa place, et s'arrête si elle manque : il ne doit faire
+    // refuser aucun envoi.
+    let essais = a_l_essai(racine).into_iter();
+    let essais = essais.filter_map(|d| Some(quota::usage(&d).ok()??.used));
+    let libre = s.f_bavail * s.f_frsize + essais.sum::<u64>();
+    Some(place_libre(libre, volumes))
 }
 
 /// Écarte un volume de ce disque, sauf si un service le déclare ici. Sous le
@@ -284,6 +305,7 @@ mod tests {
             "b_site_base/.efface-data-1",
             // Restaurations et essais : en préparation, remplacés, à effacer, en route.
             "_neufs/b_site_base/3/data",
+            "_neufs/b_site_base/essai-4/data",
             "_gardes/b_site_base/1/data",
             "_corbeille/17-0/data",
             "b_site_base/.suite/1/data",
@@ -298,6 +320,8 @@ mod tests {
             .iter()
             .map(|v| format!("{}:{}:{}", v.namespace, v.service, v.volume));
         assert_eq!(vus.collect::<Vec<_>>(), ["b:seul:deux", "b/site:base:data"]);
+        let essai = d.path().join("_neufs/b_site_base/essai-4/data");
+        assert_eq!(a_l_essai(d.path()), [essai]);
         finir(d.path());
         for reste in ["_neufs/b_site_base/3/data", "b_site_base/.suite/1/data"] {
             assert!(d.path().join(reste).is_dir());

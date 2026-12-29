@@ -8,6 +8,17 @@ use super::*;
 const PSQL: &str = "exec psql -U postgres -d postgres -v ON_ERROR_STOP=1";
 const LIGNES: &str = "\\c app\nCREATE TABLE t (id serial PRIMARY KEY, mot text NOT NULL);\nINSERT INTO t (mot) SELECT 'mot-prive ' || g FROM generate_series(1, 2000) g;\n";
 
+impl Essai {
+    /// Réseaux de ce dossier des données.
+    fn reseaux(&self, dossier: &str) -> Vec<String> {
+        let r = std::fs::read_dir(self.data().join(dossier));
+        let r = r.into_iter().flatten().flatten();
+        let mut r: Vec<_> = r.map(|r| r.file_name().into_string().unwrap()).collect();
+        r.sort();
+        r
+    }
+}
+
 struct Base {
     e: Essai,
     toml: String,
@@ -107,17 +118,11 @@ impl Base {
         let reprises = reprises.into_iter().flatten().flatten();
         let reste: Vec<_> = reprises.map(|r| r.path()).collect();
         assert!(reste.is_empty(), "{reste:?}");
-        let reseaux = std::fs::read_dir(self.e.data().join("netns"));
-        let reseaux = reseaux.into_iter().flatten().flatten();
-        let reste: Vec<_> = reseaux
-            .map(|r| r.file_name().into_string().unwrap())
-            .collect();
-        assert!(
-            !reste.iter().any(|r| r.starts_with("reprise-")),
-            "{reste:?}"
-        );
+        let reste = self.e.reseaux("netns-reprises");
+        assert!(reste.is_empty(), "{reste:?}");
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap();
-        let reste: Vec<_> = mounts.lines().filter(|l| l.contains("reprise-")).collect();
+        let a_part = |l: &&str| l.contains("/reprises/") || l.contains("/netns-reprises/");
+        let reste: Vec<_> = mounts.lines().filter(a_part).collect();
         assert!(reste.is_empty(), "{reste:?}");
     }
 
@@ -413,18 +418,17 @@ impl Base {
 
     /// Le réseau commun de l'essai : celui qui n'est à aucune instance.
     fn salle(&self) -> PathBuf {
-        let r = std::fs::read_dir(self.e.data().join("netns")).unwrap();
-        let a_part = r.flatten().map(|r| r.file_name().into_string().unwrap());
-        let mut communs =
-            a_part.filter(|n| n.starts_with("reprise-") && n.matches('-').count() == 1);
+        let a_part = self.e.reseaux("netns-reprises").into_iter();
+        let mut communs = a_part.filter(|n| n.matches('-').count() == 1);
         let un = communs.next().expect("un réseau commun");
         assert!(communs.next().is_none());
-        self.e.data().join("netns").join(un)
+        self.e.data().join("netns-reprises").join(un)
     }
 }
 
 /// Une base et une application qui ne démarre pas sans elle, et qui cherche sans cesse à
-/// joindre l'extérieur. Relancées à part : elles se trouvent, et rien ne sort.
+/// joindre l'extérieur. Relancées à part : elles se trouvent, et rien ne sort. L'application
+/// s'appelle `reprise`, comme ce qui est à part : elle garde son réseau.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root, cgroup v2, ext4 encrypt, image : lancé dans la VM (RUCHE_IT=1, RUCHE_POSTGRES)"]
 async fn project_trial_reaches_nobody() {
@@ -452,7 +456,7 @@ async fn project_trial_reaches_nobody() {
     let sonde =
         "sleep 2; test $(psql -h base -U postgres -d app -Atc 'SELECT count(*) FROM t') = 2000";
     b.e.appliquer(&format!(
-        "api = \"ruche/v1\"\nkind = \"service\"\nname = \"app\"\nnamespace = \"maison/site\"\ncommand = {}\n[image]\nref = \"{}\"\n[resources]\ncpu = \"500m\"\nmemory = \"128Mi\"\n[probe]\nexec = {}\ninterval = \"5s\"\ntimeout = \"30s\"\nstart_period = \"2m\"\n[env]\nPOSTGRES_PASSWORD = {{ secret = \"jeton\" }}\n",
+        "api = \"ruche/v1\"\nkind = \"service\"\nname = \"reprise\"\nnamespace = \"maison/site\"\ncommand = {}\n[image]\nref = \"{}\"\n[resources]\ncpu = \"500m\"\nmemory = \"128Mi\"\n[probe]\nexec = {}\ninterval = \"5s\"\ntimeout = \"30s\"\nstart_period = \"2m\"\n[env]\nPOSTGRES_PASSWORD = {{ secret = \"jeton\" }}\n",
         serde_json::json!(["bash", "-c", script]),
         image_postgres(&reg),
         serde_json::json!(["bash", "-c", sonde]),
@@ -481,6 +485,14 @@ async fn project_trial_reaches_nobody() {
     let (c, pid) = b.projet_en_route();
     let salle = b.salle();
     let app = PathBuf::from(format!("/proc/{pid}/ns/net"));
+    // Après les services pour le processeur, et freinés sur leur disque.
+    let a_part = PathBuf::from(format!("{CGROUP}-reprise"));
+    let lire = |f: &str| std::fs::read_to_string(a_part.join(f)).unwrap();
+    assert_eq!(lire("cpu.weight"), "1\n");
+    let max = lire("eq.essais/io.max");
+    assert!(max.contains("rbps=67108864 wbps=67108864"), "{max}");
+    let ou = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    assert!(ou.contains("-reprise/eq.essais/"), "{ou}");
     // Le vrai secret est là, et seulement là.
     let env = std::fs::read_to_string(format!("/proc/{pid}/environ")).unwrap();
     assert!(env.contains("vrai-jeton-42"));
@@ -537,6 +549,8 @@ async fn project_trial_reaches_nobody() {
     b.propre();
 
     // Tué au milieu : au retour, rien ne traîne, et les vrais services repartent.
+    let vrais = b.e.reseaux("netns");
+    assert!(vrais.iter().any(|r| r.starts_with("reprise-")), "{vrais:?}");
     let (mut c, _) = b.projet_en_route();
     let pid = b.e.demon.as_ref().unwrap().pid().to_string();
     ok(Command::new("kill").args(["-KILL", &pid]));
@@ -545,5 +559,6 @@ async fn project_trial_reaches_nobody() {
     b.e.demarrer();
     pretes(&b);
     b.propre();
+    assert_eq!(b.e.reseaux("netns"), vrais);
     assert_eq!(vus.load(SeqCst), 1, "rien n'est sorti");
 }

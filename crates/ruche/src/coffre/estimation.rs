@@ -25,6 +25,9 @@ pub(super) struct Mesuree {
     pub(super) secondes: f64,
     /// Rendue pour de bon, et non une part seulement lue.
     pub(super) rendue: bool,
+    /// Un export rechargé dans une base, et non des fichiers.
+    #[serde(default)]
+    base: bool,
 }
 
 impl Mesuree {
@@ -33,7 +36,13 @@ impl Mesuree {
             octets,
             secondes: duree.as_secs_f64(),
             rendue,
+            base: false,
         }
+    }
+
+    /// La même, pour un export rechargé dans une base.
+    pub(super) fn base(self) -> Self {
+        Mesuree { base: true, ..self }
     }
 
     /// Temps qu'il faudrait pour ces octets.
@@ -69,7 +78,7 @@ impl Mesurees {
     /// Retient la dernière mesure. Une simple lecture ne remplace pas une restauration.
     pub(super) fn noter(&mut self, disque: &str, m: Mesuree) {
         let connue = self.disques.get(disque);
-        if m.octets > 0 && (m.rendue || connue.is_none_or(|c| !c.rendue)) {
+        if m.octets > 0 && (m.rendue || connue.is_none_or(|c| !c.rendue || c.base != m.base)) {
             self.disques.insert(disque.to_owned(), m);
         }
     }
@@ -91,8 +100,10 @@ impl Mesurees {
         disque: &str,
         octets: u64,
         demarrer_apres: &[String],
+        base: bool,
     ) -> Option<(f64, Option<f64>)> {
-        let m = self.disques.get(disque)?;
+        // Recharger une base ne va pas à la vitesse des fichiers, ni l'inverse.
+        let m = self.disques.get(disque).filter(|m| m.base == base)?;
         if demarrer_apres.is_empty() {
             return Some((m.pour(octets)?, None));
         }
@@ -108,9 +119,15 @@ impl Mesurees {
     }
 
     /// Pour `ruche sauvegarde` : `secondes`, absent si rien ne le dit ; et `suite`, avec le
-    /// nom de ce qui vient d'abord.
-    pub(super) fn json(&self, disque: &str, octets: u64, demarrer_apres: &[String]) -> Value {
-        let estimee = self.estimer(disque, octets, demarrer_apres);
+    /// nom de ce qui vient d'abord. `base` : la copie est un export à recharger.
+    pub(super) fn json(
+        &self,
+        disque: &str,
+        octets: u64,
+        demarrer_apres: &[String],
+        base: bool,
+    ) -> Value {
+        let estimee = self.estimer(disque, octets, demarrer_apres, base);
         let arrondi = |s: f64| s.ceil().max(1.0) as u64;
         let premiers = match demarrer_apres {
             [seul] => seul.rsplit('/').next().unwrap_or(seul),
@@ -138,15 +155,32 @@ mod tests {
     #[test]
     fn estimate_uses_measured_speed() {
         let mut m = Mesurees::default();
-        assert_eq!(m.json("pc", GIO, &[])["secondes"], Value::Null, "inconnue");
+        assert_eq!(
+            m.json("pc", GIO, &[], false)["secondes"],
+            Value::Null,
+            "inconnue"
+        );
         // Un essai a lu 1 Gio en 10 s.
         m.noter("pc", mesure(GIO, 10, false));
-        assert_eq!(m.json("pc", 212 * GIO, &[])["secondes"], 2120);
-        assert_eq!(m.json("usb", GIO, &[])["secondes"], Value::Null);
+        assert_eq!(m.json("pc", 212 * GIO, &[], false)["secondes"], 2120);
+        assert_eq!(m.json("usb", GIO, &[], false)["secondes"], Value::Null);
         // Une vraie restauration compte aussi l'écriture : elle l'emporte, et le reste.
         m.noter("pc", mesure(10 * GIO, 200, true));
         m.noter("pc", mesure(GIO, 10, false));
-        assert_eq!(m.json("pc", 20 * GIO, &[])["secondes"], 400);
+        assert_eq!(m.json("pc", 20 * GIO, &[], false)["secondes"], 400);
+    }
+
+    #[test]
+    fn files_and_database_are_not_measured_alike() {
+        let mut m = Mesurees::default();
+        m.noter("pc", mesure(40 * GIO, 200, true));
+        assert_eq!(m.json("pc", 2 * GIO, &[], true)["secondes"], Value::Null);
+        m.noter("pc", mesure(2 * GIO, 300, true).base());
+        assert_eq!(m.json("pc", 2 * GIO, &[], true)["secondes"], 300);
+        assert_eq!(m.json("pc", 2 * GIO, &[], false)["secondes"], Value::Null);
+        // De retour aux fichiers, une simple lecture suffit.
+        m.noter("pc", mesure(GIO, 10, false));
+        assert_eq!(m.json("pc", GIO, &[], false)["secondes"], 10);
     }
 
     #[test]
@@ -154,11 +188,15 @@ mod tests {
         let mut m = Mesurees::default();
         // Presque tout ce temps est celui du démarrage.
         m.noter("pc", mesure(1000, 20, true));
-        assert_eq!(m.json("pc", 1000, &[])["secondes"], 20);
-        assert_eq!(m.json("pc", 10, &[])["secondes"], 20);
-        assert_eq!(m.json("pc", 212 * GIO, &[])["secondes"], Value::Null);
+        assert_eq!(m.json("pc", 1000, &[], false)["secondes"], 20);
+        assert_eq!(m.json("pc", 10, &[], false)["secondes"], 20);
+        assert_eq!(m.json("pc", 212 * GIO, &[], false)["secondes"], Value::Null);
         m.noter("pc", mesure(0, 1, true));
-        assert_eq!(m.json("pc", 1000, &[])["secondes"], 20, "rien de rendu");
+        assert_eq!(
+            m.json("pc", 1000, &[], false)["secondes"],
+            20,
+            "rien de rendu"
+        );
     }
 
     #[test]
@@ -166,16 +204,19 @@ mod tests {
         let mut m = Mesurees::default();
         let tot = ["data/config".to_owned()];
         m.noter("pc", mesure(GIO, 10, false));
-        assert_eq!(m.json("pc", 212 * GIO, &tot)["secondes"], Value::Null);
+        assert_eq!(
+            m.json("pc", 212 * GIO, &tot, false)["secondes"],
+            Value::Null
+        );
         m.noter_premiers(&tot, GIO / 2);
-        let v = m.json("pc", 212 * GIO + GIO / 2, &tot);
+        let v = m.json("pc", 212 * GIO + GIO / 2, &tot, false);
         assert_eq!((&v["secondes"], &v["suite"]), (&json!(5), &json!(2120)));
         assert_eq!(v["premiers"], "config");
         // La suite a sa propre vitesse, une fois mesurée.
         m.noter_suite("pc", mesure(100 * GIO, 500, true));
-        assert_eq!(m.json("pc", 100 * GIO + GIO / 2, &tot)["suite"], 500);
+        assert_eq!(m.json("pc", 100 * GIO + GIO / 2, &tot, false)["suite"], 500);
         // Un autre réglage : ce qu'il demande n'a pas été mesuré.
         let autre = ["data/reglages".to_owned()];
-        assert_eq!(m.json("pc", GIO, &autre)["secondes"], Value::Null);
+        assert_eq!(m.json("pc", GIO, &autre, false)["secondes"], Value::Null);
     }
 }

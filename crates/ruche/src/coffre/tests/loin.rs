@@ -839,14 +839,14 @@ async fn trial_does_not_hold_the_other_machine() {
     let (r, ()) = tokio::join!(d.a.mise(NUIT), async {
         attendre(|| f[0].exists()).await;
         let occupe = d.b.coffre.occupation();
-        let retenu = d.b.coffre.empechement(0);
+        let retenu = d.b.coffre.empechement(0, true);
         std::fs::write(&f[1], "").unwrap();
         assert_eq!((occupe, retenu), (None, None));
     });
     assert_eq!(r.resultat, super::super::essai::Resultat::Identique);
 }
 
-/// Un essai de fichiers, puis d'une base : du premier au dernier octet, liste des copies
+/// Un essai de fichiers, d'une base, puis du projet entier : du premier au dernier octet, liste des copies
 /// comprise, l'autre machine n'y voit pas une copie en cours.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_trial_never_looks_like_a_copy() {
@@ -877,8 +877,11 @@ async fn file_trial_never_looks_like_a_copy() {
     let cle = cle_de("site");
     let site = d.a.coffre.essayer_service(&cle, None, NUIT).await.unwrap();
     let base = d.a.coffre.essayer_base(&cle_de("base"), None, NUIT).await;
+    let m = "m".parse().unwrap();
+    let projet = d.a.coffre.essayer_projet(&m, NUIT).await.unwrap();
     fini.store(true, SeqCst);
     let (vue, occupe) = garde.join().unwrap();
+    assert_eq!(projet["resultat"], "pret", "{projet}");
     assert_eq!(
         (&site["resultat"], &site["mauvais"]),
         (&json!("fichiers"), &json!(false))

@@ -1667,7 +1667,7 @@ impl Lanceur {
             Usage::Relire => format!("relecture.{}", m.disque.nom),
             Usage::Lire | Usage::Rendre => format!("lecture.{}", m.disque.nom),
             // Des heures peut-être : à part, pour ne gêner aucune autre lecture.
-            Usage::Essayer => format!("essai.{}", m.disque.nom),
+            Usage::Essayer | Usage::RendreAPart => format!("essai.{}", m.disque.nom),
             Usage::Suivre => format!("suite.{}", m.disque.nom),
             Usage::Chercher(de) => format!("cherche.{}.{de}", m.disque.nom),
             // Une question à la fois.

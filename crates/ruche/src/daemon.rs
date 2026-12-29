@@ -394,11 +394,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         )));
     }
 
-    let bancs = Bancs {
-        dossier: o.data.join("reprises"),
-        cgroup: o.cgroup.clone(),
-        secrets: crate::keyring::SecretReader(keyring.clone()),
-    };
+    let secrets = crate::keyring::SecretReader(keyring.clone());
+    let bancs = Bancs::new(&o.data, o.cgroup.clone(), secrets);
     if let Some(n) = &subsystems {
         bancs.balayer(&n.driver).await;
     }

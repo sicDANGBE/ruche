@@ -105,11 +105,12 @@ pub trait Hote: Send + Sync {
     /// Augmente l'époque de ces volumes : une instance d'avant n'y écrit plus.
     fn epoque(&self, s: &ServiceSpec, noms: &[String]) -> Result<(), Echec>;
     /// Lance le service à part, sans réseau, sur ces volumes, et attend qu'il
-    /// soit prêt.
+    /// soit prêt. `essai` : il laisse le disque aux services.
     fn a_part<'a>(
         &'a self,
         s: &'a ServiceSpec,
         volumes: Volumes,
+        essai: bool,
     ) -> BoxFuture<'a, Result<Box<dyn Banc>, Echec>>;
     /// Lance ces services d'un même projet à part, chacun sur ses volumes : ils se joignent
     /// par leurs noms, et rien d'autre. Attend qu'ils soient prêts, puis efface tout.
@@ -416,6 +417,7 @@ impl Hote for Machine {
         &'a self,
         s: &'a ServiceSpec,
         volumes: Volumes,
+        essai: bool,
     ) -> BoxFuture<'a, Result<Box<dyn Banc>, Echec>> {
         Box::pin(async move {
             let Some((driver, _)) = &self.conteneurs else {
@@ -428,7 +430,7 @@ impl Hote for Machine {
             let plage = plage.map_err(|e| Echec::new("R1728", e))?;
             let base = self
                 .bancs
-                .lancer(driver, s, volumes.dossiers, plage)
+                .lancer(driver, s, volumes.dossiers, plage, essai)
                 .await?;
             Ok(Box::new(base) as Box<dyn Banc>)
         })

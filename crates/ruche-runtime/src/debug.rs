@@ -23,6 +23,7 @@ use tokio::io::unix::AsyncFd;
 use crate::exec::{Export, Input, Program};
 use crate::execwatch::ExecWatch;
 use crate::garde::Garde;
+use crate::groupe::{Groupe, peripherique};
 use crate::instance::{InstanceStatus, Runtime};
 use crate::spec::{
     BindMount, Confidentiel, ContainerConfig, ContainerSpec, Join, UidRange, VolumeMount,
@@ -204,12 +205,30 @@ impl DebugRuntime {
             .filter(|e| e.path().is_dir())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
+        // Les copies d'un groupe ont encore leur dossier : elles partent avec lui.
+        left.retain(|id| id.parse::<Groupe>().is_err());
         left.sort();
         left.dedup();
         for id in &left {
             self.close(id).await?;
         }
+        for g in self.0.groupes().iter().rev() {
+            self.0.retirer_groupe(g);
+        }
         Ok(left)
+    }
+
+    /// Place une copie préparée, et pas encore lancée, dans un groupe qui lit et écrit au plus
+    /// `debit` octets par seconde sur le disque de `data`, et y passe après les autres.
+    /// L'erreur dit pourquoi le disque n'est pas freiné : la copie peut partir quand même.
+    pub fn freiner(&self, id: &str, data: &Path, debit: u64) -> Result<(), String> {
+        let g = Groupe::de(&"essais".parse().expect("un namespace"));
+        let texte = |e: RuntimeError| e.to_string();
+        self.0.regler_groupe(&g, None).map_err(texte)?;
+        self.0.placer(id, Some(&g)).map_err(texte)?;
+        self.0.preparer_debit()?;
+        self.0.ceder_le_disque(&g);
+        self.0.plafonner(&g, &peripherique(data)?, Some(debit))
     }
 
     /// Monte la racine d'une session et construit sa spécification. `cible` :

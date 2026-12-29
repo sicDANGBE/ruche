@@ -836,7 +836,7 @@ impl Coffre {
         let ceder = async || {
             tokio::select! {
                 () = self.derange(d.name.as_str(), 1, false) => interrompue(),
-                pourquoi = self.ceder() => Echec::new(&interrompue().code, pourquoi),
+                pourquoi = self.ceder(false) => Echec::new(&interrompue().code, pourquoi),
             }
         };
         let mut e = tokio::select! {

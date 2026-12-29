@@ -273,6 +273,25 @@ async fn harmless_differences_do_not_alert() {
     let r = e.mise(NUIT + 2).await;
     assert!(matches!(r.resultat, Resultat::Different { .. }), "{r:?}");
     assert_eq!(e.mauvais()[0]["code"], "W1688");
+
+    // « Non comparable » ne dit pas qu'elle est bonne : l'alerte reste jusqu'à un essai qui
+    // l'est.
+    std::fs::write(v.join("base"), "ligne\n".repeat(20)).unwrap();
+    e.service(
+        "base",
+        "exemple.org/postgres",
+        &change(&format!("cd {};", v.display())),
+    )
+    .await;
+    e.copier("base").await.unwrap();
+    e.service("base", "exemple.org/postgres", &change("")).await;
+    let r = e.mise(NUIT + 3).await;
+    assert!(matches!(r.resultat, Resultat::Incomparable { .. }), "{r:?}");
+    assert_eq!(e.mauvais()[0]["code"], "W1688");
+    assert_eq!(e.essai_dit()["resultat"], "different");
+    base_de(&e, FIDELE, "coffre", "1\n2\n").await;
+    assert_eq!(e.mise(NUIT + 4).await.resultat, Resultat::Identique);
+    assert!(e.mauvais().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -817,6 +836,25 @@ async fn damaged_files_are_repaired_then_tried_again() {
     boucle.abort();
 }
 
+/// Comparer des fichiers n'écrit rien : un disque presque plein n'empêche pas de savoir si
+/// ses copies sont bonnes. La mémoire, elle, compte toujours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_trial_runs_on_a_nearly_full_disk() {
+    let e = Essais::new().await;
+    e.remplir("[sauvegarde]\nvers = [\"coffre\"]\n", 1000).await;
+    e.hote.taille.store(100 << 30, SeqCst);
+    e.hote.libre.store(9 << 30, SeqCst);
+    let v = e.une_fois("m/site", e.audit.clone()).await;
+    assert_eq!(v["resultat"], "fichiers", "{v}");
+    let essayer = || async {
+        let v = e.coffre.essayer_service(&cle_de("site"), None, NUIT).await;
+        v.unwrap()
+    };
+    assert_eq!(essayer().await["resultat"], "fichiers");
+    e.hote.memoire.store(99, SeqCst);
+    assert_eq!(essayer().await["resultat"], "reporte");
+}
+
 /// Une copie qui commence passe avant : ce qui n'a pas été comparé le sera ensuite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_trial_gives_way_to_a_copy() {
@@ -868,4 +906,11 @@ async fn both_recovery_times_come_from_a_file_trial() {
     let garde = e.local.lire("coffre/essai/m/site").unwrap().unwrap();
     let garde: Value = serde_json::from_slice(&garde).unwrap();
     assert_eq!(garde["mesures"]["premiers"][1], "réglage".len());
+
+    // Copié autrement, ce temps ne dit plus rien : recharger une base n'est pas lire des
+    // fichiers.
+    let export =
+        "[sauvegarde]\nvers = [\"coffre\"]\nexport = [\"dire\"]\n[load]\ncommand = [\"lire\"]\n";
+    e.service("site", "exemple.org/site", export).await;
+    assert_eq!(e.reprise("m/site")["secondes"], Value::Null);
 }
