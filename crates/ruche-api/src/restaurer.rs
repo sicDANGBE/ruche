@@ -361,7 +361,7 @@ pub(crate) fn a_confirmer(state: &Store, o: &Object) -> Option<Diagnostic> {
         "disque « {nom} » : les autres machines n'y copient plus tant que personne n'a confirmé sur « {machine} » son dossier et sa part"
     );
     let aide = format!("sur « {machine} » : `sudo ruche disque accepter {nom}`");
-    Some(Diagnostic::warning("W0250", texte).help(aide))
+    Some(Diagnostic::warning("W0252", texte).help(aide))
 }
 
 /// Prévient pour un service dont les données n'ont aucun disque où aller, ou pas

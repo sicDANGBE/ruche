@@ -277,7 +277,7 @@ impl Coffre {
         match c.filter(|c| c.dossier == *dossier && c.part == part(&d)) {
             Some(c) => Ok((d, c)),
             None => Err(Echec::new(
-                "R1744",
+                "R1745",
                 format!(
                     "personne n'a confirmé sur « {machine} » le disque « {nom} » : dossier {dossier}, {} % au plus pour chaque autre machine",
                     part(&d)

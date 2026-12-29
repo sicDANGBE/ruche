@@ -489,10 +489,10 @@ async fn a_moved_backup_disk_says_it_must_be_confirmed_again() {
     // La même, puis 50, qui est la part d'un disque qui n'en dit pas.
     for (toml, attendu) in [
         (part(40), vec![]),
-        (part(50), vec!["W0250"]),
+        (part(50), vec!["W0252"]),
         (disque("coffre"), vec![]),
-        (disque("coffre").replace("/mnt/", "/srv/"), vec!["W0250"]),
-        (part(60).replace("/mnt/", "/srv/"), vec!["W0250"]),
+        (disque("coffre").replace("/mnt/", "/srv/"), vec!["W0252"]),
+        (part(60).replace("/mnt/", "/srv/"), vec!["W0252"]),
         (
             part(60).replace("/mnt/", "/srv/") + "defaut = true\n",
             vec![],
@@ -506,7 +506,7 @@ async fn a_moved_backup_disk_says_it_must_be_confirmed_again() {
         );
     }
     let (s, v) = envoyer(&c, "maison", &[disque("coffre")], &["prendre", "essai"]).await;
-    assert_eq!((s, dits(&v)), (200, vec!["W0250".to_owned()]), "{v}");
+    assert_eq!((s, dits(&v)), (200, vec!["W0252".to_owned()]), "{v}");
     let dit = v["avertissements"][0].to_string();
     assert!(
         dit.contains("sudo ruche disque accepter coffre") && dit.contains("dsm01"),

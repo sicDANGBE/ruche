@@ -150,7 +150,7 @@ impl Echec {
             "R1743" => {
                 "le secret doit être dans `plateforme` et tenir en une ligne, `identifiant:clé` : `ruche secret set <nom> -n plateforme`"
             }
-            "R1744" => {
+            "R1745" => {
                 "sur la machine qui a ce disque : vérifiez le dossier (`findmnt <dossier>`), puis `sudo ruche disque accepter <nom>`"
             }
             _ => "relancez : `ruche sauvegarde lancer`",

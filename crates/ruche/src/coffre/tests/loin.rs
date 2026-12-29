@@ -566,7 +566,7 @@ async fn place_must_be_confirmed_on_the_machine_that_has_the_disk() {
     }
     let e = d.a.copier("site").await.unwrap_err();
     assert!(
-        e.code == "R1744" && e.texte.contains("50 %") && e.texte.contains("/dev/shm"),
+        e.code == "R1745" && e.texte.contains("50 %") && e.texte.contains("/dev/shm"),
         "{e}"
     );
     assert!(vide(ailleurs.path()));
@@ -576,12 +576,12 @@ async fn place_must_be_confirmed_on_the_machine_that_has_the_disk() {
     for e in [&d.a, &d.b] {
         declarer(e, ailleurs.path(), "part_max = 95\n").await;
     }
-    assert_eq!(code(d.a.copier("site").await), "R1744");
+    assert_eq!(code(d.a.copier("site").await), "R1745");
     // Accepter sur la source n'y fait rien.
     let nom = "loin".parse().unwrap();
     let dit = d.a.coffre.accepter(&nom).await.unwrap();
     assert_eq!(dit, Some(json!({ "loin": true })));
-    assert_eq!(code(d.a.copier("site").await), "R1744");
+    assert_eq!(code(d.a.copier("site").await), "R1745");
     let dit = d.b.coffre.accepter(&nom).await.unwrap().unwrap();
     assert_eq!(dit["part"], 95);
     d.a.coffre.accepter(&nom).await.unwrap();

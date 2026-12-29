@@ -120,7 +120,7 @@ sudo ruche disque accepter chez-pc
 ```
 
 Elle montre le dossier et la part ouverts aux autres machines, et les retient chez elle. Sans cela, ou s'ils
-changent dans la déclaration (`ruche apply` le dit, `W0250`), elle refuse (`R1744`) : une machine piratée qui sait écrire l'état du cluster
+changent dans la déclaration (`ruche apply` le dit, `W0252`), elle refuse (`R1745`) : une machine piratée qui sait écrire l'état du cluster
 ne choisit donc pas où copier, ni combien. Cette commande ne se lance pas à distance. Relancez-la aussi si
 cette machine a été réinstallée.
 
@@ -897,7 +897,7 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 |---|---|---|
 | `W0248` | `vers` nomme le disque d'une machine absente du cluster | l'y inscrire, ou citer un autre disque |
 | `W0249` | un volume à garder n'est pas dans les copies | voir [Un volume hors des copies](#un-volume-hors-des-copies) |
-| `W0250` | le disque a changé de dossier, de machine ou de part : les autres machines n'y copient plus | sur la machine qui l'a : [`sudo ruche disque accepter <nom>`](#sur-le-disque-dune-autre-machine) |
+| `W0252` | le disque a changé de dossier, de machine ou de part : les autres machines n'y copient plus | sur la machine qui l'a : [`sudo ruche disque accepter <nom>`](#sur-le-disque-dune-autre-machine) |
 | `R1401` | les parts ne vont pas | 2 parts différentes de l'ancien serveur ; après un `ruche rekey`, les nouvelles, mais **celles d'avant** si le disque n'a reçu aucune copie depuis |
 | `R1529` | ce service est sur une autre machine | lancer la même commande sur celle que nomme le message |
 | `R1503` | une machine qui a des sauvegardes veut rejoindre un cluster | voir [plus haut](#entrer-dans-un-cluster-en-sortir) |
@@ -945,4 +945,4 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1741` | le ménage refuse : quelque chose ne se lit pas, ou la date a sauté | voir [Quand le ménage refuse](#quand-le-ménage-refuse) |
 | `R1742` | l'autre machine, qui a le disque ou qui copie sur celui d'ici, ne répond pas ou plus | `ruche node` ; relancer, ou attendre la copie suivante : ce qui est arrivé ne sera pas renvoyé |
 | `R1743` | la clé d'accès du stockage S3 manque ou ne se lit pas | `ruche secret set <nom> -n plateforme`, sur une ligne : `identifiant:clé` |
-| `R1744` | personne n'a confirmé ce disque, ou son nouveau dossier ou sa nouvelle part, sur la machine qui l'a | y lancer [`sudo ruche disque accepter <nom>`](#sur-le-disque-dune-autre-machine) |
+| `R1745` | personne n'a confirmé ce disque, ou son nouveau dossier ou sa nouvelle part, sur la machine qui l'a | y lancer [`sudo ruche disque accepter <nom>`](#sur-le-disque-dune-autre-machine) |
