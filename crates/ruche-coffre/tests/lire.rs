@@ -786,6 +786,9 @@ impl Support for Compteur {
     fn effacer(&self, nom: &str) -> io::Result<()> {
         self.0.effacer(nom)
     }
+    fn deplacer(&self, de: &str, vers: &str) -> io::Result<()> {
+        self.0.deplacer(de, vers)
+    }
 }
 
 /// `n` petits fichiers, cent par dossier. Rend leur taille totale.

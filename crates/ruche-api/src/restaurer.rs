@@ -13,11 +13,11 @@ use hyper::upgrade::OnUpgrade;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ruche_audit::Outcome;
-use ruche_authz::{Identity, Verb};
-use ruche_config::{Diagnostic, Kind, ObjectKey, ServiceSpec};
+use ruche_authz::{Decision, Identity, Verb, authorize};
+use ruche_config::{Diagnostic, Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_debug::trame::{Decodeur, Trame, encode};
-use ruche_state::Store;
+use ruche_state::{Registre, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -25,7 +25,9 @@ use tokio::sync::oneshot;
 
 use crate::audit::unavailable;
 use crate::load::switch;
-use crate::sauvegarde::{Porteur, Restauration, pas_ici, sans_copie, vers_ailleurs};
+use crate::sauvegarde::{
+    Porteur, Restauration, nouveaux_ailleurs, pas_ici, sans_copie, vers_ailleurs,
+};
 use crate::server::{
     ApiContext, Body, Who, coded, commit, error, json_body, note, platform, read_json, verb_check,
 };
@@ -64,20 +66,31 @@ async fn admis(
 /// `GET /v1/sauvegarde` : où en sont les copies des services qu'on peut lire.
 pub(crate) fn table(ctx: &ApiContext, id: &Identity) -> Response<Body> {
     let mut lignes = ctx.sauvegardes.tableau();
-    lignes.retain(|l| {
+    lignes.retain_mut(|l| {
         let nom = l["service"].as_str().unwrap_or_default();
         let (ns, nom) = nom.rsplit_once('/').unwrap_or_default();
         let (Ok(ns), Ok(nom)) = (ns.parse(), nom.parse()) else {
             return false;
         };
         let k = key(&ns, &nom);
+        // Des noms de fichiers : pour qui peut déjà lister les copies.
+        if permis(id, &k).is_err() && l["manques"].is_object() {
+            l["manques"]["fichiers"] = json!([]);
+        }
         // `ruche` n'est pas un projet : cette ligne est l'état de la machine.
         match ns.to_string() == "ruche" {
             true => permis(id, &k).is_ok(),
             false => verb_check(id, Verb::Read, &k).is_ok(),
         }
     });
-    json_body(StatusCode::OK, json!({ "services": lignes }))
+    let problemes = match authorize(id, Verb::Read, Kind::Disque, &platform()) {
+        Decision::Allow => ctx.sauvegardes.problemes(),
+        Decision::Deny(_) => vec![],
+    };
+    json_body(
+        StatusCode::OK,
+        json!({ "services": lignes, "problemes": problemes }),
+    )
 }
 
 /// `GET /v1/sauvegarde/copies/<namespace>/<service>`
@@ -104,6 +117,8 @@ struct Demande {
     copie: Option<String>,
     depuis: Option<Name>,
     annuler: bool,
+    renoncer: bool,
+    avant: Option<u64>,
 }
 
 impl Demande {
@@ -120,8 +135,12 @@ impl Demande {
                 "`copie` : le début d'un numéro de copie, en chiffres et lettres de a à f".into(),
             );
         }
-        if d.annuler && (d.copie.is_some() || d.depuis.is_some()) {
+        let choix = d.copie.is_some() || d.depuis.is_some() || d.avant.is_some();
+        if d.annuler && (choix || d.renoncer) {
             return Err("`annuler` va seul : il remet le volume d'avant".into());
+        }
+        if d.renoncer && choix {
+            return Err("`renoncer` va seul : il n'attend plus les fichiers qui manquent".into());
         }
         Ok(d)
     }
@@ -165,6 +184,8 @@ pub(crate) async fn open(
         copie: d.copie,
         depuis: d.depuis,
         annuler: d.annuler,
+        renoncer: d.renoncer,
+        avant: d.avant,
     };
     let (reply, answer) = oneshot::channel();
     // Hors de cette requête : même si le poste part, la fin est inscrite.
@@ -186,7 +207,10 @@ async fn run(
 ) {
     let k = r.service.clone();
     let cible = k.to_string();
-    let details = json!({ "copie": r.copie, "depuis": r.depuis, "annuler": r.annuler });
+    let details = json!({
+        "copie": r.copie, "depuis": r.depuis, "annuler": r.annuler, "renoncer": r.renoncer,
+        "avant": r.avant,
+    });
     if let Err(e) = commit(&ctx, &id, ACTION, &cible, Outcome::Ok, Some(details)).await {
         let _ = reply.send(unavailable(&e));
         return;
@@ -229,9 +253,11 @@ impl Fin {
     fn noter(&mut self, donnees: &[u8]) {
         let v: Value = serde_json::from_slice(donnees).unwrap_or_default();
         if v["proposition"].is_string() {
-            self.proposition = Some(match v["proposition"] == "annuler" {
-                true => json!({ "annuler": v["date"] }),
-                false => json!({
+            self.proposition = Some(match v["proposition"].as_str().unwrap_or_default() {
+                "annuler" => json!({ "annuler": v["date"] }),
+                "renoncer" => json!({ "renoncer": v["copie"], "fichiers": v["fichiers"],
+                    "manquants": v["manquants_total"] }),
+                _ => json!({
                     "copie": v["copie"],
                     "disque": v["disque"],
                     "complet": v["complet"],
@@ -340,6 +366,50 @@ pub(crate) async fn relay(
     }
 }
 
+/// Prévient quand le disque `o` change de place ou de part : sa machine n'en ouvre plus
+/// rien aux autres tant que personne ne l'y a confirmé. `state` : avant ce changement.
+pub(crate) fn a_confirmer(state: &Store, o: &Object) -> Option<Diagnostic> {
+    let ancien = state.get(&o.key()).map(|v| &v.value);
+    let (Object::Disque(d), Some(Object::Disque(avant))) = (o, ancien) else {
+        return None;
+    };
+    let machine = d.lieu.machine()?;
+    let meme = d.lieu == avant.lieu && d.part() == avant.part();
+    let seule = Registre::lire(state).is_none_or(|r| r.machines.len() < 2);
+    if meme || seule {
+        return None;
+    }
+    let nom = &d.name;
+    let texte = format!(
+        "disque « {nom} » : les autres machines n'y copient plus tant que personne n'a confirmé sur « {machine} » son dossier et sa part"
+    );
+    let aide = format!("sur « {machine} » : `sudo ruche disque accepter {nom}`");
+    Some(Diagnostic::warning("W0252", texte).help(aide))
+}
+
+/// Prévient quand un service commence à se copier chez une autre machine, entre ces deux
+/// états : rien n'y part tant que personne ne l'y a accepté.
+pub(crate) fn a_accepter(
+    ctx: &ApiContext,
+    avant: &Store,
+    apres: &Store,
+    s: &ServiceSpec,
+) -> Vec<Diagnostic> {
+    let (p_avant, p_apres) = (ctx.state.placement(avant), ctx.state.placement(apres));
+    let neufs = nouveaux_ailleurs((avant, &p_avant), (apres, &p_apres), s).into_iter();
+    let dits = neufs.map(|(disque, machine)| {
+        let texte = format!(
+            "`{}` : le disque « {disque} » est sur « {machine} », qui n'en ouvre rien aux autres machines tant que personne ne l'y a accepté",
+            s.name
+        );
+        let aide = format!(
+            "si ce n'est pas déjà fait, sur « {machine} » : `sudo ruche disque accepter {disque}`"
+        );
+        Diagnostic::warning("W0252", texte).help(aide)
+    });
+    dits.collect()
+}
+
 /// Prévient pour un service dont les données n'ont aucun disque où aller, ou pas
 /// celui qu'il nomme, dans l'état `state`. Sa machine doit déjà être choisie.
 pub(crate) fn unsaved(ctx: &ApiContext, state: &Store, s: &ServiceSpec) -> Vec<Diagnostic> {
@@ -359,10 +429,12 @@ pub(crate) fn unsaved(ctx: &ApiContext, state: &Store, s: &ServiceSpec) -> Vec<D
     if let Some((machine, loin)) = vers_ailleurs(state, &placement, s) {
         dits.extend(loin.into_iter().map(|(disque, la)| {
             let msg = format!(
-                "`vers` : le disque « {disque} » est sur « {la} », et `{}` tourne sur « {machine} » : rien n'y sera copié",
+                "`vers` : le disque « {disque} » est sur « {la} », qui n'est pas dans le cluster : `{}` n'y sera pas copié",
                 s.name
             );
-            let aide = format!("citez un disque de « {machine} » ; `ruche disque` les montre");
+            let aide = format!(
+                "citez un disque de « {machine} » ou d'une machine que `ruche node` montre ; `ruche disque` les montre"
+            );
             Diagnostic::warning("W0248", msg).help(aide)
         }));
     }

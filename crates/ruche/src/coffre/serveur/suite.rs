@@ -4,13 +4,14 @@
 //! n'importe où, la même commande ne refait que ce qui manque.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use ruche_api::{Live, Porteur, Restauration};
+use ruche_api::{Live, Porteur, Restauration, Sealer};
 use ruche_coffre::Instantane;
-use ruche_config::{DisqueSpec, Kind, Lieu, Object, ServiceSpec, UsageDisque};
+use ruche_config::{
+    DisqueSpec, Kind, Lieu, Object, ObjectKey, SecretSpec, ServiceSpec, Usage, UsageDisque,
+};
 use ruche_core::Name;
 use ruche_debug::trame::Trame;
 use ruche_runtime::volume::volume_dir;
@@ -23,15 +24,16 @@ use super::super::Echec;
 use super::super::etat::{Essai, secondes};
 use super::super::generation;
 use super::super::machine::MACHINE;
-use super::super::processus::Illisibles;
+use super::super::processus::{Illisibles, Marque};
 use super::super::reprise::cle;
 use super::super::restaurer::{Coupure, Depuis, Ou, Poste, coupee, douteuses, jusque};
+use super::super::s3::CleS3;
 use super::super::service::{
     Coffre, disques, est_une_base, interne, nom_depot, nom_machine, refusee,
 };
 use super::{
-    Attendu, Avancement, BLOB_GENERATION, Etape, MARGE_EPOQUES, PAR, Source, Suite, abandonnee,
-    declare, engagee, nom, nombre, rate, registre_de,
+    Attendu, Avancement, BLOB_GENERATION, Endroit, Etape, MARGE_EPOQUES, PAR, Source, Suite,
+    abandonnee, declare, engagee, lointain::disque_de, nom, nombre, rate, registre_de,
 };
 
 /// Qui arrête un service parti sans ses volumes : son serveur est perdu.
@@ -43,8 +45,12 @@ const NON_REMIS: &str = "relancé à la main avant d'avoir ses volumes : ils n'o
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Demande {
-    /// Dossier où le disque est monté maintenant ; sinon, celui d'avant.
-    pub dossier: Option<PathBuf>,
+    /// Où est le disque maintenant ; sinon, là où il était.
+    pub dossier: Option<Endroit>,
+    /// Clé d'accès à ce disque, si c'est un stockage S3. Elle remplace celle que l'état
+    /// remonté porte : après un piratage, on l'a changée.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cle_s3: Option<CleS3>,
     /// Commencer, dans un cluster qui a gardé son état. Sinon, continuer.
     pub volumes: Option<Volumes>,
 }
@@ -180,6 +186,10 @@ impl Coffre {
         }
         let mut a = self.commencer(demande.volumes).await?;
         self.situer(&mut a, demande.dossier).await?;
+        if let Some(cle) = &demande.cle_s3 {
+            self.remplacer_cle(&a, cle, poste).await?;
+        }
+        self.marquer_loin(&a, poste).await?;
         self.completer_images(&mut a, poste, &mut coupure).await?;
 
         let mut rendus = self.deja_rendus(&a);
@@ -310,9 +320,9 @@ impl Coffre {
         // Revenue, l'ancienne machine n'écrira plus sur ces copies.
         let (source, n) = (v.source.clone(), v.generation);
         let marquer = tokio::task::spawn_blocking(move || {
-            let siens = super::depots(&source.dossier)
-                .unwrap_or_default()
-                .into_iter();
+            let ici = source.dossier.dossier();
+            let siens = ici.and_then(|d| super::depots(d).ok());
+            let siens = siens.unwrap_or_default().into_iter();
             let mut siens = siens.filter(|d| d.machine == source.machine);
             siens.try_for_each(|d| d.marquer(n))
         });
@@ -338,7 +348,7 @@ impl Coffre {
 
     /// Suit un disque monté ailleurs que sur l'ancien serveur : son objet aussi, pour
     /// que les copies suivantes y aillent.
-    async fn situer(&self, a: &mut Avancement, dossier: Option<PathBuf>) -> Result<(), Echec> {
+    async fn situer(&self, a: &mut Avancement, dossier: Option<Endroit>) -> Result<(), Echec> {
         if let Some(d) = dossier.filter(|d| *d != a.source.dossier) {
             a.source.dossier = d;
             a.ecrire(&self.ici.local)?;
@@ -348,17 +358,106 @@ impl Coffre {
         }
         let neuf = {
             let state = self.state.read();
-            let voulu = a.source.dossier.to_string_lossy().into_owned();
-            declare(&state, &a.source).and_then(|mut d| {
-                let Lieu::Vm { dossier, .. } = &mut d.lieu;
-                let change = *dossier != voulu;
-                *dossier = voulu;
-                change.then_some(d)
-            })
+            let d = declare(&state, &a.source);
+            d.and_then(|mut d| a.source.dossier.poser(&mut d).then_some(d))
         };
         if let Some(d) = neuf {
             let c = Command::Put(Box::new(Object::Disque(d)));
             self.state.write(c).await.map_err(rate)?;
+        }
+        Ok(())
+    }
+
+    /// Pose cette clé dans le secret du stockage d'où viennent les copies, si elle en diffère.
+    async fn remplacer_cle(&self, a: &Avancement, cle: &CleS3, poste: &Poste) -> Result<(), Echec> {
+        let d = disque_de(&self.state.read(), &a.source);
+        // Sans disque déclaré, la suite dira lequel créer.
+        let Some(d) = d else { return Ok(()) };
+        let Lieu::S3 { secret, .. } = d.lieu else {
+            return Err(rate(format!(
+                "une clé S3 est donnée, et {} n'est pas un stockage S3",
+                a.source.dossier
+            )));
+        };
+        if self.cle_s3(&d.name, &secret).is_ok_and(|k| k == *cle) {
+            return Ok(());
+        }
+        let key = ObjectKey {
+            kind: Kind::Secret,
+            namespace: "plateforme".parse().map_err(interne)?,
+            name: secret,
+        };
+        let verrouille = |_| Echec::new("R1400", "Ruche est verrouillé");
+        let ns = self.keyring.ensure_ns_key(&key.namespace).await;
+        ns.map_err(verrouille)?;
+        let source = self.keyring.seal(&key, cle.texte().as_bytes());
+        let source = source.map_err(verrouille)?;
+        let garde = self.state.read().get(&key).map(|v| v.value.clone());
+        let modified = Some(SystemTime::now());
+        let s = match garde {
+            Some(Object::Secret(s)) => SecretSpec {
+                source,
+                generated: None,
+                modified,
+                ..s
+            },
+            _ => SecretSpec {
+                name: key.name.clone(),
+                namespace: key.namespace,
+                source,
+                usage: Usage::default(),
+                replaces: None,
+                generated: None,
+                modified,
+            },
+        };
+        let nom = key.name;
+        let c = Command::Put(Box::new(Object::Secret(s)));
+        self.state.write(c).await.map_err(rate)?;
+        poste
+            .avis(format!(
+                "la clé d'accès donnée remplace celle du secret `{nom}`"
+            ))
+            .await;
+        Ok(())
+    }
+
+    /// Écrit le numéro de génération dans les stockages : pour les dossiers, la commande
+    /// l'a fait. Tant que ce n'est pas fait, l'ancien serveur pourrait encore y écrire.
+    async fn marquer_loin(&self, a: &Avancement, poste: &Poste) -> Result<(), Echec> {
+        let siens: Vec<DisqueSpec> = {
+            let state = self.state.read();
+            let source = disque_de(&state, &a.source);
+            if source.is_none() && a.source.dossier.dossier().is_none() {
+                return Err(Echec::new(
+                    "R1706",
+                    format!(
+                        "aucun disque déclaré ici ne mène à {} : créez-le, puis relancez",
+                        a.source.dossier
+                    ),
+                ));
+            }
+            let mut siens: Vec<DisqueSpec> = match a.volumes_seuls {
+                true => source.into_iter().collect(),
+                false => disques(&state).cloned().collect(),
+            };
+            siens.retain(|d| d.lieu.machine().is_none());
+            siens
+        };
+        for d in siens {
+            let m = Marque {
+                machine: a.source.machine,
+                de: None,
+                vers: a.generation,
+            };
+            if let Err(e) = self.marquer_distant(&d, m).await {
+                let dit = format!(
+                    "non marqué, l'ancien serveur pourrait encore y écrire : {}",
+                    e.texte
+                );
+                ruche_journal::warn!("{dit}");
+                poste.avis(dit).await;
+            }
         }
         Ok(())
     }
@@ -499,6 +598,13 @@ impl Coffre {
         Ok((suite.into_iter().map(|(_, s, d)| (s, d)).collect(), vus))
     }
 
+    /// Nom de cette machine, tel que le registre le connaît. Seule, il ne sert à rien.
+    fn nom_ici(&self) -> Name {
+        let nom = self.ici_id().map(|id| nom_machine(&self.state.read(), id));
+        let nom = nom.ok().and_then(|n| n.parse().ok());
+        nom.unwrap_or_else(|| "ici".parse().expect("nom permis"))
+    }
+
     /// Où chercher : le dépôt de l'ancien serveur, ses autres disques branchés, puis leurs
     /// dépôts d'avant un `cle --renouveler`, et ceux que l'état ne connaît pas. Avec eux,
     /// les disques qui n'ont pas pu être regardés.
@@ -506,8 +612,11 @@ impl Coffre {
         let (mut anciens, mut muets) = (vec![], vec![]);
         // Avant de lire l'état ici : elles le lisent aussi.
         let mut presents = vec![];
+        let ici = self.nom_ici();
         if a.volumes_seuls {
-            match self.presents(&sans_nom(&a.source), a.source.machine).await {
+            let d = disque_de(&self.state.read(), &a.source);
+            let d = d.unwrap_or_else(|| sans_nom(&a.source, &ici));
+            match self.presents(&d, a.source.machine).await {
                 Ok(n) => presents = n,
                 Err(e) => muets.push(e.texte),
             }
@@ -520,10 +629,11 @@ impl Coffre {
             }
         }
         let state = self.state.read();
-        let connu = declare(&state, &a.source);
+        let connu = disque_de(&state, &a.source);
         let source = Depuis {
-            disque: connu.clone().unwrap_or_else(|| sans_nom(&a.source)),
+            disque: connu.clone().unwrap_or_else(|| sans_nom(&a.source, &ici)),
             depot: Ou::Serveur(a.source.clone()),
+            avant: None,
         };
         let mut tous = vec![source];
         if !a.volumes_seuls {
@@ -532,11 +642,11 @@ impl Coffre {
             tous.extend(autres.map(|d| Depuis {
                 disque: d.clone(),
                 depot: Ou::Ici,
+                avant: None,
             }));
             // Déjà le premier, quand l'état en vient.
             let source = |d: &Depuis| {
-                let Lieu::Vm { dossier, .. } = &d.disque.lieu;
-                a.source.dossier.as_path() == dossier
+                a.source.dossier == Endroit::de(&d.disque)
                     && matches!(d.depot, Ou::Ancien(n) if n == a.source.numero)
             };
             tous.extend(anciens.into_iter().filter(|d| !source(d)));
@@ -554,6 +664,7 @@ impl Coffre {
                     id: String::new(),
                     ..a.source.clone()
                 }),
+                avant: None,
             });
             let anciens: Vec<_> = anciens.collect();
             tous.extend(anciens);
@@ -600,6 +711,8 @@ impl Coffre {
             copie: None,
             depuis: None,
             annuler: false,
+            renoncer: false,
+            avant: None,
         };
         let prete = self.preparer(s, &r, candidats, a.limite, poste, coupure);
         let mut p = prete.await?;
@@ -607,7 +720,9 @@ impl Coffre {
         place.lancer()?;
         *date = Some(p.date());
         let manque = p.manque();
-        let dit: Vec<String> = manque.iter().chain(&p.alertes).cloned().collect();
+        let arrive = p.arrive();
+        let dit = manque.iter().chain(&p.alertes).chain(&arrive);
+        let dit: Vec<String> = dit.cloned().collect();
         let dit = (!dit.is_empty()).then(|| dit.join(" ; "));
         match self.mettre_arrete(s, &p, poste, coupure).await {
             Ok(_) => Ok(match (manque, dit) {
@@ -746,17 +861,21 @@ fn specs(state: &Store) -> Vec<&ServiceSpec> {
     tous.collect()
 }
 
-/// Pour un disque que l'état ne connaît pas : le nom de son dépôt.
-fn sans_nom(s: &Source) -> DisqueSpec {
+/// Pour un disque que l'état ne connaît pas : le nom de son dépôt. Il est sur `ici`,
+/// cette machine.
+fn sans_nom(s: &Source, ici: &Name) -> DisqueSpec {
     let nom = nom_depot(s.machine, s.numero);
     DisqueSpec {
         name: nom.parse().expect("nom de dépôt permis"),
         namespace: "plateforme".parse().expect("nom permis"),
         usage: UsageDisque::Sauvegarde,
         lieu: Lieu::Vm {
-            machine: "ici".parse().expect("nom permis"),
-            dossier: s.dossier.to_string_lossy().into_owned(),
+            machine: ici.clone(),
+            dossier: s.dossier.to_string(),
         },
         defaut: false,
+        quand: None,
+        debit_max: None,
+        part_max: None,
     }
 }

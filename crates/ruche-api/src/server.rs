@@ -15,8 +15,8 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize, may_grant};
 use ruche_config::{
-    ConfigSpec, Diagnostic, Kind, NamespaceSpec, Object, ObjectKey, SecretSource, ServiceSpec,
-    Severity, SourceMap, TacheSpec, load,
+    ConfigSpec, Diagnostic, Kind, Lieu, NamespaceSpec, Object, ObjectKey, SecretSource, SecretSpec,
+    ServiceSpec, Severity, SourceMap, TacheSpec, load,
 };
 use ruche_core::{Name, NamespacePath};
 use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode, Store, ensemble};
@@ -549,6 +549,10 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         }
         (Method::GET, ["status"]) => {
             let (services, taches) = crate::services::overview(ctx, id).await;
+            let (menage, copies) = match authorize(id, Verb::Read, Kind::Disque, &platform()) {
+                Decision::Allow => (ctx.sauvegardes.menage(), ctx.sauvegardes.problemes()),
+                Decision::Deny(_) => (vec![], vec![]),
+            };
             json_body(
                 StatusCode::OK,
                 json!({
@@ -561,6 +565,9 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                     "reprise": ctx.sealer.reprise(),
                     "entree": ctx.operator.entree(),
                     "sauvegarde": ctx.noeuds.sauvegarde(),
+                    "menage": menage,
+                    "copies": copies,
+                    "occupation": ctx.sauvegardes.occupation(),
                     "remplacee": ctx.sauvegardes.remplacee() || ctx.disques.remplacee(),
                     "exposes": crate::secret::exposed(ctx, id),
                     "quotas": crate::quota::presque_pleins(ctx, id),
@@ -598,6 +605,12 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             crate::sauvegarde::renew(ctx, id).await
         }
         (Method::POST, ["sauvegarde", "lancer"]) => crate::sauvegarde::run(ctx, id, req).await,
+        (Method::POST, ["sauvegarde", "accepter", ns @ .., name]) if !ns.is_empty() => {
+            let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            crate::sauvegarde::accept_smaller(ctx, id, ns, name, req).await
+        }
         (Method::GET, ["sauvegarde"]) => crate::restaurer::table(ctx, id),
         (Method::GET, ["sauvegarde", "copies", ns @ .., name]) if !ns.is_empty() => {
             let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
@@ -746,7 +759,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/quota[/<namespace>], /v1/mesures, /v1/alerte[/essai], /v1/apply, /v1/ensemble, /v1/depots[/<nom>/accepter|pause|reprendre], /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/lancer/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
+                "chemins : /v1/status, /v1/sante, /v1/quota[/<namespace>], /v1/mesures, /v1/alerte[/essai], /v1/apply, /v1/ensemble, /v1/depots[/<nom>/accepter|pause|reprendre], /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/lancer/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/sauvegarde/accepter/…, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
             ),
         ),
     }
@@ -917,6 +930,46 @@ pub(crate) fn content(state: &Store, id: &Identity, n: &NamespaceSpec) -> Option
         names.join(", ")
     );
     Some(Diagnostic::error("R0824", msg).help(help))
+}
+
+/// Ce qui empêche de supprimer un secret : le disque qu'il ouvre.
+fn opens(state: &Store, s: &SecretSpec) -> Option<Diagnostic> {
+    let mut disques = state.list(Kind::Disque, Some(&s.namespace)).into_iter();
+    let d = disques.find_map(|v| match &v.value {
+        Object::Disque(d) => match &d.lieu {
+            Lieu::S3 { secret, .. } if *secret == s.name => Some(&d.name),
+            _ => None,
+        },
+        _ => None,
+    })?;
+    let msg = format!("le secret `{}` ouvre le disque `{d}`", s.name);
+    Some(Diagnostic::error("R1708", msg).help(format!(
+        "pour changer cette clé : `ruche secret set {} -n {}` ; sinon, supprimez d'abord le disque",
+        s.name, s.namespace
+    )))
+}
+
+/// Prévient pour un disque dont la clé manque encore.
+pub(crate) fn no_key(state: &Store, o: &Object) -> Option<Diagnostic> {
+    let Object::Disque(d) = o else { return None };
+    let Lieu::S3 { secret, .. } = &d.lieu else {
+        return None;
+    };
+    let key = ObjectKey {
+        kind: Kind::Secret,
+        namespace: d.namespace.clone(),
+        name: secret.clone(),
+    };
+    let msg = format!(
+        "le secret `{secret}` manque dans `{}` : rien ne se copiera sur `{}`",
+        d.namespace, d.name
+    );
+    state.get(&key).is_none().then(|| {
+        Diagnostic::warning("W0251", msg).help(format!(
+            "`ruche secret set {secret} -n {}`, puis tapez `identifiant:clé`",
+            d.namespace
+        ))
+    })
 }
 
 /// Ce qui empêche de supprimer un disque : les services qui s'y copient.
@@ -1205,8 +1258,11 @@ pub(crate) async fn declare(
             warnings.extend(crate::placer::sans_machine(&etat, s));
             warnings.extend(crate::placer::nom_coupe(&etat, s));
             warnings.extend(crate::restaurer::unsaved(ctx, &etat, s));
+            warnings.extend(crate::restaurer::a_accepter(ctx, &avant, &etat, s));
         }
     }
+    warnings.extend(no_key(&ctx.state.read(), &object));
+    warnings.extend(crate::restaurer::a_confirmer(&ctx.state.read(), &object));
     // Sous quota, tout s'écrit d'un coup, ou rien.
     let mut lot = crate::quota::concerne(&ctx.state.read(), &key).then(Vec::new);
     // Un objet du dépôt Git lui reste : il ne change ici que le temps d'une pause.
@@ -1601,6 +1657,7 @@ pub(crate) fn still_needed(state: &Store, id: &Identity, o: &Object) -> Option<D
         Object::Namespace(n) => content(state, id, n),
         Object::Disque(d) => copied_to(state, &d.name),
         Object::Config(c) => config_users(state, c),
+        Object::Secret(s) => opens(state, s),
         _ => None,
     }
 }

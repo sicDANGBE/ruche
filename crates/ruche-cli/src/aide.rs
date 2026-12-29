@@ -353,6 +353,7 @@ mod tests {
             &["ruche", "restaurer", "web", "-n", "a/x"][..],
             &["ruche", "sauvegarde"],
             &["ruche", "sauvegarde", "lancer"],
+            &["ruche", "sauvegarde", "accepter", "web", "-n", "a/x"],
             &["ruche", "sauvegarde", "lister", "web", "-n", "a/x"],
             &["ruche", "disque", "mesurer", "usb"],
         ] {

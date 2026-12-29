@@ -1,16 +1,27 @@
 //! Sauvegardes : clé, processus de copie, copie des services et de l'état.
 
 pub mod banc;
+mod bilan;
 pub mod cle;
+mod debit;
 mod etat;
 pub mod generation;
+pub mod horaire;
 pub mod hote;
+mod jetons;
 mod lecture;
+pub mod loin;
 pub mod machine;
+mod menage;
 pub mod mesure;
+pub mod nfs;
 pub mod processus;
+pub mod recevoir;
+pub mod rendre;
 pub mod reprise;
 mod restaurer;
+pub mod reste;
+pub mod s3;
 pub mod serveur;
 pub mod service;
 #[cfg(test)]
@@ -19,7 +30,8 @@ mod veille;
 
 use serde::{Deserialize, Serialize};
 
-/// Pourquoi une copie n'a pas été faite.
+/// Pourquoi une copie n'a pas été faite. Tous les champs s'écrivent toujours : ils passent
+/// en postcard entre les processus.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Echec {
     /// Code `R17xx`.
@@ -30,6 +42,15 @@ pub struct Echec {
     /// qui lance la copie, jamais gardée ni écrite dans un journal.
     #[serde(default)]
     pub detail: Option<String>,
+    /// Le disque de sauvegarde n'a plus de place.
+    #[serde(default)]
+    pub plein: bool,
+    /// Attendre n'y changera rien : un droit refusé, un disque qui n'est plus déclaré.
+    #[serde(default)]
+    pub fixe: bool,
+    /// Le service était arrêté pour cette copie.
+    #[serde(default)]
+    pub arrete: bool,
 }
 
 impl Echec {
@@ -39,7 +60,23 @@ impl Echec {
             code: code.into(),
             texte: texte.into(),
             detail: None,
+            plein: false,
+            fixe: false,
+            arrete: false,
         }
+    }
+
+    /// Une cause qui ne passera pas seule, si `oui`.
+    fn fixe(mut self, oui: bool) -> Self {
+        self.fixe = oui;
+        self
+    }
+
+    /// Vrai si la même copie peut réussir plus tard, sans que personne ne change un
+    /// réglage : dépôt pris, disque débranché, machine ou serveur absent.
+    pub(crate) fn passager(&self) -> bool {
+        let codes = ["R1400", "R1703", "R1720", "R1721", "R1740", "R1742"];
+        !self.fixe && codes.contains(&self.code.as_str())
     }
 
     /// Ajoute de quoi comprendre, pour celui qui a lancé la copie.
@@ -50,7 +87,11 @@ impl Echec {
 
     /// Ce qui peut se garder.
     fn sans_detail(&self) -> Self {
-        Echec::new(&self.code, self.texte.clone())
+        Echec {
+            detail: None,
+            plein: false,
+            ..self.clone()
+        }
     }
 
     /// Tout, pour celui qui a lancé la copie.
@@ -78,9 +119,11 @@ impl Echec {
                 "éteignez-le pour de bon, puis relancez : deux serveurs avec la même identité se disputeraient tout"
             }
             "R1713" => {
-                "une restauration a déjà repris ces copies ailleurs : n'y écrivez plus depuis cette machine"
+                "si un autre serveur les a reprises, n'y écrivez plus depuis celui-ci ; sinon, ce serveur a peut-être été piraté : `sudo ruche disque mettre-de-cote <dépôt>` sur la machine du disque garde ces copies et laisse la place à un dépôt neuf"
             }
-            "R1720" => "vérifiez que le disque est branché et monté, puis relancez",
+            "R1720" => {
+                "vérifiez que le disque est branché et monté, puis relancez ; un stockage S3 : son adresse, son seau, et sa clé, qui se change avec `ruche secret set <nom> -n plateforme` ; un NFS : son adresse, l'export et ses droits"
+            }
             "R1721" => {
                 "montez-y le disque ; si ce dossier est bien l'endroit voulu : `ruche disque accepter <nom>`"
             }
@@ -124,6 +167,27 @@ impl Echec {
             }
             "R1739" => {
                 "pour resservir de cette machine : `sudo ruche uninstall --effacer-donnees`, puis `sudo ruche install`"
+            }
+            "R1740" => {
+                "rien n'a changé ; quelque chose se sert du dépôt, ou une coupure y a laissé un verrou, qui compte 30 minutes ; Ruche réessaie seul une copie prévue ou un ménage, sinon relancez plus tard"
+            }
+            "R1741" => {
+                "rien n'a été effacé, et rien ne le sera tant que cela dure ; si quelque chose ne se lit pas, `restic check` dit quoi : voir « Quand le ménage refuse » dans docs/reference-sauvegarde.md"
+            }
+            "R1742" => {
+                "rien n'est perdu : ce qui est arrivé ne sera pas renvoyé ; voyez `ruche node`, puis relancez, ou attendez la prochaine copie"
+            }
+            "R1743" => {
+                "le secret doit être dans `plateforme` et tenir en une ligne, `identifiant:clé` : `ruche secret set <nom> -n plateforme`"
+            }
+            "R1744" => {
+                "rien n'y a été écrit ; un seul Ruche par endroit : donnez à ce disque un autre `prefixe` (S3) ou un autre export (NFS), puis `ruche apply`"
+            }
+            "R1745" => {
+                "sur la machine qui a ce disque : vérifiez le dossier (`findmnt <dossier>`), puis `sudo ruche disque accepter <nom>`"
+            }
+            "R1750" => {
+                "une copie prise maintenant n'aurait pas tout : elles reprendront seules, une fois ces fichiers arrivés ; si leur disque ne revient pas, `ruche restaurer <service> --renoncer` garde le service sans eux, pour de bon"
             }
             _ => "relancez : `ruche sauvegarde lancer`",
         }

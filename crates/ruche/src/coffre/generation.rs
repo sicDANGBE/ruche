@@ -12,14 +12,16 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
 use super::processus::GENERATION;
 
-/// Un de plus à chaque restauration : au-delà, ce n'est pas un numéro de Ruche. Repris
-/// tel quel, il finirait par ne plus pouvoir augmenter.
-pub const MAX: u64 = 1_000_000;
+/// Au-delà, un numéro n'est jamais lu : il reste de quoi augmenter sans fin.
+pub const MAX: u64 = 1 << 40;
+/// Avance qu'un disque peut avoir sur la copie de l'état. Le numéro monte d'un à chaque
+/// restauration, et personne ne le signe : plus loin, quelqu'un l'a changé.
+const SAUT: u64 = 1000;
 /// Nos petits fichiers ne dépassent jamais cette taille.
 const PETIT: u64 = 4 << 10;
 
 /// Ce qu'un dépôt en dit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Lue {
     /// Aucun numéro : un dépôt d'avant, ou tout neuf.
     Absente,
@@ -39,6 +41,11 @@ pub fn comprendre(octets: &[u8]) -> Lue {
         Ok(_) => Lue::Absurde,
         Err(_) => Lue::Illisible,
     }
+}
+
+/// Si un disque peut porter `n` quand l'état, lui sûr, porte `sur`.
+pub fn plausible(n: u64, sur: u64) -> bool {
+    n <= sur.saturating_add(SAUT)
 }
 
 /// Dossier du dépôt `nom` d'un disque. Un lien n'en est pas un.

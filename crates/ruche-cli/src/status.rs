@@ -45,6 +45,18 @@ fn deux(v: &Value) -> Option<&'static str> {
     }
 }
 
+/// Ce qui ne va pas dans les copies, sauf ce que la ligne d'un service dit déjà.
+fn copies(v: &Value) -> Vec<String> {
+    if v["copies"].is_array() {
+        return crate::sauvegarde::problemes(&v["copies"], |p| p["dit"] != true);
+    }
+    // Un Ruche plus ancien ne parle que du ménage.
+    let pannes = v["menage"].as_array().into_iter().flatten();
+    pannes
+        .map(|p| format!("⚠ {}", printable(text(p))))
+        .collect()
+}
+
 /// Plantages passés, et ce qu'il faudra faire au prochain.
 fn reprise(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
@@ -138,6 +150,9 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
     if let Some(l) = crate::noeud::sauvegarde(&v["sauvegarde"]) {
         println!("⚠ {l}");
         println!("  les services continuent ; rien d'autre ne peut changer avant leur retour");
+    }
+    for l in copies(&v) {
+        println!("{l}");
     }
     for s in secret::exposed(&v) {
         println!(

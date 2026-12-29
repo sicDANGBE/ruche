@@ -6,6 +6,8 @@ use std::time::{Duration, SystemTime};
 
 use ruche_core::{CleAdmin, CleSsh, Cpu, Memory, Name, NamespacePath};
 
+use crate::horaire::Quand;
+
 /// Type d'objet.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -407,6 +409,19 @@ pub struct SauvegardeSpec {
     pub exclure: Vec<String>,
     /// Arrête le service pendant la copie.
     pub arret: bool,
+    /// Quand le copier ; sinon, selon ses disques.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quand: Option<Quand>,
+    /// Dossiers, `volume/chemin`, qui suffisent au service pour repartir : le reste
+    /// d'une restauration arrive ensuite (vide = il attend tout).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub demarrer_apres: Vec<String>,
+}
+
+/// Vrai si `chemin` est `dossier`, ou dedans ; tous deux `volume/chemin`.
+pub fn est_dans(chemin: &str, dossier: &str) -> bool {
+    let reste = chemin.strip_prefix(dossier);
+    reste.is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
 impl SauvegardeSpec {
@@ -1021,6 +1036,54 @@ pub enum Lieu {
         /// Chemin absolu, hors des données de Ruche.
         dossier: String,
     },
+    /// Un stockage compatible S3, que chaque machine joint elle-même.
+    S3 {
+        /// `https://hôte[:port]`, ou `http://` avec `reseau_local`.
+        adresse: String,
+        /// Région, comme l'attend la signature.
+        region: String,
+        /// Nom du seau.
+        seau: String,
+        /// Dossier dans le seau ; vide : sa racine.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        prefixe: String,
+        /// Secret de `plateforme` qui contient `identifiant:clé`.
+        secret: Name,
+        /// Accepte une adresse du réseau local.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reseau_local: bool,
+    },
+    /// Un export NFS, que chaque machine monte elle-même le temps de copier.
+    Nfs {
+        /// Nom ou adresse du serveur.
+        serveur: String,
+        /// Chemin absolu qu'il exporte.
+        export: String,
+    },
+}
+
+impl Lieu {
+    /// La machine qui a ce disque ; `None` : toutes le joignent.
+    pub fn machine(&self) -> Option<&Name> {
+        match self {
+            Lieu::Vm { machine, .. } => Some(machine),
+            Lieu::S3 { .. } | Lieu::Nfs { .. } => None,
+        }
+    }
+
+    /// Valeur de `type`.
+    pub fn sorte(&self) -> &'static str {
+        match self {
+            Lieu::Vm { .. } => "vm",
+            Lieu::S3 { .. } => "s3",
+            Lieu::Nfs { .. } => "nfs",
+        }
+    }
+
+    /// Vrai si la machine de ce nom y copie sans passer par une autre.
+    pub fn joint_de(&self, machine: &str) -> bool {
+        self.machine().is_none_or(|m| m.as_str() == machine)
+    }
 }
 
 /// Disque : un endroit où Ruche range des copies.
@@ -1037,6 +1100,23 @@ pub struct DisqueSpec {
     pub lieu: Lieu,
     /// Reçoit les copies des services `stateful` sans `[sauvegarde]`.
     pub defaut: bool,
+    /// Quand y copier l'état de Ruche, et les services sans horaire à eux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quand: Option<Quand>,
+    /// Octets par seconde, au plus, qu'une autre machine envoie ici ; sans lui, la moitié
+    /// de ce que le lien sait porter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debit_max: Option<Memory>,
+    /// Part du disque qu'une autre machine peut occuper, en centièmes ; sans elle, 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_max: Option<u8>,
+}
+
+impl DisqueSpec {
+    /// Part laissée à chaque autre machine, en centièmes.
+    pub fn part(&self) -> u8 {
+        self.part_max.unwrap_or(50)
+    }
 }
 
 /// Dépôt Git dont Ruche applique le contenu.

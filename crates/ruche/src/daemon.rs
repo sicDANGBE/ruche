@@ -438,11 +438,23 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     if o.containers {
         ruche_runtime::coffre::Enclos::balayer(&o.cgroup).await;
     }
+    // Les faibles : chacun tient l'autre.
+    let route: std::sync::Weak<crate::cluster::Cluster> = Arc::downgrade(&cluster);
+    coffre.relier(route);
+    let receveur: std::sync::Weak<Coffre> = Arc::downgrade(&coffre);
+    let suivi = receveur.clone();
+    crate::sante::ronde::suivre_les_copies(Box::new(move || {
+        suivi.upgrade().map_or(vec![], |c| c.soucis())
+    }));
+    cluster.confier_copies(receveur);
 
     let disques = Arc::new(Mesureur::new(
         state.clone(),
         o.data.clone(),
-        sonde_processus(std::env::current_exe().map_err(|e| e.to_string())?),
+        sonde_processus(
+            std::env::current_exe().map_err(|e| e.to_string())?,
+            Arc::downgrade(&coffre),
+        ),
     ));
     let mesures = tokio::spawn({
         let disques = disques.clone();
@@ -456,10 +468,19 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             while let Some(c) = coffre.upgrade() {
                 let maintenant = Instant::now();
                 c.balayer_gardes(maintenant - vu).await;
+                let caches = c.clone();
+                let _ = tokio::task::spawn_blocking(move || caches.balayer_caches()).await;
                 vu = maintenant;
                 drop(c);
                 tokio::time::sleep(Duration::from_secs(3600)).await;
             }
+        }
+    });
+    let horaire = tokio::spawn({
+        let (coffre, audit) = (coffre.clone(), audit.clone());
+        async move {
+            let horloge = crate::coffre::horaire::Systeme::new();
+            coffre.suivre_l_horaire(&horloge, &*audit).await;
         }
     });
     let operator: Arc<dyn ruche_api::Operator> = match &subsystems {
@@ -558,6 +579,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     coffre.arreter().await;
     mesures.abort();
     gardes.abort();
+    horaire.abort();
     if let Some(s) = subsystems {
         s.stop().await;
     }

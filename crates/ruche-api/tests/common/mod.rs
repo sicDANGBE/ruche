@@ -258,16 +258,36 @@ impl ruche_api::Sauvegardes for FakeCopies {
         Box::pin(async { vec![serde_json::json!({ "service": "ruche/machine" })] })
     }
 
-    fn accepter<'a>(&'a self, d: &'a Name) -> BoxFuture<'a, Result<bool, Value>> {
+    fn accepter<'a>(&'a self, d: &'a Name) -> BoxFuture<'a, Result<Option<Value>, Value>> {
         self.noter(format!("accepter {d}"));
         Box::pin(async move {
             match d.as_str() {
                 "casse" => Err(serde_json::json!({
                     "code": "R1799", "erreur": "raison", "aide": "quoi faire",
                 })),
-                d => Ok(d == "coffre"),
+                d => Ok((d == "coffre").then(|| serde_json::json!({}))),
             }
         })
+    }
+
+    fn menage(&self) -> Vec<String> {
+        vec!["ménage en panne".into()]
+    }
+
+    fn problemes(&self) -> Vec<Value> {
+        vec![serde_json::json!({ "code": "R1680", "titre": "copies manquées" })]
+    }
+
+    fn occupation(&self) -> Option<&'static str> {
+        Some("copie")
+    }
+
+    fn accepter_petite(&self, s: &ObjectKey, vues: &[String]) -> Result<(), Value> {
+        self.noter(format!("accepter {s} {vues:?}"));
+        match s.name.as_str() {
+            "site" => Ok(()),
+            _ => Err(serde_json::json!({ "code": "R1724", "erreur": "rien", "aide": "a" })),
+        }
     }
 
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
@@ -277,7 +297,10 @@ impl ruche_api::Sauvegardes for FakeCopies {
 
     fn tableau(&self) -> Vec<Value> {
         ["ruche/machine", "maison/site", "voisin/site"]
-            .map(|s| serde_json::json!({ "service": s }))
+            .map(|s| {
+                let fichiers = [serde_json::json!({ "chemin": "v/prive", "raison": "abîmé" })];
+                serde_json::json!({ "service": s, "manques": { "total": 1, "fichiers": fichiers } })
+            })
             .into()
     }
 

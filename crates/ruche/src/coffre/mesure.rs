@@ -5,6 +5,9 @@
 //! tant qu'il vit encore, bloqué dans le noyau, ce disque n'est plus mesuré.
 //! Sur un disque de sauvegarde, il n'écrit que dans un dépôt déjà là : un
 //! disque débranché laisse un dossier vide, sur le disque du serveur.
+//!
+//! Un disque du réseau se mesure par `ruche __coffre` ([`super::s3`], [`super::nfs`]), une
+//! fois par heure, et il a 20 s.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
@@ -17,12 +20,12 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::future::{BoxFuture, join_all};
 use ruche_api::Disques;
-use ruche_config::{Kind, Lieu, Object};
+use ruche_config::{Kind, Object};
 use ruche_core::Name;
 use ruche_state::StateNode;
 use rustix::fs::{Mode, OFlags};
@@ -44,6 +47,11 @@ pub const INTERNE: &str = "interne";
 const ABANDON: Duration = Duration::from_secs(5);
 /// Rythme des mesures, dès qu'un disque est déclaré.
 const RYTHME: Duration = Duration::from_secs(300);
+/// Les mêmes, pour un disque du réseau : un S3 facture chaque requête, un NAS doit pouvoir
+/// dormir.
+const RYTHME_LOIN: Duration = Duration::from_secs(3600);
+/// Temps laissé à un disque du réseau : il faut d'abord le joindre, ou le monter.
+const ABANDON_LOIN: Duration = Duration::from_secs(20);
 /// Ce qui est gardé en mémoire.
 const HISTOIRE: Duration = Duration::from_secs(24 * 3600);
 /// Et au plus : 24 h de mesures, plus celles demandées.
@@ -55,7 +63,7 @@ const ESSAIS: usize = 5;
 /// Paquets tirés au hasard avant de conclure qu'aucun n'est ancien.
 const TIRAGES: usize = 16;
 /// Taille écrite, et alignement voulu par `O_DIRECT`.
-const BLOC: usize = 4096;
+pub(super) const BLOC: usize = 4096;
 /// Fichier écrit puis effacé par une mesure. Un seul nom : celui qu'une mesure
 /// tuée a laissé sert à la suivante, qui l'efface.
 const ESSAI: &str = "ruche.mesure";
@@ -93,8 +101,20 @@ pub struct Mesure {
     pub cle: Option<String>,
     /// Son numéro de génération.
     pub generation: Option<u64>,
+    /// Pour un stockage S3.
+    #[serde(default)]
+    pub garanties: Option<Garanties>,
     /// Quand.
     pub a: SystemTime,
+}
+
+/// Ce qu'un stockage S3 dit de lui.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Garanties {
+    /// Il garde ce qui est effacé ou remplacé. `None` : il ne le dit pas.
+    pub versions: Option<bool>,
+    /// La clé d'accès peut effacer aussi ce qu'il garde. Sinon, pourquoi on ne le sait pas.
+    pub efface: Result<bool, String>,
 }
 
 /// État d'un disque.
@@ -126,7 +146,7 @@ pub struct Resume {
     /// Écriture médiane.
     pub mediane: Option<Duration>,
     /// La plus longue des écritures, prises une à une. Un abandon compte pour
-    /// [`ABANDON`], même s'il a duré plus.
+    /// ce qui lui était laissé, même s'il a duré plus.
     pub pire: Option<Duration>,
     /// Lecture médiane.
     pub lecture: Option<Duration>,
@@ -149,6 +169,8 @@ pub struct Suivi {
     travail: bool,
     /// Sur cette machine.
     ici: bool,
+    /// Temps laissé à une mesure.
+    abandon: Duration,
     mesures: VecDeque<Mesure>,
     /// Mesures abandonnées.
     silences: VecDeque<SystemTime>,
@@ -166,7 +188,7 @@ pub enum Rate {
 }
 
 /// Médiane d'une liste non vide.
-fn milieu(mut v: Vec<Duration>) -> Duration {
+pub(super) fn milieu(mut v: Vec<Duration>) -> Duration {
     v.sort_unstable();
     v[v.len() / 2]
 }
@@ -413,6 +435,7 @@ pub fn mesurer(dossier: &Path, depot: Option<&str>) -> Result<Mesure, String> {
             .map(|s| s.f_blocks.saturating_sub(s.f_bfree) * s.f_frsize),
         cle,
         generation,
+        garanties: None,
         a: SystemTime::now(),
     })
 }
@@ -446,6 +469,7 @@ impl Suivi {
             debut: None,
             travail,
             ici,
+            abandon: ABANDON,
             mesures: VecDeque::new(),
             silences: VecDeque::new(),
             rate: None,
@@ -495,7 +519,7 @@ impl Suivi {
         let lectures: Vec<_> = gardees().map(|m| m.lecture).collect();
         let silences = self.silences.iter();
         let silences: Vec<_> = silences.filter(|a| recente(**a, maintenant)).collect();
-        let abandon = (!silences.is_empty()).then_some(ABANDON);
+        let abandon = (!silences.is_empty()).then_some(self.abandon);
         let pire = gardees().map(|m| m.pire).chain(abandon).max();
         let mediane = (!ecritures.is_empty()).then(|| milieu(ecritures));
         let etat = match &self.rate {
@@ -534,6 +558,8 @@ pub struct Cible {
     pub dossier: PathBuf,
     /// Dépôt qui doit y être ; `None` : le disque de Ruche.
     pub depot: Option<String>,
+    /// C'est ce disque du réseau, et pas un dossier.
+    pub distant: Option<Name>,
 }
 
 /// Lance une mesure. Le futur ne finit qu'une fois le processus mort ; le
@@ -544,9 +570,25 @@ pub type Sonde = Box<
         + Sync,
 >;
 
-/// `ruche __mesure`, par ce programme.
-pub fn sonde_processus(programme: PathBuf) -> Sonde {
-    Box::new(move |cible, tuer| Box::pin(lancer(programme.clone(), cible, tuer)))
+/// `ruche __mesure`, par ce programme ; un disque du réseau, par `coffre`.
+pub fn sonde_processus(programme: PathBuf, coffre: Weak<service::Coffre>) -> Sonde {
+    Box::new(move |cible, tuer| match cible.distant.clone() {
+        None => Box::pin(lancer(programme.clone(), cible, tuer)),
+        Some(nom) => Box::pin(sonder_distant(coffre.clone(), nom, tuer)),
+    })
+}
+
+pub(super) async fn sonder_distant(
+    coffre: Weak<service::Coffre>,
+    nom: Name,
+    tuer: oneshot::Receiver<()>,
+) -> Result<Mesure, String> {
+    let c = coffre.upgrade().ok_or("Ruche s'arrête")?;
+    tokio::select! {
+        r = c.sonder_distant(&nom) => r.map_err(|e| e.texte),
+        // L'abandonner tue son processus.
+        _ = tuer => Err("mesure abandonnée".into()),
+    }
 }
 
 async fn lancer(
@@ -605,8 +647,12 @@ struct Un {
 /// Un disque à montrer.
 struct Ligne {
     nom: String,
+    /// `vm`, ou la sorte du lieu.
+    sorte: &'static str,
+    /// Vide si toutes le joignent.
     machine: String,
     travail: bool,
+    /// Cette machine y copie sans passer par une autre.
     ici: bool,
     /// `None` : rien à mesurer d'ici.
     cible: Option<Cible>,
@@ -631,6 +677,21 @@ impl std::fmt::Debug for Mesureur {
     }
 }
 
+impl Ligne {
+    /// Vrai si les copies sont sur la machine qui porte les données.
+    fn meme(&self) -> bool {
+        !self.travail && self.ici && self.sorte == "vm"
+    }
+
+    fn suivi(&self) -> Suivi {
+        let mut s = Suivi::new(self.travail, self.meme());
+        if self.sorte != "vm" {
+            s.abandon = ABANDON_LOIN;
+        }
+        s
+    }
+}
+
 impl Mesureur {
     /// Prêt à mesurer ; rien ne tourne avant.
     pub fn new(state: Arc<StateNode>, donnees: PathBuf, sonde: Sonde) -> Self {
@@ -649,16 +710,35 @@ impl Mesureur {
         !self.state.read().list(Kind::Disque, None).is_empty()
     }
 
-    /// Mesure toutes les 5 minutes, tant qu'un disque est déclaré.
+    /// Mesure toutes les 5 minutes, tant qu'un disque est déclaré ; un disque du réseau,
+    /// toutes les heures.
     pub async fn tourner(&self) {
         let mut rythme = tokio::time::interval(RYTHME);
         rythme.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             rythme.tick().await;
             if self.periodique() {
-                join_all(self.lignes().iter().map(|l| self.sonder(l, true))).await;
+                let lignes = self.lignes();
+                let dues = lignes.iter().map(async |l| {
+                    if l.sorte == "vm" || self.passe(l, RYTHME_LOIN).await {
+                        self.sonder(l, true).await;
+                    }
+                });
+                join_all(dues).await;
             }
         }
+    }
+
+    /// Vrai si la dernière mesure est plus vieille que cela, ou s'il n'y en a pas.
+    async fn passe(&self, l: &Ligne, rythme: Duration) -> bool {
+        let Some(c) = &l.cible else {
+            return false;
+        };
+        let un = self.suivi(l, c);
+        let un = un.lock().await;
+        // Un peu avant : les deux rythmes ne tombent pas juste ensemble.
+        let assez = |t: Instant| t.elapsed() + RYTHME / 2 >= rythme;
+        un.cible != *c || un.dernier.is_none_or(assez)
     }
 
     /// Le disque de Ruche, puis les disques déclarés. Les autres sont oubliés.
@@ -669,35 +749,35 @@ impl Mesureur {
         let machine = service::nom_machine(&state, id.unwrap_or_default());
         let mut lignes = vec![Ligne {
             nom: INTERNE.into(),
+            sorte: "vm",
             machine: machine.clone(),
             travail: true,
             ici: true,
             cible: Some(Cible {
                 dossier: self.donnees.clone(),
                 depot: None,
+                distant: None,
             }),
         }];
         for v in state.list(Kind::Disque, None) {
             let Object::Disque(d) = &v.value else {
                 continue;
             };
-            let Lieu::Vm {
-                machine: porteuse,
-                dossier,
-            } = &d.lieu;
             // Seule, la machine peut avoir changé de nom : le disque est ici.
-            let ici = !cluster || porteuse.as_str() == machine;
+            let ici = !cluster || d.lieu.joint_de(&machine);
             let depot = id
                 .filter(|_| ici)
-                .and_then(|id| service::depot_ecrit(&state, &d.name, id));
+                .and_then(|id| service::depot_ecrit(&state, d, id));
             lignes.push(Ligne {
                 nom: d.name.to_string(),
-                machine: porteuse.to_string(),
+                sorte: d.lieu.sorte(),
+                machine: d.lieu.machine().map(Name::to_string).unwrap_or_default(),
                 travail: false,
                 ici,
                 cible: depot.map(|depot| Cible {
-                    dossier: dossier.into(),
+                    dossier: service::lieu(d).0,
                     depot: Some(depot),
+                    distant: d.lieu.machine().is_none().then(|| d.name.clone()),
                 }),
             });
         }
@@ -724,7 +804,7 @@ impl Mesureur {
     fn suivi(&self, l: &Ligne, cible: &Cible) -> Arc<tokio::sync::Mutex<Un>> {
         let neuf = || Un {
             cible: cible.clone(),
-            suivi: Suivi::new(l.travail, l.ici),
+            suivi: l.suivi(),
             cours: None,
             dernier: None,
         };
@@ -748,7 +828,7 @@ impl Mesureur {
         }
         if un.cible != *cible {
             un.cible = cible.clone();
-            un.suivi = Suivi::new(l.travail, l.ici);
+            un.suivi = l.suivi();
             un.dernier = None;
         }
         if !force && un.dernier.is_some_and(|t| t.elapsed() < FRAICHE) {
@@ -758,7 +838,11 @@ impl Mesureur {
         let tache = tokio::spawn((self.sonde)(cible.clone(), ordre));
         // Gardée avant d'attendre : un appel abandonné ne l'oublie pas.
         let (tache, _) = un.cours.insert((tache, Some(tuer)));
-        match tokio::time::timeout(self.abandon, tache).await {
+        let abandon = match l.sorte {
+            "vm" => self.abandon,
+            _ => self.abandon.max(ABANDON_LOIN),
+        };
+        match tokio::time::timeout(abandon, tache).await {
             Ok(r) => {
                 un.cours = None;
                 match r.unwrap_or_else(|e| Err(e.to_string())) {
@@ -839,7 +923,7 @@ impl Mesureur {
     async fn montrer(&self, l: &Ligne) -> Value {
         let mut v = json!({
             "nom": l.nom,
-            "type": "vm",
+            "type": l.sorte,
             "machine": l.machine,
             "usage": if l.travail { "travail" } else { "sauvegarde" },
             "ecriture_ms": null,
@@ -850,8 +934,8 @@ impl Mesureur {
             "mesure_a": null,
             "depuis_s": null,
         });
-        let meme = !l.travail && l.ici;
-        let (etat, signe, remarques) = match &l.cible {
+        let meme = l.meme();
+        let (etat, signe, mut remarques) = match &l.cible {
             None if !l.ici => ("distant", "-", vec![format!("mesuré sur {}", l.machine)]),
             None => {
                 let quoi = "pas encore de copie ici (disque neuf, ou accepté depuis la dernière) : mesuré après la prochaine";
@@ -884,6 +968,12 @@ impl Mesureur {
                 (etat, signe, remarques)
             }
         };
+        if l.sorte == "nfs" {
+            remarques.push(
+                "pas d'effacement différé : un pirate qui tient cette machine peut y détruire les copies"
+                    .to_owned(),
+            );
+        }
         v["etat"] = json!(etat);
         v["signe"] = json!(signe);
         v["remarques"] = json!(remarques);
@@ -897,6 +987,9 @@ impl Mesureur {
             && pris_a_plus_de(90, libre, occupe.saturating_add(libre))
         {
             alertes.push("plein à plus de 90 %".to_owned());
+        }
+        if let Some(g) = &m.garanties {
+            alertes.extend(peser(g));
         }
         if self.cle_ancienne(c, m) {
             alertes.push(
@@ -921,6 +1014,37 @@ impl Mesureur {
         keyring::copie_enveloppee(&self.state, vue.id)
             .is_some_and(|k| cle::fichier(&k, vue.id) != lue.as_bytes())
     }
+}
+
+/// Ce qui laisserait un pirate effacer les copies d'un stockage S3, ou ce qu'on n'a pas pu
+/// savoir.
+fn peser(g: &Garanties) -> Vec<String> {
+    let mut dits = Vec::new();
+    match g.versions {
+        // Le reste n'y change rien.
+        Some(false) => {
+            return vec![
+                "versionnage absent du seau : qui a la clé peut effacer les copies pour de bon"
+                    .to_owned(),
+            ];
+        }
+        Some(true) => {}
+        None => dits.push(
+            "versionnage du seau inconnu : donnez à la clé `s3:GetBucketVersioning`, ou regardez-le vous-même"
+                .to_owned(),
+        ),
+    }
+    match &g.efface {
+        Ok(false) => {}
+        Ok(true) => dits.push(
+            "la clé peut effacer aussi les anciennes versions : retirez-lui `s3:DeleteObjectVersion`"
+                .to_owned(),
+        ),
+        Err(e) => dits.push(format!(
+            "pas vérifié si la clé peut effacer les anciennes versions, parce que : {e}"
+        )),
+    }
+    dits
 }
 
 fn en_ms(d: Option<Duration>) -> Value {

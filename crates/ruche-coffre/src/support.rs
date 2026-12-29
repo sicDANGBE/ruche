@@ -22,7 +22,7 @@ const ELOOP: i32 = 40;
 
 /// Où un fichier s'écrit avant d'avoir son nom. Prévu par le format : restic
 /// n'y lit rien.
-const ATTENTE: &str = "tmp";
+pub(crate) const ATTENTE: &str = "tmp";
 /// Âge auquel un fichier de `tmp` n'est plus à personne.
 const OUBLIE: Duration = Duration::from_secs(24 * 3600);
 
@@ -52,6 +52,26 @@ pub trait Support: Send + Sync {
     fn date(&self, nom: &str) -> io::Result<SystemTime>;
     /// Efface un fichier.
     fn effacer(&self, nom: &str) -> io::Result<()>;
+    /// Change le nom d'un fichier, sans le lire ni prendre de place. Au retour c'est
+    /// durable ; après une coupure il porte l'ancien nom ou le nouveau, ou les deux sur
+    /// S3, et recommencer finit. Remplace ce qui portait le nouveau.
+    fn deplacer(&self, de: &str, vers: &str) -> io::Result<()>;
+    /// Vrai si ce qu'on efface va de lui-même dans une corbeille que nous ne tenons pas.
+    fn garde(&self) -> bool {
+        false
+    }
+    /// Vrai si ce qui se lit peut encore venir d'un cache de cette machine : le vrai
+    /// fichier est peut-être abîmé.
+    fn cache(&self) -> bool {
+        false
+    }
+    /// Ne lit plus que le vrai dépôt, pour toujours.
+    fn sans_cache(&self) {}
+    /// Efface les dossiers vides sous `dossier`, et lui-même s'il l'est. Rien à faire
+    /// pour un support sans dossiers.
+    fn effacer_vides(&self, _dossier: &str) -> io::Result<()> {
+        Ok(())
+    }
     /// Efface ce que des écritures coupées ont laissé depuis plus de 24 h.
     /// Rien à faire pour un support qui n'en laisse pas.
     fn nettoyer(&self) -> io::Result<()> {
@@ -62,8 +82,8 @@ pub trait Support: Send + Sync {
 /// Dépôt rangé dans un dossier de cette machine.
 #[derive(Debug)]
 pub struct Dossier {
-    racine: PathBuf,
-    avance: Avance,
+    pub(crate) racine: PathBuf,
+    pub(crate) avance: Avance,
 }
 
 /// Compte les pas du disque, même au milieu d'un appel : tranche écrite et
@@ -89,6 +109,13 @@ impl Dossier {
         Dossier::suivi(racine, Avance::default())
     }
 
+    /// Octets libres de ce disque, et sa taille.
+    pub fn libre(&self) -> io::Result<(u64, u64)> {
+        let s = rustix::fs::statvfs(&self.racine)?;
+        let octets = |blocs: u64| blocs.saturating_mul(s.f_frsize);
+        Ok((octets(s.f_bavail), octets(s.f_blocks)))
+    }
+
     /// Comme [`Dossier::ouvrir`], et chaque pas du disque se voit dans `avance`.
     pub fn suivi(racine: &Path, avance: Avance) -> io::Result<Dossier> {
         if !fs::metadata(racine)?.is_dir() {
@@ -102,7 +129,7 @@ impl Dossier {
 
     /// Chemin de `nom`, qui ne peut pas sortir du dépôt : ni par son nom, ni
     /// par un dossier remplacé par un lien.
-    fn chemin(&self, nom: &str) -> io::Result<PathBuf> {
+    pub(crate) fn chemin(&self, nom: &str) -> io::Result<PathBuf> {
         let simple = |c| matches!(c, Component::Normal(_));
         if nom.is_empty() || !Path::new(nom).components().all(simple) {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -122,7 +149,7 @@ impl Dossier {
     }
 
     /// Crée les dossiers manquants jusqu'à `dossier`, chacun durable.
-    fn creer_dossier(&self, dossier: &Path) -> io::Result<()> {
+    pub(crate) fn creer_dossier(&self, dossier: &Path) -> io::Result<()> {
         if dossier == self.racine || vrai_dossier(dossier)? {
             return Ok(());
         }
@@ -135,7 +162,7 @@ impl Dossier {
         self.synchroniser(parent)
     }
 
-    fn synchroniser(&self, dossier: &Path) -> io::Result<()> {
+    pub(crate) fn synchroniser(&self, dossier: &Path) -> io::Result<()> {
         File::open(dossier)?.sync_all()?;
         self.avance.pas();
         Ok(())
@@ -150,6 +177,32 @@ impl Dossier {
         Ok(())
     }
 
+    /// Nom neuf où écrire un fichier qui n'a pas encore le sien.
+    pub(crate) fn a_l_ecart(&self) -> io::Result<PathBuf> {
+        let attente = self.racine.join(ATTENTE);
+        self.creer_dossier(&attente)?;
+        // Au hasard : un numéro de processus se répète d'une machine ou d'un
+        // espace de processus à l'autre.
+        let mut hasard = [0; 16];
+        SystemRandom::new()
+            .fill(&mut hasard)
+            .map_err(|_| io::Error::other("aléa du noyau indisponible"))?;
+        Ok(attente.join(data_encoding::HEXLOWER.encode(&hasard)))
+    }
+
+    /// Montre à `vu` chaque fichier sous `dossier`, avec son chemin depuis la racine. Vide :
+    /// tout le dépôt.
+    pub(crate) fn parcourir(&self, dossier: &str, vu: &mut Vu<'_>) -> io::Result<()> {
+        let (chemin, avant) = match dossier {
+            "" => (self.racine.clone(), String::new()),
+            d => (self.chemin(d)?, format!("{d}/")),
+        };
+        match vrai_dossier(&chemin)? {
+            true => parcourir(&chemin, &avant, vu, &self.avance),
+            false => Ok(()),
+        }
+    }
+
     /// Écrit `octets` à l'écart, puis `poser(écart, cible)` leur donne leur
     /// nom. Rien ne reste à l'écart, même si une étape échoue.
     fn passer_par_tmp(
@@ -160,16 +213,8 @@ impl Dossier {
     ) -> io::Result<()> {
         let cible = self.chemin(nom)?;
         let dossier = cible.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let attente = self.racine.join(ATTENTE);
-        self.creer_dossier(&attente)?;
         self.creer_dossier(dossier)?;
-        // Au hasard : un numéro de processus se répète d'une machine ou d'un
-        // espace de processus à l'autre.
-        let mut hasard = [0; 16];
-        SystemRandom::new()
-            .fill(&mut hasard)
-            .map_err(|_| io::Error::other("aléa du noyau indisponible"))?;
-        let neuf = attente.join(data_encoding::HEXLOWER.encode(&hasard));
+        let neuf = self.a_l_ecart()?;
         let fait = ecrire_ici(&neuf, octets, &self.avance).and_then(|()| poser(&neuf, &cible));
         // Déjà parti s'il a été renommé, ou jamais fini. Sinon, rendre la place.
         let _ = fs::remove_file(&neuf);
@@ -179,7 +224,7 @@ impl Dossier {
 
     /// Ouvre un fichier ordinaire et rend sa taille. Le disque peut être
     /// hostile : ni lien, ni tube, ni périphérique.
-    fn ouvrir_fichier(&self, nom: &str) -> io::Result<(File, u64)> {
+    pub(crate) fn ouvrir_fichier(&self, nom: &str) -> io::Result<(File, u64)> {
         let faux = || io::Error::new(io::ErrorKind::InvalidData, "pas un fichier ordinaire");
         let f = OpenOptions::new()
             .read(true)
@@ -249,12 +294,10 @@ fn lier(neuf: &Path, cible: &Path, octets: &[u8], avance: &Avance) -> io::Result
     }
 }
 
-fn parcourir(
-    dossier: &Path,
-    avant: &str,
-    liste: &mut Vec<(String, u64)>,
-    avance: &Avance,
-) -> io::Result<()> {
+/// Reçoit le nom et l'état d'un fichier.
+pub(crate) type Vu<'a> = dyn FnMut(&str, &fs::Metadata) -> io::Result<()> + 'a;
+
+fn parcourir(dossier: &Path, avant: &str, vu: &mut Vu<'_>, avance: &Avance) -> io::Result<()> {
     let entrees = match fs::read_dir(dossier) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         autre => autre?,
@@ -272,12 +315,27 @@ fn parcourir(
         };
         avance.pas();
         if meta.is_dir() {
-            parcourir(&entree.path(), &format!("{avant}{nom}/"), liste, avance)?;
+            parcourir(&entree.path(), &format!("{avant}{nom}/"), vu, avance)?;
         } else if meta.is_file() {
-            liste.push((format!("{avant}{nom}"), meta.len()));
+            vu(&format!("{avant}{nom}"), &meta)?;
         }
     }
     Ok(())
+}
+
+/// Vrai si `dossier` a pu être effacé : il ne contenait que des dossiers vides.
+fn effacer_vides(dossier: &Path, avance: &Avance) -> io::Result<bool> {
+    let mut vide = true;
+    for entree in fs::read_dir(dossier)? {
+        let entree = entree?;
+        // Un lien n'est pas un dossier : il reste, et n'est pas suivi.
+        vide &= entree.file_type()?.is_dir() && effacer_vides(&entree.path(), avance)?;
+    }
+    avance.pas();
+    if vide {
+        fs::remove_dir(dossier)?;
+    }
+    Ok(vide)
 }
 
 impl Support for Dossier {
@@ -326,7 +384,11 @@ impl Support for Dossier {
         let chemin = self.chemin(dossier)?;
         let mut liste = Vec::new();
         if vrai_dossier(&chemin)? {
-            parcourir(&chemin, "", &mut liste, &self.avance)?;
+            let vu = &mut |nom: &str, m: &fs::Metadata| {
+                liste.push((nom.to_owned(), m.len()));
+                Ok(())
+            };
+            parcourir(&chemin, "", vu, &self.avance)?;
         }
         Ok(liste)
     }
@@ -339,6 +401,33 @@ impl Support for Dossier {
         let chemin = self.chemin(nom)?;
         fs::remove_file(&chemin)?;
         self.synchroniser(chemin.parent().ok_or(io::ErrorKind::InvalidInput)?)
+    }
+
+    fn deplacer(&self, de: &str, vers: &str) -> io::Result<()> {
+        let (source, cible) = (self.chemin(de)?, self.chemin(vers)?);
+        if !fs::symlink_metadata(&source)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pas un fichier ordinaire",
+            ));
+        }
+        let parent = |p: &Path| p.parent().map(Path::to_owned);
+        let (d, v) = parent(&source)
+            .zip(parent(&cible))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        self.creer_dossier(&v)?;
+        fs::rename(&source, &cible)?;
+        // L'arrivée d'abord : coupé entre les deux, le fichier a deux noms, pas zéro.
+        self.synchroniser(&v)?;
+        self.synchroniser(&d)
+    }
+
+    fn effacer_vides(&self, dossier: &str) -> io::Result<()> {
+        let chemin = self.chemin(dossier)?;
+        if vrai_dossier(&chemin)? {
+            effacer_vides(&chemin, &self.avance)?;
+        }
+        Ok(())
     }
 
     fn nettoyer(&self) -> io::Result<()> {
@@ -423,6 +512,13 @@ impl Support for Memoire {
         f.remove(nom).ok_or(io::ErrorKind::NotFound)?;
         Ok(())
     }
+
+    fn deplacer(&self, de: &str, vers: &str) -> io::Result<()> {
+        let mut f = self.fichiers.lock().unwrap();
+        let octets = f.remove(de).ok_or(io::ErrorKind::NotFound)?;
+        f.insert(vers.into(), octets);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -454,8 +550,18 @@ mod tests {
         assert_eq!(d.lister("data").unwrap(), [("ab/abcd".to_owned(), 10)]);
         assert_eq!(d.lister("tmp").unwrap(), []);
         assert_eq!(d.lister("absent").unwrap(), []);
-        d.effacer("data/ab/abcd").unwrap();
+        for (de, vers) in [("data/ab/abcd", "../dehors"), ("/etc/passwd", "x")] {
+            let e = d.deplacer(de, vers).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{de} {vers}");
+        }
+        d.deplacer("data/ab/abcd", "corbeille/j/data/ab/abcd")
+            .unwrap();
         assert_eq!(d.lister("data").unwrap(), []);
+        d.effacer_vides("corbeille/j").unwrap();
+        assert_eq!(d.lister("corbeille").unwrap().len(), 1);
+        d.effacer("corbeille/j/data/ab/abcd").unwrap();
+        d.effacer_vides("corbeille/j").unwrap();
+        assert!(!racine.join("corbeille/j").exists() && racine.join("corbeille").exists());
         fs::remove_dir_all(&racine).unwrap();
         assert!(Dossier::ouvrir(&racine).is_err());
     }

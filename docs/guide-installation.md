@@ -81,6 +81,9 @@ Les données, les réglages et les conteneurs restent. Les sites restent ouverts
 attendent un instant, et une réponse de plus d'une seconde peut être coupée. `ruche update` ne
 revient jamais à une version plus ancienne.
 
+Une copie ou une restauration en cours finit d'abord : la commande le dit et attend, une heure au plus. Coupée après cette heure, une restauration est à relancer.
+Ensuite, elle la coupe : une copie prévue repart seule, les copies d'avant sont intactes.
+
 - **Jusqu'à la 0.3.0, `ruche update` n'existe pas** : relancez la commande d'installation, elle
   fait la même mise à jour. Elle marche toujours.
 - Plusieurs machines : lancez-la sur le maître, [les autres suivent](guide-cluster.md#mettre-à-jour).
@@ -96,6 +99,9 @@ revient jamais à une version plus ancienne.
 - **Pas de retour à la 0.4.0** ni avant dès que vous avez déclaré un `disque`, ou un service avec
   `[sauvegarde]`, `type` ou `ephemere` : elle ne sait pas lire cet état, même si vous les retirez
   ensuite. Les autres cas sont dans le [journal des versions](../CHANGELOG.md).
+- **Retour à la 0.5.0** : même marche à suivre, tant que rien de ce que cite
+  « À faire en mettant à jour », dans le [journal des versions](../CHANGELOG.md), n'a servi. Attendez que la mise à jour
+  se dise réussie avant de vous en servir : dans les 5 premières minutes, un retour automatique trouverait un état que la 0.5 ne lit pas.
 - Une installation faite par le playbook Ansible ou à la main se met à jour de la même façon.
 - Le téléchargement ne passe pas par un proxy HTTP.
 

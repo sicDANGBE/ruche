@@ -187,6 +187,12 @@ impl FakeS3 {
         format!("https://localhost:{}/{path}", self.port)
     }
 
+    /// Son certificat, pour `SSL_CERT_FILE`.
+    pub fn pem(&self) -> String {
+        let b = data_encoding::BASE64.encode(&self.cert);
+        format!("-----BEGIN CERTIFICATE-----\n{b}\n-----END CERTIFICATE-----\n")
+    }
+
     /// Configuration cliente qui ne connaît que ce serveur.
     pub fn tls(&self) -> Arc<ClientConfig> {
         let mut roots = RootCertStore::empty();

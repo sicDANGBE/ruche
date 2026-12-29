@@ -149,6 +149,11 @@ impl Ext4 {
             .arg(self.mnt.path()));
     }
 
+    /// Son fichier, pour le monter à la main.
+    pub fn image(&self) -> PathBuf {
+        self.img.path().join("fs.img")
+    }
+
     /// Démonte et remonte, comme un redémarrage : les clés des volumes chiffrés
     /// ne sont plus dans le noyau.
     pub fn remount(&self) {

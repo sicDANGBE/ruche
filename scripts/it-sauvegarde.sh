@@ -1,6 +1,8 @@
 #!/bin/sh
-# Perd un serveur pour de vrai, et le remonte sur un neuf avec son disque de sauvegarde.
+# Perd un serveur pour de vrai, et le remonte sur un neuf avec ses copies.
 #
+# 0. Sur l'hôte, sans conteneurs : un serveur copie chez un autre, est piraté, revient à une
+#    date d'avant, puis brûle ; un neuf reprend ses données chez l'autre.
 # 1. VM « ancien » : PostgreSQL 18 (image local/…), Redis, un service à fichiers, des
 #    secrets ; copie sur un second disque.
 # 2. La VM est tuée net et son disque effacé : il ne reste que le second disque et 2 parts.
@@ -11,14 +13,14 @@
 # Variables : RUCHE_VM_IMAGE (image cloud noble, téléchargée sinon),
 #   RUCHE_IT_IMAGES (dossier où garder les images des services, défaut target/it-images),
 #   RUCHE_VM_SSH_PORT (défaut 2224).
-# Demande qemu-system-x86, qemu-utils, genisoimage, python3, restic, et 8 Go libres.
+# Demande root, qemu-system-x86, qemu-utils, genisoimage, python3, restic, et 8 Go libres.
 set -eu
 
 # Relevées le 2026-12-28 ; l'empreinte est celle de SHA256SUMS, chez Ubuntu.
 NOBLE=https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-amd64.img
 NOBLE_SHA256=ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
 
-[ -x "${1:-}" ] || { sed -n '2,14p' "$0"; exit 2; }
+[ -x "${1:-}" ] || { sed -n '2,16p' "$0"; exit 2; }
 RUCHE=$(realpath "$1")
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 IT=$ROOT/target/it
@@ -36,6 +38,9 @@ detruire() {
 }
 trap 'detruire; rm -rf "$TRAVAIL" "$IT/sauvegarde"' EXIT
 trap 'exit 130' INT TERM
+
+echo "=== deux serveurs reliés"
+python3 -u "$ROOT/scripts/it-sauvegarde.py" deux "$RUCHE"
 
 if [ -z "${RUCHE_VM_IMAGE:-}" ]; then
   RUCHE_VM_IMAGE=$TRAVAIL/noble.img

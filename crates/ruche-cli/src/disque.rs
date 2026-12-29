@@ -140,11 +140,15 @@ fn tableau(v: &Value) -> String {
     let cases: Vec<[String; 7]> = disques
         .iter()
         .map(|d| {
-            let libre = d["libre"].as_u64().map_or("-".into(), human);
+            let mut libre = d["libre"].as_u64().map_or("-".into(), human);
+            if d["type"] == "s3" {
+                libre = "sans limite".into();
+            }
+            let machine = text(&d["machine"]);
             [
                 coupe(text(&d["nom"]), NOM),
                 coupe(text(&d["type"]), 4),
-                coupe(text(&d["machine"]), MACHINE),
+                coupe(if machine.is_empty() { "-" } else { machine }, MACHINE),
                 ecriture(d),
                 lecture(d),
                 libre,
@@ -249,5 +253,22 @@ mod tests {
         assert!(t.contains("6 ms (pire 9)"), "{t}");
         assert!(t.contains("0,4 ms") && t.contains("410 Gio"), "{t}");
         assert!(t.ends_with("des dernières 24 h.\n"), "{t}");
+    }
+
+    /// Un S3 n'est à aucune machine, et sa place n'a pas de fin.
+    #[test]
+    fn remote_storage_has_neither_machine_nor_limit() {
+        let mut d = disque("archive", "", "✓", &[]);
+        d["type"] = json!("s3");
+        d["libre"] = Value::Null;
+        let t = tableau(&json!({ "disques": [d], "periodique": true }));
+        let ligne: Vec<_> = t
+            .lines()
+            .find(|l| l.starts_with("archive"))
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert_eq!(ligne[..3], ["archive", "s3", "-"], "{t}");
+        assert!(t.contains("sans limite"), "{t}");
     }
 }

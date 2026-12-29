@@ -2,6 +2,7 @@
 
 mod audit;
 pub mod carte;
+mod copies;
 mod etats;
 mod exploiter;
 mod maj;
@@ -42,6 +43,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::coffre::loin::Receveur;
 use crate::keyring::Keyring;
 use carte::{cartes, devinees};
 use pairs::{ParLien, RAFT};
@@ -80,6 +82,10 @@ const RATTACHER: u8 = 15;
 const SANTE: u8 = 16;
 /// Flux : un service en appelle un autre, sur une autre machine.
 const PASSAGE: u8 = 20;
+/// Flux : une machine vient dans son dépôt, sur un disque d'ici.
+const DEPOT_COPIES: u8 = 21;
+/// Appel : lesquels de mes dépôts sont sur ce disque ?
+const PRESENTS: u8 = 22;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
 const RETENU: &str = "registre";
 /// Entrées de retard au-delà desquelles une copie n'est pas à jour.
@@ -268,6 +274,8 @@ pub struct Cluster {
     demarre: Instant,
     /// Qui sert les passages d'administration menés ici.
     guichet: Mutex<Option<Weak<dyn Guichet>>>,
+    /// Qui tient les copies des autres machines sur les disques d'ici.
+    receveur: OnceLock<Weak<dyn Receveur>>,
     /// Moment du démarrage, en nanosecondes : le distingue des précédents.
     demarrage: u64,
     moi: Weak<Cluster>,
@@ -367,6 +375,7 @@ impl Cluster {
             envoi: tokio::sync::Semaphore::new(1),
             demarre: Instant::now(),
             guichet: Mutex::default(),
+            receveur: OnceLock::new(),
             demarrage: (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
                 .map_or(0, |d| d.as_nanos() as u64),
             moi: moi.clone(),
@@ -2492,6 +2501,7 @@ impl Service for Portier {
                 RELANCE => c.relancer_ici(&de, &corps).await,
                 RATTACHER => c.rattacher(&de, corps).await,
                 SANTE => c.dire_sante(&de, &corps).await,
+                PRESENTS => c.copies_presentes(de, corps).await,
                 _ => Err(format!("demande inconnue de {VERSION} : {genre}")),
             }
         })
@@ -2517,6 +2527,8 @@ impl Service for Portier {
                 c.journal_ici(&de, demande, flux).await;
             } else if let Some((&PASSAGE, demande)) = ouverture.split_first() {
                 c.service_ici(&de, demande, flux).await;
+            } else if let Some((&DEPOT_COPIES, demande)) = ouverture.split_first() {
+                c.copies_ici(de, demande.to_vec(), flux).await;
             } else if ouverture == [AUDIT] {
                 c.audit_ici(&de, flux).await;
             } else if ouverture == [ADMIN] {

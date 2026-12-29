@@ -28,6 +28,7 @@ fn une(ecriture: u64, a: SystemTime) -> Mesure {
         occupe: Some(1 << 20),
         cle: None,
         generation: None,
+        garanties: None,
         a,
     }
 }
@@ -394,19 +395,21 @@ async fn a_restored_server_learns_it_from_a_measure() {
     let m = Mesureur::new(e.state.clone(), disque.path().into(), sonde_ici());
     let l = Ligne {
         nom: "coffre".into(),
+        sorte: "vm",
         machine: "ici".into(),
         travail: false,
         ici: true,
         cible: Some(Cible {
             dossier: disque.path().into(),
             depot: Some("machine-1-1".into()),
+            distant: None,
         }),
     };
     // Le nôtre, un numéro abîmé, impossible, puis le suivant.
     for (n, voulu) in [
         ("0", false),
         ("x", false),
-        ("9999999999", false),
+        ("9999999999999", false),
         ("1", true),
         ("0", false),
     ] {
@@ -430,12 +433,14 @@ async fn removed_disk_is_forgotten() {
     m.abandon = ms(50);
     let l = |nom: &str| Ligne {
         nom: nom.into(),
+        sorte: "vm",
         machine: "ici".into(),
         travail: false,
         ici: true,
         cible: Some(Cible {
             dossier: "/nulle-part".into(),
             depot: None,
+            distant: None,
         }),
     };
     m.sonder(&l("parti"), true).await;
@@ -467,4 +472,27 @@ async fn the_90_percent_warning_is_the_one_of_doctor() {
         let dit = v["disques"][0]["remarques"].to_string();
         assert_eq!(dit.contains("plein à plus de 90 %"), prevenu, "{v}");
     }
+}
+
+/// Un NAS doit être joint puis monté : il a plus de temps, et le silence dit ce temps.
+#[test]
+fn a_network_disk_gets_more_time() {
+    let pire = |sorte| {
+        let l = Ligne {
+            nom: "nas".into(),
+            sorte,
+            machine: String::new(),
+            travail: false,
+            ici: true,
+            cible: None,
+        };
+        let mut s = l.suivi();
+        s.ratee(SystemTime::now(), Rate::Muet);
+        s.resume().pire
+    };
+    assert_eq!(pire("vm"), Some(ABANDON));
+    assert_eq!(
+        (pire("nfs"), pire("s3")),
+        (Some(ABANDON_LOIN), Some(ABANDON_LOIN))
+    );
 }
