@@ -1,14 +1,17 @@
 //! Magasin d'images du nœud, et contrôle des images avant usage.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use ruche_api::{Admitted, Harden, Hardened, Images};
 use ruche_authz::effective_level;
 use ruche_config::{Diagnostic, ImageRef, Level, NamespaceSpec, ServiceSpec};
 use ruche_core::NamespacePath;
-use ruche_image::{Change, Etiquette, ImageConfig, ImageError, ImageStore, LOCAL, Puller, Verdict};
+use ruche_image::{
+    Change, Etiquette, ImageConfig, ImageError, ImageStore, LOCAL, Place, Puller, RootfsLayers,
+    Verdict,
+};
 use ruche_state::StateNode;
 
 use crate::admission;
@@ -21,6 +24,21 @@ pub struct NodeImages {
     /// Client de registre.
     pub puller: Puller,
     state: Arc<StateNode>,
+    garde: Arc<OnceLock<Garde>>,
+}
+
+/// Ce que le nœud sait de son disque, une fois ses sous-systèmes lancés.
+pub struct Garde {
+    /// Ce que les images peuvent prendre.
+    pub place: Place,
+    /// Efface les images dont plus rien ne se sert ; vrai s'il y en avait.
+    pub menage: Box<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>,
+}
+
+impl std::fmt::Debug for Garde {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Garde")
+    }
 }
 
 /// Registres permis à un namespace.
@@ -60,13 +78,40 @@ impl NodeImages {
     /// Ouvre le magasin ; `mirrors` : `registre=url`.
     pub fn open(dir: &Path, mirrors: &[String], state: Arc<StateNode>) -> Result<Self, String> {
         let text = |e: ImageError| format!("error[{}]: {e}", e.code());
-        let store = ImageStore::open(dir).map_err(text)?;
+        let garde: Arc<OnceLock<Garde>> = Arc::default();
+        let limite = garde.clone();
+        let place: Place = Arc::new(move || limite.get().and_then(|g| (g.place)()));
+        let store = ImageStore::open(dir).map_err(text)?.with_place(place);
         let puller = tireur(mirrors)?;
         Ok(NodeImages {
             store,
             puller,
             state,
+            garde,
         })
+    }
+
+    /// Fait respecter la place promise aux volumes. Une seule fois.
+    pub fn garder(&self, garde: Garde) {
+        let _ = self.garde.set(garde);
+    }
+
+    /// Couches d'une image, tirée au besoin. Si la place manque, les images qui
+    /// ne servent plus partent d'abord.
+    pub async fn tirer(
+        &self,
+        image: &ImageRef,
+        allowed: &[String],
+    ) -> Result<RootfsLayers, ImageError> {
+        let essai = || ruche_image::ensure(image, allowed, &self.store, &self.puller);
+        let refus = match essai().await {
+            Err(e @ ImageError::NoRoom { .. }) => e,
+            r => return r,
+        };
+        match self.garde.get() {
+            Some(g) if (g.menage)().await => essai().await,
+            _ => Err(refus),
+        }
     }
 }
 
@@ -96,7 +141,7 @@ impl NodeImages {
         allowed: Vec<String>,
         image: &ImageRef,
     ) -> Result<(ImageConfig, Vec<Verdict>), ImageError> {
-        let layers = ruche_image::ensure(image, &allowed, &self.store, &self.puller).await?;
+        let layers = self.tirer(image, &allowed).await?;
         let facts = ruche_image::ensure_facts(image, &allowed, &self.store, &self.puller).await?;
         let (store, digest) = (self.store.clone(), image.digest.clone());
         blocking(move || {
@@ -115,7 +160,7 @@ impl NodeImages {
         ask: &Harden,
     ) -> Result<(String, Vec<Change>, Option<String>), ImageError> {
         let allowed = self.allowed(Some(ns), image);
-        let layers = ruche_image::ensure(image, &allowed, &self.store, &self.puller).await?;
+        let layers = self.tirer(image, &allowed).await?;
         let facts = ruche_image::ensure_facts(image, &allowed, &self.store, &self.puller).await?;
         let options = ask.options.clone();
         let prevoir = move || Ok(ruche_image::plan(&layers, &facts, &options));
@@ -204,7 +249,7 @@ impl Images for NodeImages {
     ) -> BoxFuture<'a, Result<Vec<u8>, ImageError>> {
         Box::pin(async move {
             let allowed = self.allowed(ns, image);
-            let layers = ruche_image::ensure(image, &allowed, &self.store, &self.puller).await?;
+            let layers = self.tirer(image, &allowed).await?;
             let (store, digest) = (self.store.clone(), image.digest.clone());
             blocking(move || store.ensure_sbom(&digest, &layers)).await
         })

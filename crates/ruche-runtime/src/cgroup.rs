@@ -30,7 +30,7 @@ impl Cgroup {
         }
     }
 
-    fn write(&self, file: &str, value: &str) -> Result<(), RuntimeError> {
+    pub(crate) fn write(&self, file: &str, value: &str) -> Result<(), RuntimeError> {
         fs::write(self.dir.join(file), value)
             .map_err(|e| self.err(format!("écriture de {file} = {value} : {e}")))
     }

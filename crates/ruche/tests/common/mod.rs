@@ -25,6 +25,17 @@ pub fn probe_image(reg: &TestRegistry, user: &str) -> String {
 
 /// Même image, sous un autre nom, avec une autre action de `__probe`.
 pub fn probe_image_cmd(reg: &TestRegistry, user: &str, name: &str, action: &[&str]) -> String {
+    probe_image_plus(reg, user, name, action, 0)
+}
+
+/// Même image, avec par-dessus un fichier de `zeros` Mio qui se compresse bien.
+pub fn probe_image_plus(
+    reg: &TestRegistry,
+    user: &str,
+    name: &str,
+    action: &[&str],
+    zeros: usize,
+) -> String {
     let cmd = [&["/probe", "__probe"], action].concat();
     let probe = std::fs::read(bin()).unwrap();
     let l = reg.put_layer(layer(&[
@@ -41,7 +52,12 @@ pub fn probe_image_cmd(reg: &TestRegistry, user: &str, name: &str, action: &[&st
     .unwrap();
     let len = cfg.len();
     let c = (reg.put(image::CONFIG, cfg), len);
-    let manifest = reg.put_manifest(c, &[l]);
+    let mut couches = vec![l];
+    if zeros > 0 {
+        let gros = vec![0u8; zeros << 20];
+        couches.push(reg.put_layer(layer(&[E::File("gros", &gros)])));
+    }
+    let manifest = reg.put_manifest(c, &couches);
     format!("{}/test/{name}@{manifest}", reg.registry())
 }
 
@@ -203,10 +219,28 @@ pub fn ext4_de(taille: &str) -> Ext4 {
     fs
 }
 
+/// Le même, sur un disque, une partition ou un volume LVM.
+pub fn ext4_sur(dev: &str) -> Ext4 {
+    ok(Command::new("mkfs.ext4").args(["-qF", "-O", "encrypt", dev]));
+    let (mnt, img) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    ok(Command::new("mount").arg(dev).arg(mnt.path()));
+    std::fs::set_permissions(mnt.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    Ext4 { mnt, img }
+}
+
 /// Tue les conteneurs et retire les interfaces laissés par ce test (au
 /// début, et à la fin même en cas d'échec) : une instance orpheline garderait
 /// la même adresse que la suivante.
 pub struct Purge;
+
+fn remove_cgroup(dir: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)?.flatten() {
+        if e.path().is_dir() {
+            remove_cgroup(&e.path())?;
+        }
+    }
+    std::fs::remove_dir(dir)
+}
 
 impl Purge {
     pub fn now() {
@@ -217,7 +251,7 @@ impl Purge {
             for e in dir.flatten().filter(|e| e.path().is_dir()) {
                 let _ = std::fs::write(e.path().join("cgroup.kill"), "1");
                 for _ in 0..50 {
-                    if std::fs::remove_dir(e.path()).is_ok() {
+                    if remove_cgroup(&e.path()).is_ok() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(100));

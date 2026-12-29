@@ -455,3 +455,44 @@ fn side_containers_do_not_count_a_volume_twice() {
     let s = etat(&[equipe("b", ""), objet("service", "b", "base", &suite)]);
     assert_eq!(compter(&s, &ns("b")).disque, 5 * GI);
 }
+
+/// Dès qu'une équipe au disque limité a un volume sur une machine, tout ce qui
+/// y est promis compte : volumes déclarés, arrêtés ou laissés, de toutes les
+/// équipes.
+#[test]
+fn volumes_promised_on_a_machine() {
+    use ruche_state::VolumeKey;
+    use ruche_state::restes::{Reste, noter, promis};
+    let vol = |ns: &str, nom: &str, size: &str| {
+        let queue = format!("[volumes.data]\npath = \"/d\"\n{size}");
+        service(ns, nom, "64Mi", "", &queue)
+    };
+    let cle = |ns: &str, nom: &str| VolumeKey {
+        namespace: self::ns(ns),
+        service: nom.parse().unwrap(),
+        volume: "data".parse().unwrap(),
+    };
+    let s = etat(&[
+        equipe("a", ""),
+        vol("a/site", "base", "size = \"2Gi\"\n"),
+        vol("a/site", "libre", ""),
+    ]);
+    assert_eq!(promis(&s, None), None, "aucun quota de disque");
+    let s = poser(&s, &[equipe("b", "[quota]\ndisque = \"9Gi\"\n")]);
+    assert_eq!(promis(&s, None), None, "l'équipe limitée n'a rien ici");
+    let mut s = poser(&s, &[vol("b/site", "base", "size = \"1Gi\"\n")]);
+    let r = Reste {
+        taille: 3 * GI,
+        machine: None,
+        depuis: std::time::SystemTime::now(),
+    };
+    let (key, value) = noter(&cle("b/site", "ancien"), &r);
+    s.essayer(Command::PutBlob { key, value });
+    let attendu = [
+        (cle("a/site", "base"), 2 * GI),
+        (cle("a/site", "libre"), 0),
+        (cle("b/site", "ancien"), 3 * GI),
+        (cle("b/site", "base"), GI),
+    ];
+    assert_eq!(promis(&s, None), Some(attendu.into()));
+}

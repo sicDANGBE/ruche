@@ -495,7 +495,7 @@ impl ImageStore {
         }
         for c in jointes() {
             let pose = self.install_layer(&self.lieu(c, blobs)?, c);
-            pose.map_err(|e| e.to_string())?;
+            pose.map_err(|e| e.pour(digest).to_string())?;
         }
         for d in [digest, &config]
             .into_iter()
@@ -581,7 +581,8 @@ pub async fn completer(
         let magasin = store.clone();
         let pose = tokio::task::spawn_blocking(move || magasin.install_layer(&archive, &couche));
         pose.await
-            .map_err(|e| ImageError::io(digest, io::Error::other(e)))??;
+            .map_err(|e| ImageError::io(digest, io::Error::other(e)))?
+            .map_err(|e| e.pour(digest))?;
     }
     store.cached(digest).map(drop).ok_or_else(absente)
 }

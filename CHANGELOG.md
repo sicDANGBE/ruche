@@ -93,7 +93,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   Rien à régler. [Référence](docs/reference-sauvegarde.md#la-vérification-des-copies).
 - **Un quota par équipe** : `[quota]` dans un `namespace` limite la mémoire, le disque et le
   nombre de projets d'une équipe. Son responsable y fait ce qu'il veut ; ce qui prendrait la part des
-  voisins est refusé à l'envoi, avec le compte exact. `ruche quota` montre où chacun en est.
+  voisins est refusé à l'envoi, avec le compte exact. Le processeur (`cpu`) et le débit du disque
+  (`debit_disque`) se partagent : au-delà, ses services ralentissent et ceux des voisins gardent leur
+  vitesse. Une image trop grosse ne prend pas la place promise aux volumes (`R0838`). `ruche quota`
+  montre où chacun en est.
   [Guide](docs/guide-demarrage.md#8-partager-la-machine-entre-équipes).
 - **`ruche volume`** montre où sont les données et ce qu'elles prennent, celles d'anciens services
   comprises, et `ruche volume delete` efface ces dernières. `ruche delete service` le rappelle.

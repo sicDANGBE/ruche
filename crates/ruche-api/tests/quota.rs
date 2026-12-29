@@ -215,6 +215,19 @@ async fn a_project_quota_above_its_team_is_refused() {
     let projet = |m: &str| namespace("b", "site", &format!("[quota]\nmemory = \"{m}\"\n"));
     let (s, v) = apply(&c, "x.toml", &projet("3Gi")).await;
     assert_eq!((s, refus(&v).0.as_str()), (422, "R0836"), "{v}");
+    poser(&c, &[equipe("cpu = \"2\"\ndebit_disque = \"50Mi\"")]).await;
+    let cpu = |n: &str| namespace("b", "site", &format!("[quota]\ncpu = \"{n}\"\n"));
+    let (_, v) = apply(&c, "x.toml", &cpu("2500m")).await;
+    let (code, texte) = refus(&v);
+    assert_eq!(code, "R0836");
+    assert!(texte.contains("2,5 cœurs pour 2 cœurs"), "{texte}");
+    poser(&c, &[cpu("500m")]).await;
+    let (_, v) = lire(&c, "/v1/quota/b").await;
+    let b = &v["equipes"][0];
+    assert_eq!(b["processeur"]["accorde"], 2000, "{b}");
+    assert_eq!(b["debit_disque"]["accorde"], 50 << 20, "{b}");
+    assert_eq!(b["detail"][0]["processeur"]["accorde"], 500, "{b}");
+    poser(&c, &[equipe("memory = \"2Gi\"")]).await;
     let (s, v) = dossier(&c, &[projet("3Gi")], &["prendre"]).await;
     assert_eq!((s, refus(&v).0.as_str()), (422, "R0836"), "{v}");
     // Dans un dossier, celui de l'équipe envoyé avec lui compte.

@@ -31,7 +31,8 @@ use serde::{Deserialize, Serialize};
 mod pod;
 
 use crate::alloc::Alloc;
-use crate::images::{NodeImages, allowed_registries};
+use crate::groupes::{self, Groupes};
+use crate::images::{Garde, NodeImages, allowed_registries};
 use crate::journal::Archive;
 use crate::keyring::Keyring;
 
@@ -41,6 +42,9 @@ const NET_FILE: &str = "net.json";
 pub(crate) const LAST_WORDS: u64 = 64 << 10;
 /// Volumes des copies, sous celui des volumes : `_` n'ouvre aucun namespace.
 const COPIES: &str = "_copies";
+/// Quand la place manque, une image servie depuis plus longtemps peut partir :
+/// le temps qu'un envoi en cours l'utilise.
+const IMAGES_MENAGE: Duration = Duration::from_secs(600);
 /// Étiquette de dérivation de la clé des volumes d'un namespace.
 pub(crate) const VOLUME_LABEL: &str = "volumes";
 
@@ -160,6 +164,8 @@ struct Inner {
     arrivees: Mutex<BTreeMap<(NamespacePath, String), Arrivee>>,
     /// Un volume ne se crée pas pendant qu'un autre s'efface.
     volumes: tokio::sync::Mutex<()>,
+    /// Processeur et débit des équipes.
+    groupes: Mutex<Groupes>,
 }
 
 /// Téléchargement en cours, qui se poursuit seul.
@@ -372,12 +378,15 @@ impl RuntimeDriver {
             stopped: Mutex::new(BTreeSet::new()),
             twins: Mutex::new(BTreeMap::new()),
             volumes: tokio::sync::Mutex::default(),
+            groupes: Mutex::default(),
             reported: Mutex::new(BTreeSet::new()),
             probes: Mutex::new(BTreeMap::new()),
             quotas: quotas.is_ok(),
             arrivees: Mutex::new(BTreeMap::new()),
         });
-        Ok(Self(inner, Depart::Aussitot))
+        let pilote = Self(inner, Depart::Aussitot);
+        pilote.garder_place();
+        Ok(pilote)
     }
 
     /// Retire les secrets des spécifications écrites par une version antérieure.
@@ -462,6 +471,43 @@ impl RuntimeDriver {
     pub fn prune_logs(&self) {
         let declared = self.declared();
         self.0.archive.prune(|p| declared.contains(p));
+    }
+
+    /// Garde aux volumes la place qui leur est promise sur ce disque, si le
+    /// noyau y compte leur place et si les images y sont aussi.
+    fn garder_place(&self) {
+        use std::os::unix::fs::MetadataExt;
+        let paths = &self.0.paths;
+        let disque = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+        if !self.0.quotas || disque(&paths.images) != disque(&paths.volumes) {
+            return;
+        }
+        let (state, racine) = (self.0.state.clone(), paths.volumes.clone());
+        let pilote = Arc::downgrade(&self.0);
+        let mesures = Mutex::default();
+        self.0.images.garder(Garde {
+            place: Arc::new(move || crate::restes::place_des_images(&state, &racine, &mesures)),
+            menage: Box::new(move || {
+                let pilote = pilote.upgrade().map(|p| RuntimeDriver(p, Depart::Aussitot));
+                Box::pin(async move {
+                    let Some(p) = pilote else {
+                        return false;
+                    };
+                    // Un autre tirage le retient : lui laisser un peu de temps.
+                    for _ in 0..5 {
+                        match p.clean_images(IMAGES_MENAGE).await {
+                            Ok(Some(fait)) => return fait.bytes > 0,
+                            Ok(None) => tokio::time::sleep(Duration::from_secs(1)).await,
+                            Err(e) => {
+                                ruche_journal::error!("images non nettoyées : {e}");
+                                return false;
+                            }
+                        }
+                    }
+                    false
+                })
+            }),
+        });
     }
 
     /// Efface les images dont plus rien ne se sert. `None` : à refaire plus
@@ -647,14 +693,8 @@ impl RuntimeDriver {
             } else {
                 allowed_registries(&self.0.state, ns)
             };
-            let l = ruche_image::ensure(
-                &t.image,
-                &allowed,
-                &self.0.images.store,
-                &self.0.images.puller,
-            )
-            .await
-            .map_err(|e| err(e.code(), e))?;
+            let l = self.0.images.tirer(&t.image, &allowed).await;
+            let l = l.map_err(|e| err(e.code(), e))?;
             config.get_or_insert(l.config);
             dirs.extend(l.lower_dirs);
         }
@@ -1061,6 +1101,25 @@ impl RuntimeDriver {
         Some([total.saturating_sub(v.f_bavail * v.f_frsize), total])
     }
 
+    fn groupes(&self) -> std::sync::MutexGuard<'_, Groupes> {
+        self.0.groupes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Met le processeur et le débit des équipes au niveau de leurs quotas.
+    pub fn tenir_groupes(&self) {
+        let voulus = groupes::voulus(&self.0.state.read());
+        let mut g = self.groupes();
+        g.tenir(&self.0.rt, &self.0.paths.volumes, &voulus);
+    }
+
+    /// Place une instance préparée dans le groupe de son équipe.
+    fn placer(&self, rt: &Runtime, id: &str, ns: &NamespacePath) -> Result<(), String> {
+        let voulus = groupes::voulus(&self.0.state.read());
+        let mut g = self.groupes();
+        let g = g.accueillir(&self.0.rt, &self.0.paths.volumes, &voulus, ns);
+        rt.placer(id, g.as_ref()).map_err(runtime_err)
+    }
+
     /// Dossier des volumes.
     pub fn racine_volumes(&self) -> &Path {
         &self.0.paths.volumes
@@ -1089,33 +1148,42 @@ impl RuntimeDriver {
         Ok(())
     }
 
-    /// Ce qu'il faut savoir de la place des volumes d'un service.
-    pub fn volume_warnings(&self, spec: &ServiceSpec) -> Vec<String> {
+    /// Ce qu'il faut savoir du disque d'un service : place de ses volumes, et
+    /// débit de son équipe.
+    pub fn disk_warnings(&self, spec: &ServiceSpec) -> Vec<String> {
+        let limite = || {
+            let chaine = self.0.state.read().chain(&spec.namespace);
+            let mut quotas = chaine.into_iter().filter_map(|n| n.quota);
+            quotas.any(|q| q.debit_disque.is_some())
+        };
+        let manque = self.groupes().debit_manque().map(str::to_owned);
+        let debit = manque
+            .filter(|_| limite())
+            .map(|e| format!("débit du disque non imposé : {e}"));
         let owner = format!("{}/{}", spec.namespace, spec.name);
         let sized = spec
             .volumes
             .iter()
             .filter_map(|(n, v)| Some((n, v.size?.0)));
-        sized
-            .flat_map(|(name, size)| {
-                if !self.0.quotas {
-                    return vec![format!(
-                        "volume `{name}` : taille non imposée, le disque de Ruche n'a pas de quotas"
-                    )];
-                }
-                let dir = volume::volume_dir(&self.0.paths.volumes, &owner, name.as_str());
-                // Illisible : la création du volume l'a déjà dit au journal.
-                let Ok(usage) = quota::usage(&dir) else {
-                    return vec![];
-                };
-                if usage.is_none() && !dir.exists() {
-                    return vec![];
-                }
-                let place = size_warning(name.as_str(), size, usage);
-                let fichiers = files_warning(name.as_str(), size, usage);
-                place.into_iter().chain(fichiers).collect()
-            })
-            .collect()
+        let places = sized.flat_map(|(name, size)| {
+            if !self.0.quotas {
+                return vec![format!(
+                    "volume `{name}` : taille non imposée, le disque de Ruche n'a pas de quotas"
+                )];
+            }
+            let dir = volume::volume_dir(&self.0.paths.volumes, &owner, name.as_str());
+            // Illisible : la création du volume l'a déjà dit au journal.
+            let Ok(usage) = quota::usage(&dir) else {
+                return vec![];
+            };
+            if usage.is_none() && !dir.exists() {
+                return vec![];
+            }
+            let place = size_warning(name.as_str(), size, usage);
+            let fichiers = files_warning(name.as_str(), size, usage);
+            place.into_iter().chain(fichiers).collect()
+        });
+        debit.into_iter().chain(places).collect()
     }
 
     /// Image présente sur ce nœud ? Sinon, son téléchargement commence ou
@@ -1149,9 +1217,8 @@ impl RuntimeDriver {
         image: &ImageRef,
     ) -> Result<ruche_image::RootfsLayers, String> {
         let allowed = allowed_registries(&self.0.state, ns);
-        ruche_image::ensure(image, &allowed, &self.0.images.store, &self.0.images.puller)
-            .await
-            .map_err(|e| err(e.code(), e))
+        let l = self.0.images.tirer(image, &allowed).await;
+        l.map_err(|e| err(e.code(), e))
     }
 
     /// Réseau du projet, adresse de l'instance et plage d'uid.
@@ -1258,8 +1325,9 @@ impl RuntimeDriver {
             .await?;
         self.stopped().remove(id);
         if !added.is_empty() {
-            return self.launch_pod(id, &dir, added, (cs, secret)).await;
+            return self.launch_pod(id, ns, &dir, added, (cs, secret)).await;
         }
+        self.placer(&self.0.rt, id, ns)?;
         self.0.rt.create(&cs, secret).await.map_err(runtime_err)?;
         Ok(())
     }
@@ -1318,10 +1386,7 @@ impl RuntimeDriver {
         files: &[(String, String)],
     ) -> Result<(ContainerSpec, Confidentiel), String> {
         let (netns, addr, gateway) = reseau;
-        let allowed = allowed_registries(&self.0.state, &spec.namespace);
-        let images = &self.0.images;
-        let layers = ruche_image::ensure(&spec.image, &allowed, &images.store, &images.puller);
-        let layers = layers.await.map_err(|e| err(e.code(), e))?;
+        let layers = self.layers(spec).await?;
         std::fs::create_dir_all(dir).map_err(|e| err("R0901", e))?;
         self.assemble(Build {
             id,
