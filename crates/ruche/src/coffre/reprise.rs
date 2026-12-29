@@ -5,6 +5,7 @@
 //! volumes/<projet_service>/<volume>               en place
 //! volumes/_neufs/<projet_service>/<e>/<volume>    en préparation, essai e
 //! volumes/_gardes/<projet_service>/<n>/<volume>   gardé 7 jours
+//! volumes/<projet_service>/.suite/<n>/<volume>    fichiers à venir ([`super::reste`])
 //! volumes/_corbeille/<n>                          à effacer
 //! ```
 //!
@@ -43,11 +44,16 @@ use serde::{Deserialize, Serialize};
 
 use super::Echec;
 use super::etat::secondes;
+use super::reste::Reste;
 
 /// Ce que dure la garde d'un volume remplacé.
 pub const GARDE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Préfixe des notes, dans l'état local.
 const PREFIXE: &str = "coffre/reprise/";
+
+/// Dossier des ateliers d'un service ([`super::reste`]). Un nom de volume ne commence pas
+/// par un point.
+pub(super) const ATELIERS: &str = ".suite";
 
 /// Un volume à échanger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +101,20 @@ pub struct Gardee {
     pub volumes: Vec<Garde>,
     /// Des volumes restaurés qui n'ont pas été retenus : `--annuler` n'y va pas.
     pub ecartee: bool,
+    /// Fichiers qui n'ont pas pu revenir après l'échange, à montrer tant qu'elle existe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manques: Option<Manques>,
+}
+
+/// Fichiers d'une copie qui ne sont pas revenus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manques {
+    /// Date de la copie.
+    pub copie: u64,
+    /// Leur nombre.
+    pub total: u64,
+    /// Les premiers.
+    pub fichiers: Vec<ruche_coffre::NonCopie>,
 }
 
 /// Ce qui est noté pour un service.
@@ -104,6 +124,9 @@ pub struct Reprise {
     pub echange: Option<Echange>,
     /// Du plus ancien au plus récent.
     pub gardes: Vec<Gardee>,
+    /// Ce qui doit encore arriver dans des volumes restaurés, en place ou gardés.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restes: Vec<Reste>,
 }
 
 /// Ce qu'est devenu un échange commencé.
@@ -376,6 +399,39 @@ impl Lieux {
         self.racine.join(&self.service).join(volume)
     }
 
+    /// Où la suite d'une restauration prépare les fichiers de ces volumes.
+    pub fn atelier(&self, n: u64) -> PathBuf {
+        self.en_place(ATELIERS).join(n.to_string())
+    }
+
+    /// Le met à côté des volumes en place : il a suivi les neufs dans la garde `n`.
+    pub fn ranger_atelier(&self, n: u64) -> Result<(), Echec> {
+        let la = self.atelier(n);
+        match la.exists() {
+            true => Ok(()),
+            false => volume::deplacer(&self.garde(n).join(ATELIERS), &la).map_err(rate),
+        }
+    }
+
+    /// Efface un atelier qui ne sert plus, où qu'il soit.
+    pub fn jeter_atelier(&self, n: u64) {
+        for d in [self.atelier(n), self.garde(n).join(ATELIERS)] {
+            if let Err(e) = jeter(&self.racine, &d) {
+                ruche_journal::warn!("{} non effacé : {e}", d.display());
+            }
+        }
+        // Refusé s'il en reste un autre, et c'est voulu.
+        let _ = std::fs::remove_dir(self.en_place(ATELIERS));
+    }
+
+    /// Ateliers rangés.
+    fn ateliers(&self) -> Vec<u64> {
+        let lus = std::fs::read_dir(self.en_place(ATELIERS));
+        let lus = lus.into_iter().flatten().flatten();
+        lus.filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+
     fn deux(&self, e: &Echange, volume: &str) -> [PathBuf; 2] {
         [self.en_place(volume), self.garde(e.garde).join(volume)]
     }
@@ -544,6 +600,31 @@ impl Reprise {
         self.gardes.iter().rfind(|g| !g.ecartee)
     }
 
+    /// Ce qui doit encore arriver dans les volumes en place. Rien pendant un échange.
+    pub fn actif(&self, lieux: &Lieux) -> Option<&Reste> {
+        if self.echange.is_some() {
+            return None;
+        }
+        self.restes.iter().find(|r| {
+            let la = |v: &str, n: u64| matches!(volume::numero(&lieux.en_place(v)), Ok(Some(x)) if x == n);
+            r.volumes.iter().all(|(v, n)| la(v, *n))
+        })
+    }
+
+    /// Ce que la restauration des volumes en place n'a pas pu rendre.
+    pub fn manques(&self) -> Option<&Manques> {
+        self.gardes.last()?.manques.as_ref()
+    }
+
+    /// Vrai si les volumes de ce reste sont encore quelque part. Dans le doute, oui.
+    fn existe(&self, lieux: &Lieux, r: &Reste) -> bool {
+        r.volumes.iter().any(|(v, n)| {
+            let gardes = self.gardes.iter().map(|g| lieux.garde(g.numero).join(v));
+            let mut tous = gardes.chain([lieux.en_place(v)]);
+            tous.any(|d| volume::numero(&d).map_or(true, |x| x == Some(*n)))
+        })
+    }
+
     /// Un numéro de garde qui n'a jamais servi à ce service.
     pub fn numero_libre(&self, lieux: &Lieux) -> u64 {
         let mut n = secondes(SystemTime::now());
@@ -648,6 +729,7 @@ impl Reprise {
             age: None,
             volumes,
             ecartee,
+            manques: None,
         });
     }
 }
@@ -859,7 +941,10 @@ pub fn vieillir(
         dit.iter().for_each(|d| ruche_journal::warn!("{d}"));
     }
     let avant = r.clone();
-    for g in &mut r.gardes {
+    // Tant que ses volumes se remplissent, une restauration n'est pas finie : ce qu'elle a
+    // remplacé ne vieillit pas.
+    let actif = r.actif(&lieux).map(|x| x.numero);
+    for g in r.gardes.iter_mut().filter(|g| Some(g.numero) != actif) {
         g.age = Some(g.age.map_or(0, |a| a.saturating_add(ecoule.as_secs())));
     }
     // D'abord les volumes : coupé ici, `--annuler` voit qu'ils ont disparu. Dans
@@ -877,10 +962,19 @@ pub fn vieillir(
         ruche_journal::info!("{service} : volume gardé effacé (7 jours)");
         false
     });
+    let restes = std::mem::take(&mut r.restes);
+    r.restes = restes.into_iter().filter(|x| r.existe(&lieux, x)).collect();
     if (r != avant || !ecoule.is_zero())
         && let Err(e) = notes.ecrire(service, &r)
     {
         ruche_journal::warn!("{service} : {e}");
+        return Ok(dit);
+    }
+    // Après la note : un atelier qu'elle nomme encore doit rester.
+    for n in lieux.ateliers() {
+        if !r.restes.iter().any(|x| x.numero == n) {
+            lieux.jeter_atelier(n);
+        }
     }
     Ok(dit)
 }
@@ -948,6 +1042,7 @@ mod tests {
             let r = Reprise {
                 echange: Some(e.clone()),
                 gardes: vec![],
+                restes: vec![],
             };
             self.notes.ecrire("m/base", &r).unwrap();
             (neufs, e)
@@ -1093,6 +1188,7 @@ mod tests {
         let r = Reprise {
             echange: Some(x),
             gardes: vec![],
+            restes: vec![],
         };
         e.notes.ecrire("m/base", &r).unwrap();
         assert!(e.reprendre().is_empty());
@@ -1114,6 +1210,7 @@ mod tests {
         let r = Reprise {
             echange: Some(x),
             gardes: vec![],
+            restes: vec![],
         };
         e.notes.ecrire("m/base", &r).unwrap();
         let fait = reprendre(&e.notes, e.d.path(), Vec::new);

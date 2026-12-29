@@ -52,6 +52,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   machine peut y détruire les copies. `ruche restaurer --machine --depuis nfs://serveur/export` remonte un
   serveur neuf. Essayé avec le serveur NFS de Linux, pas avec un NAS du commerce.
   [Référence](docs/reference-sauvegarde.md#sur-un-serveur-nfs).
+- **Repartir avant la fin d'une restauration** : `demarrer_apres = "data/config"`, dans `[sauvegarde]`, relance
+  le service dès que ces dossiers sont revenus ; les vidéos arrivent pendant qu'il tourne. Ce que l'application
+  écrit entre-temps l'emporte, une coupure reprend là où elle en était, `ruche status` dit ce qui manque,
+  et `--annuler` reste possible. Aucune copie du service pendant ce temps (`R1750`) ;
+  `ruche restaurer <service> --renoncer` n'attend plus le reste. Pas pour une base de données, et pas essayé avec
+  une vraie application. [Guide](docs/guide-sauvegarde.md#repartir-avant-la-fin).
 - **Les vieilles copies partent seules** : Ruche garde 7 jours, 4 semaines et 6 mois de copies pour
   chaque service, et toujours la dernière complète. Ce qu'il retire reste 30 jours dans la `corbeille`
   du dépôt et peut être remis. Si une copie rétrécit de plus de moitié, plus rien n'est retiré pour ce

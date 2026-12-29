@@ -19,6 +19,7 @@ pub mod recevoir;
 pub mod rendre;
 pub mod reprise;
 mod restaurer;
+pub mod reste;
 pub mod s3;
 pub mod serveur;
 pub mod service;
@@ -157,6 +158,9 @@ impl Echec {
             }
             "R1745" => {
                 "sur la machine qui a ce disque : vérifiez le dossier (`findmnt <dossier>`), puis `sudo ruche disque accepter <nom>`"
+            }
+            "R1750" => {
+                "une copie prise maintenant n'aurait pas tout : elles reprendront seules, une fois ces fichiers arrivés ; si leur disque ne revient pas, `ruche restaurer <service> --renoncer` garde le service sans eux"
             }
             _ => "relancez : `ruche sauvegarde lancer`",
         }

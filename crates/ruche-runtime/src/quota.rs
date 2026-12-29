@@ -209,6 +209,19 @@ pub fn prepare(vol: &Path, size: Option<u64>) -> Result<Usage, RuntimeError> {
     Ok(Usage { used, limit })
 }
 
+/// Compte dans le volume `vol` ce que contient `atelier` : un dossier à côté de lui, d'où
+/// des fichiers y seront renommés. Sans cela, ext4 refuserait ces renommages (`EXDEV`),
+/// et le plafond ne compterait pas ce qui attend.
+pub fn joindre(vol: &Path, atelier: &Path) -> Result<(), RuntimeError> {
+    let voulu = project(vol)?;
+    match voulu {
+        v if v == project(atelier)? => Ok(()),
+        (id, true) => adopt(atelier, id),
+        // Un volume sans plafond accepte tout.
+        (_, false) => Ok(()),
+    }
+}
+
 /// Place occupée et plafond en vigueur. `None` : volume absent, ou pas encore
 /// passé par [`prepare`].
 pub fn usage(vol: &Path) -> Result<Option<Usage>, RuntimeError> {

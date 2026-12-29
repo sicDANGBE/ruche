@@ -123,7 +123,11 @@ path = "/data"
 vers = ["coffre"]
 dossiers = ["config", "data"]
 exclure = ["data/tmp"]
+demarrer_apres = "config"
 ```
+
+Avec `demarrer_apres`, une restauration relance PeerTube dès que ses réglages sont là ; ses vidéos
+arrivent ensuite : [repartir avant la fin](#repartir-avant-la-fin).
 
 `dossiers` et `exclure` s'écrivent « nom du volume, puis chemin ». Un volume que `dossiers` ne nomme pas
 n'est pas copié : `ruche apply` le dit (`W0249`). Quand vous copiez tout le projet,
@@ -212,6 +216,34 @@ sudo ruche restaurer base -n maison/site --annuler            # revient à l'anc
 
 Il faut la place d'un second volume. Essayez une fois, un jour calme : une copie jamais restaurée
 n'est qu'un espoir.
+
+### Repartir avant la fin
+
+200 Go de vidéos mettent des heures à revenir d'un disque USB. Si l'application supporte qu'elles
+manquent un moment, nommez les dossiers dont elle a besoin pour démarrer :
+
+```toml
+[sauvegarde]
+vers = ["coffre"]
+demarrer_apres = ["data/config"]
+```
+
+`ruche restaurer`, et `ruche restaurer --machine`, relancent alors le service dès que ces dossiers sont
+revenus et vérifiés. Tous les autres dossiers existent déjà, mais vides, et se remplissent pendant qu'il
+tourne. Un fichier n'apparaît qu'une fois entier.
+
+- **Ce que l'application fait l'emporte sur la copie** : un fichier qu'elle a créé ou modifié, un
+  dossier qu'elle a effacé.
+- `ruche status` et `ruche sauvegarde` disent ce qui manque, et le temps estimé.
+- Machine éteinte, disque débranché, service arrêté : tout reprend là où cela en était, seul. Rebranché,
+  un disque est réessayé dans les 10 minutes.
+- **Aucune copie du service pendant ce temps** (`R1750`) : elle n'aurait pas tout. Les copies reprennent à la fin.
+- `--annuler` marche toujours, pendant et après.
+- Le disque ne reviendra pas ? `sudo ruche restaurer video -n maison/site --renoncer` garde le service sans
+  ce qui manque, et les copies reprennent.
+
+**Jamais pour une base de données**, ni pour une application qui, au démarrage, efface de sa base ce
+qu'elle ne trouve pas sur le disque. [Les détails](reference-sauvegarde.md#repartir-avant-la-fin).
 
 ## 5. Déménager sur un serveur neuf
 
@@ -338,4 +370,4 @@ mesure ne prouve pas qu'un disque est sain.
 
 **Essayé, et pas essayé** : à chaque changement de Ruche, une machine est détruite puis remontée depuis son
 disque, avec PostgreSQL 18, Redis, des fichiers de toutes sortes et une image `local/…`, et tout est
-comparé. Pas essayés : un vrai PeerTube, MySQL et MariaDB, des volumes de plusieurs centaines de Go.
+comparé. Pas essayés : un vrai PeerTube, `demarrer_apres` avec une vraie application, MySQL et MariaDB, des volumes de plusieurs centaines de Go.

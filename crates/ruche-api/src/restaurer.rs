@@ -64,13 +64,17 @@ async fn admis(
 /// `GET /v1/sauvegarde` : où en sont les copies des services qu'on peut lire.
 pub(crate) fn table(ctx: &ApiContext, id: &Identity) -> Response<Body> {
     let mut lignes = ctx.sauvegardes.tableau();
-    lignes.retain(|l| {
+    lignes.retain_mut(|l| {
         let nom = l["service"].as_str().unwrap_or_default();
         let (ns, nom) = nom.rsplit_once('/').unwrap_or_default();
         let (Ok(ns), Ok(nom)) = (ns.parse(), nom.parse()) else {
             return false;
         };
         let k = key(&ns, &nom);
+        // Des noms de fichiers : pour qui peut déjà lister les copies.
+        if permis(id, &k).is_err() && l["manques"].is_object() {
+            l["manques"]["fichiers"] = json!([]);
+        }
         // `ruche` n'est pas un projet : cette ligne est l'état de la machine.
         match ns.to_string() == "ruche" {
             true => permis(id, &k).is_ok(),
@@ -104,6 +108,7 @@ struct Demande {
     copie: Option<String>,
     depuis: Option<Name>,
     annuler: bool,
+    renoncer: bool,
     avant: Option<u64>,
 }
 
@@ -121,8 +126,12 @@ impl Demande {
                 "`copie` : le début d'un numéro de copie, en chiffres et lettres de a à f".into(),
             );
         }
-        if d.annuler && (d.copie.is_some() || d.depuis.is_some() || d.avant.is_some()) {
+        let choix = d.copie.is_some() || d.depuis.is_some() || d.avant.is_some();
+        if d.annuler && (choix || d.renoncer) {
             return Err("`annuler` va seul : il remet le volume d'avant".into());
+        }
+        if d.renoncer && choix {
+            return Err("`renoncer` va seul : il n'attend plus les fichiers qui manquent".into());
         }
         Ok(d)
     }
@@ -166,6 +175,7 @@ pub(crate) async fn open(
         copie: d.copie,
         depuis: d.depuis,
         annuler: d.annuler,
+        renoncer: d.renoncer,
         avant: d.avant,
     };
     let (reply, answer) = oneshot::channel();
@@ -188,8 +198,10 @@ async fn run(
 ) {
     let k = r.service.clone();
     let cible = k.to_string();
-    let details =
-        json!({ "copie": r.copie, "depuis": r.depuis, "annuler": r.annuler, "avant": r.avant });
+    let details = json!({
+        "copie": r.copie, "depuis": r.depuis, "annuler": r.annuler, "renoncer": r.renoncer,
+        "avant": r.avant,
+    });
     if let Err(e) = commit(&ctx, &id, ACTION, &cible, Outcome::Ok, Some(details)).await {
         let _ = reply.send(unavailable(&e));
         return;
@@ -232,9 +244,10 @@ impl Fin {
     fn noter(&mut self, donnees: &[u8]) {
         let v: Value = serde_json::from_slice(donnees).unwrap_or_default();
         if v["proposition"].is_string() {
-            self.proposition = Some(match v["proposition"] == "annuler" {
-                true => json!({ "annuler": v["date"] }),
-                false => json!({
+            self.proposition = Some(match v["proposition"].as_str().unwrap_or_default() {
+                "annuler" => json!({ "annuler": v["date"] }),
+                "renoncer" => json!({ "renoncer": v["copie"], "fichiers": v["fichiers"] }),
+                _ => json!({
                     "copie": v["copie"],
                     "disque": v["disque"],
                     "complet": v["complet"],

@@ -271,6 +271,7 @@ Ce que Ruche copie de ce service, et sur quels disques.
 | `dossiers` | liste de textes | aucun | seuls dossiers à copier, rendus dans cet ordre : le nom d'un volume gardé, puis un chemin |
 | `exclure` | liste de textes | aucun | dossiers à laisser de côté, écrits de même |
 | `arret` | `true` ou `false` | `false` | arrête le service pendant la copie, puis le relance |
+| `demarrer_apres` | liste de textes | aucun | dossiers qui suffisent au service pour repartir, écrits de même : `ruche restaurer` le relance dès qu'ils sont là, et le reste arrive ensuite. Un seul s'écrit aussi sans crochets |
 | `heure` | texte | avec `fuseau` ; jamais avec `toutes_les` | heure de la copie automatique, de `"00:00"` à `"23:59"`, dans le fuseau `fuseau`. Dans un cluster, chaque machine y ajoute un décalage qui ne change pas, 10 minutes au plus |
 | `fuseau` | texte | obligatoire avec `heure` | fuseau horaire de `heure`, par son nom IANA |
 | `jours` | liste de textes | aucun | jours de copie, de `"lundi"` à `"dimanche"`, avec `heure`. Sans lui, tous les jours |
@@ -280,7 +281,9 @@ Seul un administrateur de la plateforme ajoute, change ou retire cette section. 
 
 Sans `export`, il faut au moins un volume gardé. Sans `export` ni `dossiers`, tous les volumes gardés sont copiés, pendant que le service tourne. Une base de données demande `export`, ou `arret = true` : ses fichiers copiés en marche sont inutilisables.
 
-`export` ne va ni avec `dossiers`, ni avec `exclure`, ni avec `arret = true`.
+`export` ne va ni avec `dossiers`, ni avec `exclure`, ni avec `arret = true`, ni avec `demarrer_apres`.
+
+`demarrer_apres` est pour une application qui supporte des fichiers absents, comme des vidéos ; jamais pour une base de données. Ses dossiers doivent être copiés : dans `dossiers` s'il est écrit, et hors d'`exclure`. [Ce qui se passe pendant ce temps](guide-sauvegarde.md#repartir-avant-la-fin).
 
 ### `[containers.<nom>]`
 

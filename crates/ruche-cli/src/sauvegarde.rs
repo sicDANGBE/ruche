@@ -13,7 +13,7 @@ use crate::fail;
 use crate::master::{Screen, give_up, line, read_shares, send};
 use crate::mfa::{Echo, call, refused};
 use crate::rendu::jour;
-use crate::restaurer::reste;
+use crate::restaurer::{attendus, reste};
 use crate::status::{json as brut, text};
 
 pub(crate) async fn cle(api: &ApiClient, machine: Option<&Name>) -> ExitCode {
@@ -139,6 +139,29 @@ fn tableau(v: &Value) -> String {
             }
         }
         fin.extend(horaire(copies).filter(|_| l["sur"].is_null()));
+        let r = &l["reste"];
+        if r.is_object() {
+            fin.push(format!(
+                "⚠ restauration de la copie du {} pas finie, il manque encore {} ; aucune copie avant la fin",
+                jour(r["date"].as_u64().unwrap_or_default()),
+                attendus(r)
+            ));
+            if let Some(e) = r["attend"].as_str() {
+                fin.push(format!(
+                    "⚠ elle attend, et réessaie seule : {}",
+                    printable(e)
+                ));
+            }
+        }
+        let m = &l["manques"];
+        if let Some(total) = m["total"].as_u64() {
+            let noms = m["fichiers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            fin.push(format!(
+                "⚠ {total} fichier(s) de la copie du {} n'ont pas pu revenir",
+                jour(m["copie"].as_u64().unwrap_or_default())
+            ));
+            fin.extend(fichiers(noms, total).lines().map(str::to_owned));
+        }
         if let Some(d) = l["restaurable"].as_u64() {
             let (ns, n) = service.rsplit_once('/').unwrap_or_default();
             fin.push(format!(
@@ -616,6 +639,28 @@ mod tests {
             "  ↳ sur « b » : `ruche sauvegarde` y montre ses copies"
         );
         assert!(tableau(&json!({ "services": [] })).contains("Rien à copier"));
+    }
+
+    #[test]
+    fn table_tells_what_is_still_coming_and_what_is_lost() {
+        let v = json!({ "services": [
+            { "service": "m/video", "copies": [], "reste": { "date": 0, "fichiers": 12,
+                "octets": 3 << 20, "secondes": 90, "attend": null } },
+            { "service": "m/photo", "copies": [], "reste": { "date": 0, "fichiers": 1,
+                "octets": 0, "secondes": null, "attend": "R1720 : absent" } },
+            { "service": "m/site", "copies": [], "manques": { "copie": 0, "total": 2,
+                "fichiers": [{ "chemin": "v/a", "raison": "abîmé" }] } },
+        ] });
+        let t = tableau(&v);
+        for m in [
+            "il manque encore 3 Mio en 12 fichier(s), environ 1 min ; aucune copie",
+            "elle attend, et réessaie seule : R1720 : absent",
+            "2 fichier(s) de la copie du",
+            "v/a : abîmé",
+        ] {
+            assert!(t.contains(m), "{m} : {t}");
+        }
+        assert_eq!(t.matches("elle attend").count(), 1, "{t}");
     }
 
     #[test]

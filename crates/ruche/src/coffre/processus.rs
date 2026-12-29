@@ -83,6 +83,8 @@ pub enum Usage {
     Lire,
     /// Relire un dépôt, et rendre une copie dans des volumes neufs.
     Rendre,
+    /// Relire un dépôt, et finir de rendre une copie à un service qui tourne.
+    Suivre,
     /// Dire quels dépôts de cette machine sont sur le disque, sans en ouvrir un.
     Chercher(u64),
     /// Mesurer un disque du réseau, et dire ce qu'il garantit.
@@ -243,6 +245,7 @@ impl Mission {
             Usage::Recevoir(But::Copier) => self.disque.ouvrir(&self.a_part()),
             Usage::Lire
             | Usage::Rendre
+            | Usage::Suivre
             | Usage::Chercher(_)
             | Usage::Sonder
             | Usage::Voir
@@ -299,8 +302,32 @@ pub enum Ordre {
         /// Début de la plage d'uid du projet.
         base_uid: u32,
     },
+    /// En rendre le début, ou la suite, dans le dossier montré à [`TOUT`].
+    RendreEnDeux(EnDeux),
     /// Arrêter ce qui est en cours.
     Arreter,
+}
+
+/// Seul dossier montré pour rendre une copie en deux fois : il contient les volumes, et
+/// les ateliers d'où leurs fichiers partent. Montés chacun de son côté, rien ne passerait
+/// de l'un à l'autre. Aucun volume ne peut s'appeler ainsi.
+pub const TOUT: &str = "_tout";
+
+/// Rendre une copie en deux fois : voir `Depot::rendre_debut`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnDeux {
+    /// Copie.
+    pub id: String,
+    /// Début de la plage d'uid du projet.
+    pub base_uid: u32,
+    /// `demarrer_apres` du service.
+    pub tot: Vec<String>,
+    /// Volumes, par leur nom.
+    pub volumes: Vec<String>,
+    /// Dossier des ateliers, sous celui des volumes.
+    pub ateliers: PathBuf,
+    /// Le début est déjà rendu.
+    pub suite: bool,
 }
 
 /// De quoi ouvrir le dépôt.
@@ -397,6 +424,10 @@ pub enum Nouvelle {
         /// Lu sans verrou : il n'a pas pu être posé.
         sans_verrou: bool,
     },
+    /// Fichiers et octets de la suite déjà passés.
+    Passes(u64, u64),
+    /// La suite est finie.
+    Suivie(ruche_coffre::Progres),
     /// Les volumes sont rendus.
     Rendue(Box<Revenu>),
     /// Elle ne l'est pas.
@@ -433,6 +464,22 @@ pub struct Revenu {
     pub manquants_total: u64,
     /// Lue sans verrou : il n'a pas pu être posé.
     pub sans_verrou: bool,
+    /// Ce qui viendra une fois le service reparti, par volume.
+    pub restes: Vec<Restant>,
+    /// Pourquoi un volume est revenu d'un coup, alors que `demarrer_apres` en demandait
+    /// moins.
+    pub entiers: Vec<String>,
+}
+
+/// Ce qui n'est pas encore revenu dans un volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restant {
+    /// Nom du volume.
+    pub volume: String,
+    /// Fichiers.
+    pub fichiers: u64,
+    /// Leur taille.
+    pub octets: u64,
 }
 
 /// Trame prête à écrire. Effacée après usage : elle porte peut-être un secret.
@@ -571,7 +618,7 @@ fn mener(canal: &UnixStream) -> Result<(), Echec> {
         distant: monte,
         cache: m.cache,
         volumes: m.volumes,
-        rendre: m.usage == Usage::Rendre,
+        rendre: matches!(m.usage, Usage::Rendre | Usage::Suivre),
     };
     enfermer(vue).map_err(interne)?;
     servir(canal, place)

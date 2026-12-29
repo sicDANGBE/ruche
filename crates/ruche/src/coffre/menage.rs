@@ -566,6 +566,11 @@ impl Coffre {
         if *veulent.borrow() > 0 || !self.reprises.aucune() {
             return Fin::Remise;
         }
+        // Il pourrait retirer la copie d'où vient la suite d'une restauration, débranchée
+        // ou entre deux essais. Le prochain passage le fera.
+        if self.reste_sur(nom) {
+            return Fin::Faite;
+        }
         let mut arret = self.arret.subscribe();
         let max = self.delais.menage_temps * 3;
         let mut enfant = match self.ouvrir_menage(&d, tour).await {

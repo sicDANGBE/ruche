@@ -289,7 +289,10 @@ impl ruche_api::Sauvegardes for FakeCopies {
 
     fn tableau(&self) -> Vec<Value> {
         ["ruche/machine", "maison/site", "voisin/site"]
-            .map(|s| serde_json::json!({ "service": s }))
+            .map(|s| {
+                let fichiers = [serde_json::json!({ "chemin": "v/prive", "raison": "abîmé" })];
+                serde_json::json!({ "service": s, "manques": { "total": 1, "fichiers": fichiers } })
+            })
             .into()
     }
 

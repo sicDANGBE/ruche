@@ -397,6 +397,16 @@ pub struct SauvegardeSpec {
     /// Quand le copier ; sinon, selon ses disques.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quand: Option<Quand>,
+    /// Dossiers, `volume/chemin`, qui suffisent au service pour repartir : le reste
+    /// d'une restauration arrive ensuite (vide = il attend tout).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub demarrer_apres: Vec<String>,
+}
+
+/// Vrai si `chemin` est `dossier`, ou dedans ; tous deux `volume/chemin`.
+pub fn est_dans(chemin: &str, dossier: &str) -> bool {
+    let reste = chemin.strip_prefix(dossier);
+    reste.is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
 impl SauvegardeSpec {

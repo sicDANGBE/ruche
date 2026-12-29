@@ -9,6 +9,7 @@ mod menage;
 mod nas;
 mod pertes;
 mod restaurer;
+mod reste;
 mod s3;
 mod serveur;
 
@@ -122,6 +123,7 @@ fn delais() -> Delais {
         reste: Duration::from_secs(2),
         export: Duration::from_secs(8),
         reprise: Duration::from_secs(1),
+        suite: Duration::from_millis(50),
         ..Delais::default()
     }
 }
@@ -149,6 +151,8 @@ struct Faux {
     /// Volumes neufs créés, et le numéro de celui qui échoue.
     neufs: AtomicUsize,
     neufs_rate: AtomicUsize,
+    /// Aucune suite de restauration ne commence.
+    retenue: AtomicBool,
     /// Pourquoi le service doit rester arrêté.
     bloque: Mutex<Option<String>>,
     /// Ce que fait le service quand il est relancé.
@@ -287,6 +291,21 @@ impl Hote for Arc<Faux> {
                 base_uid: 0,
             })
         })
+    }
+
+    fn ateliers<'a>(
+        &'a self,
+        _: &'a ServiceSpec,
+        volumes: Vec<super::hote::Atelier>,
+    ) -> BoxFuture<'a, Result<u32, Echec>> {
+        if self.retenue.load(SeqCst) {
+            return Box::pin(async { Err(Echec::new("R1728", "suite retenue")) });
+        }
+        for a in volumes {
+            assert!(a.volume.is_dir());
+            std::fs::create_dir_all(a.atelier).unwrap();
+        }
+        Box::pin(async { Ok(0) })
     }
 
     fn libre(&self) -> Result<u64, Echec> {

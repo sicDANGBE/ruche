@@ -1122,6 +1122,7 @@ fn sauvegarde(cx: &mut Cx<'_>, s: &Sec<'_>, volumes: &Volumes) -> Option<Sauvega
     let exclure = dossiers(cx, s, "exclure", volumes);
     let dossiers = dossiers(cx, s, "dossiers", volumes);
     let arret = cx.opt_bool(s, "arret").unwrap_or(false);
+    let demarrer_apres = demarrer_apres(cx, s, volumes, &dossiers, &exclure);
     // Un `stateless` ou un dossier nommé ont déjà leur propre message.
     let muette =
         dossiers.is_empty() && exclure.is_empty() && !cx.errors.iter().any(|e| e.code == "R1701");
@@ -1141,6 +1142,7 @@ fn sauvegarde(cx: &mut Cx<'_>, s: &Sec<'_>, volumes: &Volumes) -> Option<Sauvega
             ("dossiers", s.t.contains_key("dossiers")),
             ("exclure", s.t.contains_key("exclure")),
             ("arret", arret),
+            ("demarrer_apres", s.t.contains_key("demarrer_apres")),
         ];
         for (cle, _) in en_trop.into_iter().filter(|(_, ecrit)| *ecrit) {
             let span = Cx::item_span(s, cle);
@@ -1159,6 +1161,7 @@ fn sauvegarde(cx: &mut Cx<'_>, s: &Sec<'_>, volumes: &Volumes) -> Option<Sauvega
         exclure,
         arret,
         quand,
+        demarrer_apres,
     };
     let dehors = regle.hors_copie(gardes(volumes));
     if !dehors.is_empty() {
@@ -1222,11 +1225,59 @@ fn disques(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Vec<Name>> {
     Some(out)
 }
 
+/// `demarrer_apres = "data/config"`, ou une liste : ces dossiers doivent être copiés.
+fn demarrer_apres(
+    cx: &mut Cx<'_>,
+    s: &Sec<'_>,
+    volumes: &Volumes,
+    copies: &[String],
+    exclus: &[String],
+) -> Vec<String> {
+    const CLE: &str = "demarrer_apres";
+    let seul = s.t.get(CLE).and_then(|i| i.as_str());
+    let liste = match seul {
+        Some(d) => vec![d.to_owned()],
+        None => cx.str_list(s, CLE).unwrap_or_default(),
+    };
+    // Avec `export`, un seul message suffit.
+    if s.t.contains_key("export") {
+        return liste;
+    }
+    let bons = verifier_dossiers(cx, s, CLE, volumes, &liste);
+    for d in liste.iter().filter(|_| bons) {
+        let dans = |l: &[String]| l.iter().any(|x| est_dans(d, x));
+        let pourquoi = if dans(exclus) {
+            "`exclure` le laisse hors des copies"
+        } else if !copies.is_empty() && !dans(copies) {
+            "`dossiers` ne le copie pas"
+        } else {
+            continue;
+        };
+        let msg = format!("`{d}` dans `{CLE}` ne reviendrait jamais : {pourquoi}");
+        cx.err("R1702", msg, Cx::item_span(s, CLE)).help =
+            Some("nommez un dossier copié, ou retirez `demarrer_apres`".into());
+    }
+    liste
+}
+
 /// Liste de `volume/chemin`, chacun dans un volume gardé.
 fn dossiers(cx: &mut Cx<'_>, s: &Sec<'_>, cle: &str, volumes: &Volumes) -> Vec<String> {
     let liste = cx.str_list(s, cle).unwrap_or_default();
+    verifier_dossiers(cx, s, cle, volumes, &liste);
+    liste
+}
+
+/// Faux si l'un de ces dossiers n'est pas `volume/chemin`, dans un volume gardé.
+fn verifier_dossiers(
+    cx: &mut Cx<'_>,
+    s: &Sec<'_>,
+    cle: &str,
+    volumes: &Volumes,
+    liste: &[String],
+) -> bool {
+    let mut bons = true;
     let gardes: Vec<&str> = gardes(volumes).collect();
-    for d in &liste {
+    for d in liste {
         let volume = d.split('/').next().unwrap_or_default();
         let ephemere = volumes.get(volume) == Some(&true);
         let msg = if ephemere {
@@ -1238,6 +1289,7 @@ fn dossiers(cx: &mut Cx<'_>, s: &Sec<'_>, cle: &str, volumes: &Volumes) -> Vec<S
         } else {
             continue;
         };
+        bons = false;
         let span = Cx::item_span(s, cle);
         cx.err("R1702", msg, span).help = Some(match gardes.first() {
             Some(v) => format!(
@@ -1247,7 +1299,7 @@ fn dossiers(cx: &mut Cx<'_>, s: &Sec<'_>, cle: &str, volumes: &Volumes) -> Vec<S
             None => "ce service n'a aucun volume à garder : ajoutez `[volumes.data]`".into(),
         });
     }
-    liste
+    bons
 }
 
 /// Nom de fichier ou de dossier dans un chemin.

@@ -496,7 +496,8 @@ pub(crate) const SERVICE: &[Field] = &[
     .notes(&[
         "Seul un administrateur de la plateforme ajoute, change ou retire cette section. Les autres renvoient le service avec la section telle quelle.",
         "Sans `export`, il faut au moins un volume gardé. Sans `export` ni `dossiers`, tous les volumes gardés sont copiés, pendant que le service tourne. Une base de données demande `export`, ou `arret = true` : ses fichiers copiés en marche sont inutilisables.",
-        "`export` ne va ni avec `dossiers`, ni avec `exclure`, ni avec `arret = true`.",
+        "`export` ne va ni avec `dossiers`, ni avec `exclure`, ni avec `arret = true`, ni avec `demarrer_apres`.",
+        "`demarrer_apres` est pour une application qui supporte des fichiers absents, comme des vidéos ; jamais pour une base de données. Ses dossiers doivent être copiés : dans `dossiers` s'il est écrit, et hors d'`exclure`. [Ce qui se passe pendant ce temps](guide-sauvegarde.md#repartir-avant-la-fin).",
     ]),
     section(
         "containers",
@@ -810,6 +811,13 @@ pub(crate) const SERVICE_SAUVEGARDE: &[Field] = &[
         Or("false"),
         "true",
         "arrête le service pendant la copie, puis le relance",
+    ),
+    field(
+        "demarrer_apres",
+        Type::TextList,
+        Optional,
+        "[\"data/config\"]",
+        "dossiers qui suffisent au service pour repartir, écrits de même : `ruche restaurer` le relance dès qu'ils sont là, et le reste arrive ensuite. Un seul s'écrit aussi sans crochets",
     ),
     HEURE,
     FUSEAU,

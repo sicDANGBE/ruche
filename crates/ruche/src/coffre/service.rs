@@ -92,6 +92,8 @@ pub struct Delais {
     pub menage_apres: Duration,
     /// Visite d'une autre machine où plus un octet ne passe. Elle revient quand elle veut.
     pub oisive: Duration,
+    /// Attente avant de reprendre la suite d'une restauration ; elle double à chaque échec.
+    pub suite: Duration,
     /// Passé ce temps, un ménage ne récrit plus rien ; au triple, il s'arrête.
     pub menage_temps: Duration,
 }
@@ -113,6 +115,7 @@ impl Default for Delais {
             menage_apres: Duration::from_secs(30),
             menage_temps: Duration::from_secs(30 * 60),
             oisive: Duration::from_secs(30 * 60),
+            suite: Duration::from_secs(30),
         }
     }
 }
@@ -248,6 +251,8 @@ pub struct Coffre {
     pub(super) reprises: super::restaurer::EnCours,
     /// Volumes échangés et gardés.
     pub(super) notes: super::reprise::Notes,
+    /// Ce qui arrive encore dans des volumes restaurés.
+    pub(super) restes: super::reste::Restes,
     /// Passages, et ceux à venir.
     pub(super) horaires: super::horaire::Horaires,
     /// Ménage des vieilles copies.
@@ -296,6 +301,7 @@ impl Coffre {
             arret: watch::Sender::new(false),
             en_cours: tokio::sync::RwLock::default(),
             reprises: super::restaurer::EnCours::default(),
+            restes: super::reste::Restes::default(),
             horaires: super::horaire::Horaires::default(),
             route: OnceLock::new(),
             visites: super::recevoir::Visites::default(),
@@ -1523,6 +1529,8 @@ impl Lanceur {
             // L'un après l'autre : le même.
             Usage::Copier | Usage::Menage => m.disque.nom.clone(),
             Usage::Lire | Usage::Rendre => format!("lecture.{}", m.disque.nom),
+            // Des heures peut-être : à part, pour ne gêner aucune autre lecture.
+            Usage::Suivre => format!("suite.{}", m.disque.nom),
             Usage::Chercher(de) => format!("cherche.{}.{de}", m.disque.nom),
             // Une question à la fois.
             Usage::Sonder | Usage::Voir | Usage::Marquer(_) => {

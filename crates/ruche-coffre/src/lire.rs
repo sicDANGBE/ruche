@@ -19,6 +19,11 @@ use crate::instantane::MAX_CHEMINS;
 use crate::lecteur::Lecteur;
 use crate::{CoffreError, Depot, Empreinte, Instantane, MAX_ARBRE, NonCopie, Sorte};
 
+mod suite;
+
+pub use suite::{Debut, Progres};
+use suite::{Partage, Refus};
+
 /// Dossiers l'un dans l'autre, au plus : chacun garde un fichier ouvert. Nos
 /// copies en ont 256, plus ceux qui mènent à un dossier demandé.
 const PROFONDEUR: usize = 512;
@@ -111,6 +116,8 @@ impl Depot {
             liens: Liens::default(),
             attente: 0,
             faits: BTreeMap::new(),
+            partage: None,
+            refus: None,
         };
         let mut chemin = etapes.join("/").into_bytes();
         if noeud.genre == Genre::Dossier {
@@ -494,6 +501,11 @@ struct Restauration<'a> {
     /// Dossiers demandés déjà rendus, avant leur parent. Vrai une fois revus
     /// dans celui-ci : au suivant du même nom, c'est un doublon.
     faits: BTreeMap<Vec<u8>, bool>,
+    /// Ne rendre qu'une partie des fichiers, le reste viendra après.
+    partage: Option<Partage<'a>>,
+    /// Pour qui sait attendre : un support qui ne répond pas arrête tout, au
+    /// lieu de faire manquer un fichier.
+    refus: Option<Refus>,
 }
 
 impl Restauration<'_> {
@@ -621,12 +633,14 @@ impl Restauration<'_> {
             return self.avance.passer(noeud);
         };
         ajouter(chemin, &nom);
+        let differe = !self.faits.contains_key(chemin) && self.differe(noeud, chemin);
         match self.faits.get_mut(chemin) {
             Some(revu) if !*revu => *revu = true,
             Some(_) => {
                 self.manquer(chemin, DEJA_LA);
                 self.avance.passer(noeud)?;
             }
+            None if differe => self.avance.dire(0)?,
             None => {
                 self.lecteur.tenir();
                 let fait = match noeud.genre {
@@ -678,6 +692,9 @@ impl Restauration<'_> {
         // D'abord ce qu'il contient : illisible, le dossier n'est pas créé.
         let lecture = self.lecteur.arbre(noeud.subtree)?;
         let fd = cible::dossier(parent, nom).map_err(echec(chemin))?;
+        if let Some(partage) = &mut self.partage {
+            partage.cree(&fd);
+        }
         self.contenu(&fd, lecture, chemin, niveau + 1)?;
         // En dernier : y créer un fichier change sa date, et ses listes
         // d'accès par défaut iraient à ce qu'on y crée.
@@ -727,6 +744,9 @@ impl Restauration<'_> {
         if let (Some(lien), None) = (lien, &separe) {
             let relatif = &chemin[self.prefixe..];
             let relatif = relatif.strip_prefix(b"/").unwrap_or(relatif);
+            if let Some(partage) = &self.partage {
+                partage.retenir(&self.racine, relatif, &lien);
+            }
             if !self.liens.noter(lien, relatif, remarque.as_deref()) {
                 separe = Some("rendu, mais à part de ses autres noms : ils sont trop".into());
             }
@@ -772,7 +792,10 @@ impl Restauration<'_> {
         let mut place = 0;
         for id in contenu {
             self.lecteur.tenir();
-            let octets = self.lecteur.morceau(id)?;
+            let octets = match self.lecteur.morceau(id) {
+                Ok(octets) => octets,
+                Err(e) => return Err(Refus::juger(&mut self.refus, id, e)),
+            };
             let fin = place + octets.len() as u64;
             if fin > noeud.size {
                 return Err(Echec::Ici(TAILLE_FAUSSE.into()));
