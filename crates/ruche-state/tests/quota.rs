@@ -110,6 +110,7 @@ fn only_what_is_inside_counts() {
     ]);
     let attendu = Compte {
         memoire: 2 * GI,
+        disque: 0,
         projets: 2,
         ports: 0,
     };
@@ -325,4 +326,132 @@ fn orders_kept_on_this_machine_count_for_a_start() {
     s.essayer(web);
     ici(&mut s, &[Command::stop(&ns("b"), &nom("web"), "x")]);
     assert_eq!(relance(&s, "api"), 0);
+}
+
+fn volume(ns: &str, nom: &str, volume: &str, taille: &str) -> Object {
+    let queue = format!("[volumes.{volume}]\npath = \"/d\"\nsize = \"{taille}\"\n");
+    let tete = "image = { ref = \"IMAGE\" }\nresources = { cpu = \"1\", memory = \"64Mi\" }\nprobe = { tcp = true, port = 80 }\n";
+    objet(
+        "service",
+        ns,
+        nom,
+        &format!("{}{queue}", tete.replace("IMAGE", &image(0))),
+    )
+}
+
+/// Les restes suivent le disque : ceux d'une machine partie s'en vont, et un
+/// numéro d'avant ne désigne jamais une autre machine.
+#[test]
+fn leftovers_follow_the_disk() {
+    use ruche_state::restes::{Reste, laisses, mesurer, noter, ranger, restes};
+    use std::collections::{BTreeMap, BTreeSet};
+    let avant = etat(&[equipe("b", ""), volume("b", "base", "data", "5Gi")]);
+    let mut s = avant.copie();
+    s.essayer(Command::Delete(volume("b", "base", "data", "5Gi").key()));
+    let (v, r) = laisses(&avant, &s).remove(0);
+    let la = BTreeSet::from([v.clone()]);
+    let vide = BTreeSet::new();
+    let sur = |m: u64| {
+        let r = Reste {
+            machine: Some(m),
+            ..r.clone()
+        };
+        noter(&v, &r)
+    };
+
+    // Seule de nouveau : le reste noté sous le numéro 2 revient à elle.
+    s.essayer(Command::PutBlobs(vec![sur(2)]));
+    assert_eq!(restes(&s, None).len(), 1);
+    let mut absente = s.copie();
+    absente.essayer(Command::PutBlobs(ranger(&s, None, &vide)));
+    assert!(restes(&absente, None).is_empty());
+    s.essayer(Command::PutBlobs(ranger(&s, None, &la)));
+    assert_eq!(compter(&s, &ns("b")).disque, 5 * GI);
+    assert!(ranger(&s, None, &la).is_empty());
+    let cle = ruche_lien::ClePublique::depuis([7; 32]);
+    let registre = ruche_state::Registre::nouveau("un".parse().unwrap(), cle, vec![]);
+    s.essayer(registre.ecriture());
+    assert_eq!(restes(&s, None)[0].1.machine, Some(1));
+    s.essayer(Command::PutBlobs(vec![sur(9)]));
+    assert_eq!(ranger(&s, Some(1), &la).len(), 1, "la machine 9 est partie");
+
+    // Plus gros que sa taille déclarée : c'est ce qu'il occupe qui compte.
+    let mesure = |n: u64| BTreeMap::from([(v.clone(), n)]);
+    assert!(mesurer(&s, Some(1), &mesure(GI), false).is_empty());
+    // Un témoin n'est pas cru pour ce que l'état sait, ni pour un inconnu.
+    assert!(mesurer(&s, Some(1), &mesure(7 * GI), true).is_empty());
+    let plus = mesurer(&s, Some(1), &mesure(7 * GI), false);
+    s.essayer(Command::PutBlobs(plus));
+    assert_eq!(compter(&s, &ns("b")).disque, 7 * GI);
+    assert_eq!(restes(&s, None)[0].1.depuis, r.depuis);
+    s.essayer(Command::PutBlobs(ranger(&s, Some(1), &vide)));
+    assert!(mesurer(&s, Some(1), &mesure(GI), true).is_empty());
+
+    // Un service dont la machine est partie ne laisse rien à compter.
+    let mut perdu = avant.copie();
+    let Object::Service(mut base) = volume("b", "base", "data", "5Gi") else {
+        unreachable!()
+    };
+    base.node = Some("partie".parse().unwrap());
+    perdu.essayer(registre.ecriture());
+    perdu.essayer(Command::Put(Box::new(Object::Service(base))));
+    let mut apres = perdu.copie();
+    apres.essayer(Command::Delete(volume("b", "base", "data", "5Gi").key()));
+    assert!(laisses(&perdu, &apres).is_empty());
+}
+
+/// Une machine seule, puis le cluster qu'elle crée : ses restes sont les siens,
+/// et ceux d'une machine sortie ne comptent plus.
+#[test]
+fn leftovers_belong_to_a_machine() {
+    use ruche_state::restes::{Reste, inconnus, laisses, noter, restes};
+    let avant = etat(&[equipe("b", ""), volume("b", "base", "data", "5Gi")]);
+    let mut s = avant.copie();
+    s.essayer(Command::Delete(volume("b", "base", "data", "5Gi").key()));
+    let vus = laisses(&avant, &s);
+    assert_eq!(
+        (vus.len(), vus[0].1.taille, vus[0].1.machine),
+        (1, 5 * GI, None)
+    );
+    let (v, r) = vus[0].clone();
+    let vus = [v.clone()];
+    assert_eq!(inconnus(&s, None, &vus), vus);
+    s.essayer(Command::PutBlobs(vec![noter(&v, &r)]));
+    assert!(inconnus(&s, None, std::slice::from_ref(&v)).is_empty());
+    assert_eq!(compter(&s, &ns("b")).disque, 5 * GI);
+
+    let cle = ruche_lien::ClePublique::depuis([7; 32]);
+    let registre = ruche_state::Registre::nouveau("un".parse().unwrap(), cle, vec![]);
+    s.essayer(registre.ecriture());
+    assert_eq!(restes(&s, None)[0].1.machine, Some(1));
+    // Le même, renoté depuis le cluster, ne compte pas deux fois.
+    let ici = Reste {
+        machine: Some(1),
+        ..r.clone()
+    };
+    let ailleurs = Reste {
+        machine: Some(9),
+        ..r
+    };
+    s.essayer(Command::PutBlobs(vec![
+        noter(&v, &ici),
+        noter(&v, &ailleurs),
+    ]));
+    assert_eq!(compter(&s, &ns("b")).disque, 5 * GI);
+    // Pas encore mesuré : à remesurer.
+    let nu = Reste { taille: 0, ..ici };
+    s.essayer(Command::PutBlobs(vec![noter(&v, &nu)]));
+    assert_eq!(inconnus(&s, Some(1), std::slice::from_ref(&v)), [v]);
+}
+
+#[test]
+fn side_containers_do_not_count_a_volume_twice() {
+    let ajoute = "[containers.copie]\nimage = \"IMAGE\"\ncpu = \"1\"\nmemory = \"64Mi\"\nvolumes = { data = \"/d\" }\n";
+    let suite = format!(
+        "image = {{ ref = \"{0}\" }}\nresources = {{ cpu = \"1\", memory = \"64Mi\" }}\nprobe = {{ tcp = true, port = 80 }}\n[volumes.data]\npath = \"/d\"\nsize = \"5Gi\"\n{1}",
+        image(0),
+        ajoute.replace("IMAGE", &image(0))
+    );
+    let s = etat(&[equipe("b", ""), objet("service", "b", "base", &suite)]);
+    assert_eq!(compter(&s, &ns("b")).disque, 5 * GI);
 }

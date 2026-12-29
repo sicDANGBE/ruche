@@ -16,6 +16,8 @@ use crate::Store;
 pub struct Compte {
     /// Octets de mémoire, services arrêtés exclus.
     pub memoire: u64,
+    /// Octets des volumes : taille déclarée, et ceux qu'un service a laissés.
+    pub disque: u64,
     /// Projets déclarés, ou qui ont un service ou une tâche.
     pub projets: u32,
     /// Portes `tls`, une par port dédié.
@@ -27,6 +29,8 @@ pub struct Compte {
 pub enum Ressource {
     /// Mémoire déclarée.
     Memoire,
+    /// Volumes déclarés et laissés.
+    Disque,
     /// Nombre de projets.
     Projets,
     /// Ports dédiés aux portes `tls` (`ports_tcp`).
@@ -57,6 +61,10 @@ pub fn memoire(s: &ServiceSpec) -> u64 {
 pub fn compter(s: &Store, ns: &NamespacePath) -> Compte {
     let marche = |p: &&ServiceSpec| !s.arrete_partout(&p.namespace, &p.name);
     let memoire = s.programmes(Some(ns)).filter(marche).map(memoire);
+    let declares = s.programmes(Some(ns)).flat_map(|p| p.volumes.values());
+    let declares = declares.map(|v| v.size.map_or(0, |m| m.0));
+    let laisses = crate::restes::restes(s, Some(ns)).into_iter();
+    let disque = declares.chain(laisses.map(|(_, r)| r.taille));
     let objets = |kind| s.list(kind, Some(ns)).into_iter().map(|v| &v.value);
     // Un projet non déclaré où tourne quelque chose prend un réseau comme un autre.
     let declares = objets(Kind::Namespace).filter_map(|o| match o {
@@ -71,6 +79,7 @@ pub fn compter(s: &Store, ns: &NamespacePath) -> Compte {
     let ports = portes_tls(s, Some(ns)).count();
     Compte {
         memoire: memoire.fold(0, u64::saturating_add),
+        disque: disque.fold(0, u64::saturating_add),
         projets: u32::try_from(projets.len()).unwrap_or(u32::MAX),
         ports: u32::try_from(ports).unwrap_or(u32::MAX),
     }
@@ -79,10 +88,11 @@ pub fn compter(s: &Store, ns: &NamespacePath) -> Compte {
 /// Chaque ressource limitée par ce quota : accordé, promis.
 pub fn limites(q: &Quota, c: &Compte) -> Vec<(Ressource, u64, u64)> {
     let memoire = q.memory.map(|m| (Ressource::Memoire, m.0, c.memoire));
+    let disque = q.disque.map(|m| (Ressource::Disque, m.0, c.disque));
     let projets = q
         .projets
         .map(|n| (Ressource::Projets, n.into(), c.projets.into()));
-    memoire.into_iter().chain(projets).collect()
+    memoire.into_iter().chain(disque).chain(projets).collect()
 }
 
 /// Namespaces qui ont un quota.
@@ -171,6 +181,12 @@ pub fn ports_permis(s: &Store, ns: &NamespacePath) -> Vec<(NamespacePath, usize)
         permis.push((ns.clone(), 0));
     }
     permis
+}
+
+/// Vrai si ce namespace ou son équipe a un quota de disque.
+pub fn disque_limite(s: &Store, ns: &NamespacePath) -> bool {
+    let quotas = s.chain(ns).into_iter().filter_map(|n| n.quota);
+    quotas.into_iter().any(|q| q.disque.is_some())
 }
 
 /// Ce namespace ou son équipe a-t-il un quota ?

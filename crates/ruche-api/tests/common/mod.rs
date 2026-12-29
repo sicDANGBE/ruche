@@ -392,6 +392,14 @@ pub struct FakeOperator {
     pub loads: Arc<std::sync::Mutex<Vec<Load>>>,
     /// Mémoire de la machine ; 0 : inconnue.
     pub memory: AtomicU64,
+    /// Taille du disque des volumes ; 0 : inconnue.
+    pub disque: AtomicU64,
+    /// Volumes effacés.
+    pub effaces: std::sync::Mutex<Vec<String>>,
+    /// Refus du prochain effacement.
+    pub refus: std::sync::Mutex<Option<&'static str>>,
+    /// Place prise par chaque volume.
+    pub places: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -430,6 +438,30 @@ impl Operator for FakeOperator {
 
     fn memory(&self) -> Option<u64> {
         Some(self.memory.load(SeqCst)).filter(|m| *m > 0)
+    }
+
+    fn disque(&self) -> Option<u64> {
+        Some(self.disque.load(SeqCst)).filter(|m| *m > 0)
+    }
+
+    fn places(&self) -> std::collections::BTreeMap<String, u64> {
+        self.places.lock().unwrap().clone()
+    }
+
+    fn effacer<'a>(
+        &'a self,
+        v: &'a ruche_state::VolumeKey,
+    ) -> futures::future::BoxFuture<'a, Result<(), ruche_api::NoeudError>> {
+        Box::pin(async {
+            if let Some(code) = self.refus.lock().unwrap().take() {
+                return Err(ruche_api::NoeudError::new(code, "refus", "aide"));
+            }
+            self.effaces
+                .lock()
+                .unwrap()
+                .push(ruche_state::restes::nom(v));
+            Ok(())
+        })
     }
 
     fn ready(&self, _: &NamespacePath, _: &Name) -> Vec<String> {

@@ -322,7 +322,7 @@ Ruche crée le volume, puis :
 
 ```sh
 ruche apply -f mon-projet/4-services/app.toml
-ruche delete service app -n maison/site            # le volume reste
+ruche delete service app -n maison/site            # le volume reste (voir `ruche volume`)
 V=/var/lib/ruche/volumes/maison_site_app/data
 cp -r /sauvegarde/app/. "$V"/
 chown -R --reference="$V" "$V"

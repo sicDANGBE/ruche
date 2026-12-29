@@ -290,7 +290,7 @@ impl Hote for Machine {
                     let d = volume::ensure_volume(parent, essai, &n, &id, plage);
                     let d = d.map_err(|e| e.to_string())?;
                     if quotas {
-                        quota::prepare(&d, taille).map_err(|e| e.to_string())?;
+                        quota::prepare_remise(&d, taille).map_err(|e| e.to_string())?;
                     }
                     dossiers.push((n, d));
                 }

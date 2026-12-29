@@ -102,6 +102,7 @@ Enveloppe de l'équipe et de tous ses projets. Au-delà, un envoi est refusé ; 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
 | `memory` | taille | aucun | total de la mémoire déclarée, avec les copies, les conteneurs ajoutés et les tâches. Un service arrêté ne compte pas. |
+| `disque` | taille | aucun | total des volumes : leur `size`, qui devient obligatoire, et ceux qu'un service supprimé a laissés. Un service arrêté compte. |
 | `projets` | entier | aucun | nombre de projets de l'équipe, de 1 à 255. Dans une équipe seulement. |
 
 ## `service`
@@ -263,7 +264,7 @@ Un volume appartient à son service, il ne se partage pas. Il est chiffré et re
 
 Au-delà de `size`, l'écriture échoue dans l'application (« Disk quota exceeded »), et les autres services gardent leur place. Donnez de la marge à une base de données : PostgreSQL s'arrête quand il ne peut plus écrire. `ruche status` prévient dès 90 %.
 
-Changer `size` relance l'instance. `size` compte les octets, pas le nombre de fichiers.
+Changer `size` relance l'instance. `size` limite aussi le nombre de fichiers et de dossiers : un par tranche de 16 Kio, 1024 au moins.
 
 Un volume qui dépasse déjà la taille demandée reste **sans plafond**, pour ne pas bloquer l'application. `ruche status` le signale : augmentez `size`, ou libérez de la place puis lancez `ruche restart`.
 

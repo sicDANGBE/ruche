@@ -340,7 +340,7 @@ async fn warns_from_90_percent() {
     poser(&c, &[service("web", "900Mi")]).await;
     let (_, v) = lire(&c, "/v1/status").await;
     let mi = |n: u64| n << 20;
-    let attendu = json!([{ "namespace": "b", "promis": mi(900), "accorde": mi(1000) }]);
+    let attendu = json!([{ "namespace": "b", "ressource": "mémoire", "promis": mi(900), "accorde": mi(1000) }]);
     assert_eq!(v["quotas"], attendu);
     // L'équipe pleine arrête aussi les membres de ses projets.
     let membre = ApiClient::new(&env.as_identity(member("b/site")).await);
@@ -449,4 +449,297 @@ async fn a_stop_never_waits_for_another_order() {
     feu.notify_one();
     assert_eq!(arret.expect("l'arrêt attend").0, 200);
     assert_eq!(relance.await.unwrap(), 200);
+}
+
+fn avec_volume(nom: &str, volume: &str, taille: Option<&str>) -> String {
+    let size = taille.map_or(String::new(), |t| format!("size = \"{t}\"\n"));
+    let s = service_toml("b/site", nom);
+    format!("{s}[volumes.{volume}]\npath = \"/d\"\n{size}")
+}
+
+async fn supprimer(c: &ApiClient, nom: &str) {
+    let (s, v) = call(
+        c,
+        "DELETE",
+        &format!("/v1/objects/service/b/site/{nom}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+}
+
+async fn disque(c: &ApiClient) -> u64 {
+    let (_, v) = lire(c, "/v1/quota/b").await;
+    v["equipes"][0]["disque"]["promis"].as_u64().unwrap() >> 30
+}
+
+#[tokio::test]
+async fn deleting_a_service_keeps_counting_its_volume() {
+    // Compté même sans quota : la limite peut venir plus tard.
+    let (_env, c) = avec("memory = \"8Gi\"").await;
+    poser(&c, &[avec_volume("base", "data", Some("5Gi"))]).await;
+    supprimer(&c, "base").await;
+    assert_eq!(disque(&c).await, 5);
+    poser(&c, &[equipe("disque = \"8Gi\"")]).await;
+    let (s, v) = apply(&c, "x.toml", &avec_volume("autre", "data", Some("4Gi"))).await;
+    let (code, texte) = refus(&v);
+    assert_eq!((s, code.as_str()), (422, "R0834"), "{v}");
+    assert!(
+        texte.contains("8 Gio accordés, 5 Gio déjà promis, 4 Gio de plus"),
+        "{texte}"
+    );
+    // Revenu, il ne compte pas deux fois.
+    poser(&c, &[avec_volume("base", "data", Some("6Gi"))]).await;
+    assert_eq!(disque(&c).await, 6);
+}
+
+#[tokio::test]
+async fn renaming_a_volume_leaves_the_old_one() {
+    for limite in ["memory = \"8Gi\"", "disque = \"20Gi\""] {
+        let (_env, c) = avec(limite).await;
+        poser(&c, &[avec_volume("base", "un", Some("5Gi"))]).await;
+        poser(&c, &[avec_volume("base", "deux", Some("5Gi"))]).await;
+        assert_eq!(disque(&c).await, 10, "{limite}");
+    }
+    // Sans aucun quota, c'est noté aussi.
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let espaces = [namespace("plateforme", "b", ""), namespace("b", "site", "")];
+    poser(&c, &espaces).await;
+    poser(&c, &[avec_volume("base", "un", Some("5Gi"))]).await;
+    poser(&c, &[avec_volume("base", "deux", Some("5Gi"))]).await;
+    assert_eq!(disque(&c).await, 10);
+}
+
+#[tokio::test]
+async fn create_and_delete_in_a_loop_hits_the_quota() {
+    let (_env, c) = avec("disque = \"3Gi\"").await;
+    for n in 0..3 {
+        poser(&c, &[avec_volume(&format!("s{n}"), "data", Some("1Gi"))]).await;
+        supprimer(&c, &format!("s{n}")).await;
+    }
+    let (s, v) = apply(&c, "x.toml", &avec_volume("s3", "data", Some("1Gi"))).await;
+    assert_eq!((s, refus(&v).0.as_str()), (422, "R0834"), "{v}");
+}
+
+#[tokio::test]
+async fn a_removed_set_leaves_its_volumes() {
+    let (_env, c) = avec("disque = \"8Gi\"").await;
+    let (base, autre) = (
+        avec_volume("base", "data", Some("5Gi")),
+        avec_volume("autre", "data", Some("4Gi")),
+    );
+    let (s, v) = dossier(&c, std::slice::from_ref(&base), &[]).await;
+    assert_eq!(s, 200, "{v}");
+    // Remplacer l'un par l'autre ne libère rien : les données restent.
+    let (s, v) = dossier(&c, &[autre], &["retirer"]).await;
+    assert_eq!((s, refus(&v).0.as_str()), (422, "R0834"), "{v}");
+    let (s, v) = dossier(&c, &[service("web", "64Mi")], &["retirer"]).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(disque(&c).await, 5);
+}
+
+#[tokio::test]
+async fn size_is_required_under_a_disk_quota() {
+    let (_env, c) = avec("disque = \"8Gi\"").await;
+    let nu = avec_volume("base", "data", None);
+    let (s, v) = apply(&c, "x.toml", &nu).await;
+    let (code, texte) = refus(&v);
+    assert_eq!((s, code.as_str()), (422, "R0835"), "{v}");
+    assert!(
+        texte.contains("size = ") && texte.contains("[volumes.data]"),
+        "{texte}"
+    );
+    let (s, v) = dossier(&c, &[nu], &[]).await;
+    assert_eq!((s, refus(&v).0.as_str()), (422, "R0835"), "{v}");
+}
+
+#[tokio::test]
+async fn existing_volume_without_size_keeps_running_and_is_shown() {
+    let (env, c) = avec("memory = \"8Gi\"").await;
+    let nu = avec_volume("base", "data", None);
+    poser(&c, &[nu.clone(), equipe("disque = \"8Gi\"")]).await;
+    let (_, v) = lire(&c, "/v1/quota").await;
+    assert_eq!(v["equipes"][0]["non_comptes"], json!(["b/site/base/data"]));
+    let ailleurs = ApiClient::new(&env.as_identity(member("b/autre")).await);
+    poser(&c, &[namespace("b", "autre", "")]).await;
+    let (_, v) = lire(&ailleurs, "/v1/quota").await;
+    assert_eq!(v["equipes"][0]["non_comptes"], json!([]));
+    // Le même fichier, renvoyé tel quel, passe ; changé, il lui faut `size`.
+    poser(&c, std::slice::from_ref(&nu)).await;
+    let (s, v) = apply(&c, "x.toml", &nu.replace("64Mi", "65Mi")).await;
+    assert_eq!((s, refus(&v).0.as_str()), (422, "R0835"), "{v}");
+}
+
+#[tokio::test]
+async fn growing_a_volume_over_quota_is_refused() {
+    let (_env, c) = avec("disque = \"8Gi\"").await;
+    let base = |t: &str| avec_volume("base", "data", Some(t));
+    poser(&c, &[base("8Gi")]).await;
+    let (s, v) = apply(&c, "x.toml", &base("9Gi")).await;
+    assert_eq!((s, refus(&v).0.as_str()), (422, "R0834"), "{v}");
+    // Le quota baisse : réduire passe toujours, même au-dessus.
+    poser(&c, &[equipe("disque = \"4Gi\""), base("6Gi")]).await;
+    // Arrêté, il garde son disque.
+    let (s, _) = call(&c, "POST", "/v1/stop/b/site/base", json!({})).await;
+    assert_eq!(s, 200);
+    assert_eq!(disque(&c).await, 6);
+}
+
+#[tokio::test]
+async fn quotas_above_the_disk_warn_the_admin() {
+    let (env, c) = avec("memory = \"6Gi\"").await;
+    env.operator
+        .disque
+        .store(100 << 30, std::sync::atomic::Ordering::SeqCst);
+    let (_, v) = apply(&c, "x.toml", &equipe("disque = \"100Gi\"")).await;
+    assert_eq!(v["avertissements"], json!([]));
+    let (_, v) = apply(&c, "x.toml", &equipe("disque = \"101Gi\"")).await;
+    let a = v["avertissements"].to_string();
+    assert!(
+        a.contains("W0835") && a.contains("101 Gio, pour 100 Gio de disque"),
+        "{a}"
+    );
+    // Celui d'un projet reste sous celui de son équipe.
+    let projet = namespace("b", "site", "[quota]\ndisque = \"102Gi\"\n");
+    let (_, v) = apply(&c, "x.toml", &projet).await;
+    let (code, texte) = refus(&v);
+    assert!(code == "R0836" && texte.contains("`disque`"), "{texte}");
+}
+
+/// Un volume laissé par `vieux`, et un service `base` qui garde le sien.
+async fn avec_un_reste() -> (Env, ApiClient) {
+    let (env, c) = avec("disque = \"10Gi\"").await;
+    let volumes = ["vieux", "base"].map(|s| avec_volume(s, "data", Some("5Gi")));
+    poser(&c, &volumes).await;
+    let (s, v) = call(
+        &c,
+        "DELETE",
+        "/v1/objects/service/b/site/vieux",
+        Value::Null,
+    )
+    .await;
+    assert_eq!((s, &v["volumes"]), (200, &json!(["data"])));
+    (env, c)
+}
+
+async fn effacer(c: &ApiClient, service: &str) -> (u16, Value) {
+    let chemin = format!("/v1/volumes/b/site/{service}/data");
+    call(c, "DELETE", &chemin, Value::Null).await
+}
+
+#[tokio::test]
+async fn a_leftover_is_listed_then_deleted() {
+    let (env, c) = avec_un_reste().await;
+    let (_, v) = lire(&c, "/v1/volumes/b").await;
+    let v = v["volumes"].as_array().unwrap();
+    assert_eq!(v.len(), 2);
+    assert!(
+        v[0]["service"] == "base" && v[0]["laisse"].is_null(),
+        "{v:?}"
+    );
+    assert!(
+        v[1]["service"] == "vieux" && v[1]["laisse"].is_u64(),
+        "{v:?}"
+    );
+    assert_eq!(v[1]["taille"], 5u64 << 30);
+    assert_eq!(disque(&c).await, 10);
+    let (s, v) = effacer(&c, "vieux").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(*env.operator.effaces.lock().unwrap(), ["b/site/vieux/data"]);
+    assert_eq!(disque(&c).await, 5);
+    let (s, v) = effacer(&c, "vieux").await;
+    assert_eq!((s, refus(&v).0.as_str()), (404, "R0839"));
+}
+
+#[tokio::test]
+async fn a_declared_volume_is_never_deleted() {
+    let (env, c) = avec_un_reste().await;
+    call(&c, "POST", "/v1/stop/b/site/base", json!({})).await;
+    let (s, v) = effacer(&c, "base").await;
+    assert_eq!((s, refus(&v).0.as_str()), (409, "R0837"), "{v}");
+    // Revenu, le service retrouve ses données.
+    poser(&c, &[avec_volume("vieux", "data", Some("5Gi"))]).await;
+    let (s, v) = effacer(&c, "vieux").await;
+    assert_eq!((s, refus(&v).0.as_str()), (409, "R0837"), "{v}");
+    assert!(env.operator.effaces.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_stranger_neither_sees_nor_deletes_them() {
+    let (env, c) = avec_un_reste().await;
+    let voisin = ApiClient::new(&env.as_identity(member("b/autre")).await);
+    let (_, v) = lire(&voisin, "/v1/volumes").await;
+    assert_eq!(v["volumes"], json!([]));
+    assert_eq!(effacer(&voisin, "vieux").await.0, 403);
+    assert!(env.operator.effaces.lock().unwrap().is_empty());
+    let mut membre = member("b/site");
+    membre.name = "uid:1001".into();
+    let membre = ApiClient::new(&env.as_identity(membre).await);
+    let (_, v) = lire(&membre, "/v1/volumes").await;
+    assert_eq!(v["volumes"].as_array().unwrap().len(), 2);
+    assert_eq!(effacer(&membre, "vieux").await.0, 200);
+    assert_eq!(disque(&c).await, 5);
+}
+
+#[tokio::test]
+async fn a_volume_being_deleted_is_not_taken_back() {
+    let (env, c) = avec_un_reste().await;
+    let vieux = avec_volume("vieux", "data", Some("5Gi"));
+    // Résultat inconnu : la même commande doit le confirmer.
+    *env.operator.refus.lock().unwrap() = Some("R0842");
+    let (s, v) = effacer(&c, "vieux").await;
+    assert_eq!((s, refus(&v).0.as_str()), (409, "R0842"), "{v}");
+    let (_, v) = lire(&c, "/v1/volumes").await;
+    assert_eq!(v["volumes"][1]["effacement"], true);
+    // Avec ou sans quota, seul ou dans un dossier.
+    for q in ["disque = \"10Gi\"", "projets = 3"] {
+        poser(&c, &[equipe(q)]).await;
+        let (s, v) = apply(&c, "x.toml", &vieux).await;
+        let (code, texte) = refus(&v);
+        assert_eq!((s, code.as_str()), (422, "R0841"), "{v}");
+        assert!(texte.contains("ruche volume delete vieux/data"), "{texte}");
+        let (s, v) = dossier(&c, std::slice::from_ref(&vieux), &[]).await;
+        assert_eq!((s, refus(&v).0.as_str()), (422, "R0841"), "{v}");
+    }
+    // Refusé pour de bon : le service peut revenir avec ses données.
+    *env.operator.refus.lock().unwrap() = Some("R0837");
+    assert_eq!(effacer(&c, "vieux").await.0, 409);
+    poser(&c, &[vieux]).await;
+    assert!(env.operator.effaces.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_size_below_what_is_used_is_refused() {
+    let (env, c) = avec("disque = \"8Gi\"").await;
+    let base = |t: &str| avec_volume("base", "data", Some(t));
+    poser(&c, &[base("8Gi")]).await;
+    let occupe = std::collections::BTreeMap::from([("b/site/base/data".to_owned(), 7u64 << 30)]);
+    *env.operator.places.lock().unwrap() = occupe;
+    let (s, v) = apply(&c, "x.toml", &base("1Mi")).await;
+    let (code, texte) = refus(&v);
+    assert_eq!((s, code.as_str()), (422, "R0843"), "{v}");
+    assert!(texte.contains("occupe déjà 7 Gio"), "{texte}");
+    let (s, v) = dossier(&c, &[base("1Mi")], &["prendre"]).await;
+    assert_eq!((s, refus(&v).0.as_str()), (422, "R0843"), "{v}");
+    poser(&c, &[base("7Gi")]).await;
+    // Ni en supprimant le service pour le refaire plus petit.
+    call(&c, "DELETE", "/v1/objects/service/b/site/base", Value::Null).await;
+    assert_eq!(apply(&c, "x.toml", &base("1Mi")).await.0, 422);
+}
+
+#[tokio::test]
+async fn a_namespace_keeps_its_name_while_data_remains() {
+    let (_env, c) = avec_un_reste().await;
+    call(&c, "DELETE", "/v1/objects/service/b/site/base", Value::Null).await;
+    let supprimer = || call(&c, "DELETE", "/v1/objects/namespace/b/site", Value::Null);
+    let (s, v) = supprimer().await;
+    let (code, texte) = refus(&v);
+    assert_eq!((s, code.as_str()), (409, "R0824"), "{v}");
+    assert!(texte.contains("volume/b/site/vieux/data"), "{texte}");
+    assert!(texte.contains("ruche volume delete"), "{texte}");
+    for s in ["base", "vieux"] {
+        assert_eq!(effacer(&c, s).await.0, 200);
+    }
+    assert_eq!(supprimer().await.0, 200);
 }
