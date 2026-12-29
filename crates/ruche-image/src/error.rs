@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use ruche_core::human;
+
 /// Erreur de tirage ou de magasin d'images.
 #[derive(Debug, thiserror::Error)]
 pub enum ImageError {
@@ -76,6 +78,20 @@ pub enum ImageError {
         /// Limite.
         limit: u64,
     },
+    /// L'image prendrait la place promise à des volumes.
+    #[error(
+        "pas assez de place pour l'image {image} : il lui faut au moins {}, et {} sont libres sans toucher à la place promise aux volumes",
+        human(*.besoin),
+        human(*.libre)
+    )]
+    NoRoom {
+        /// Image refusée.
+        image: String,
+        /// Ce qu'elle demande, au moins.
+        besoin: u64,
+        /// Ce qu'elle pouvait prendre.
+        libre: u64,
+    },
     /// Image durcie pour un autre namespace.
     #[error("{0} : cette image locale a été faite pour un autre namespace")]
     LocalForbidden(String),
@@ -104,6 +120,7 @@ impl ImageError {
             Self::Io { .. } => "R0307",
             Self::TooLarge { .. } => "R0308",
             Self::InvalidReference(_) => "R0309",
+            Self::NoRoom { .. } => "R0838",
             Self::LocalForbidden(_) => "R0830",
             Self::LocalMissing(_) => "R0831",
             Self::Sauvegarde(_) => "R0833",
@@ -125,6 +142,9 @@ impl ImageError {
             Self::Unsupported(_) => {
                 Some("reconstruisez l'image avec des couches tar+gzip (format OCI ou Docker v2)")
             }
+            Self::NoRoom { .. } => Some(
+                "prenez une image plus petite, effacez un volume laissé par un ancien service (`ruche volume`), ou agrandissez le disque de Ruche",
+            ),
             Self::LocalForbidden(_) => {
                 Some("lancez `ruche harden` sur l'image d'origine avec `-n` et ce namespace")
             }
@@ -134,6 +154,14 @@ impl ImageError {
             Self::Sauvegarde(_) => Some("essayez une copie plus ancienne, ou l'autre disque"),
             _ => None,
         }
+    }
+
+    /// Nomme l'image à qui la place manque.
+    pub(crate) fn pour(mut self, reference: &str) -> Self {
+        if let Self::NoRoom { image, .. } = &mut self {
+            *image = reference.to_owned();
+        }
+        self
     }
 
     pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {

@@ -23,6 +23,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::extract::{OPAQUE_XATTR, extract_layer};
 use crate::harden::HISTOIRE;
+use crate::place::{Borne, Place, Suivi};
 use crate::{ImageError, LayerFacts, digest_hex, sbom};
 
 /// Configuration d'exécution tirée de l'image.
@@ -265,6 +266,10 @@ pub struct ImageStore {
     dir: PathBuf,
     /// Opérations en cours, voir [`Busy`].
     busy: Arc<Mutex<usize>>,
+    borne: Borne,
+    /// Taille dépliée, au moins, des couches d'images refusées en cours de route :
+    /// elles ne sont plus téléchargées en vain.
+    besoins: Arc<Mutex<BTreeMap<String, u64>>>,
 }
 
 impl ImageStore {
@@ -286,7 +291,87 @@ impl ImageStore {
         Ok(Self {
             dir,
             busy: Arc::default(),
+            borne: Borne::default(),
+            besoins: Arc::default(),
         })
+    }
+
+    /// Ce que les images peuvent prendre, demandé avant et pendant leur
+    /// installation. Une image déjà en magasin sert toujours.
+    pub fn with_place(mut self, place: Place) -> Self {
+        self.borne = Borne(Some(place));
+        self
+    }
+
+    /// Refuse ce qui demande plus que ce qui reste ; rend ce reste.
+    pub(crate) fn loger(&self, besoin: u64) -> Result<u64, ImageError> {
+        let Some(libre) = self.borne.libre() else {
+            return Ok(u64::MAX);
+        };
+        match besoin < libre || besoin == 0 {
+            true => Ok(libre),
+            false => Err(ImageError::NoRoom {
+                image: String::new(),
+                besoin,
+                libre,
+            }),
+        }
+    }
+
+    /// Place qu'il faut, au plus fort, pour poser ces couches (empreinte et
+    /// taille de l'archive) l'une après l'autre. Une couche jamais dépliée ici
+    /// compte pour son archive.
+    pub(crate) fn besoin<'a>(&self, couches: impl Iterator<Item = (&'a str, u64)>) -> u64 {
+        let connus = lock(&self.besoins);
+        let (mut pose, mut pic, mut vues) = (0u64, 0u64, HashSet::new());
+        for (d, archive) in couches.filter(|(d, _)| vues.insert(*d)) {
+            let connu = connus.get(d).copied();
+            let ici = connu.map_or(archive, |n| archive.saturating_add(n));
+            pic = pic.max(pose.saturating_add(ici));
+            pose = pose.saturating_add(connu.unwrap_or(archive));
+        }
+        pic.max(pose)
+    }
+
+    pub(crate) fn borne(&self) -> &Borne {
+        &self.borne
+    }
+
+    /// Retire des couches posées pour une image refusée, et retient leur taille,
+    /// sauf si une autre s'en sert. Le nettoyage s'en charge si un autre tirage est en cours.
+    pub(crate) fn retirer(&self, couches: &[(&str, u64)]) {
+        let tailles = couches.iter().map(|(d, n)| ((*d).to_owned(), *n));
+        lock(&self.besoins).extend(tailles);
+        let busy = lock(&self.busy);
+        if *busy > 1 {
+            return;
+        }
+        let _one = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(records) = self.records() else {
+            return;
+        };
+        let servies: HashSet<&String> = records.iter().flat_map(|(_, r)| &r.layers).collect();
+        let mut ecartes = Vec::new();
+        let couches = couches.iter().map(|(d, _)| d);
+        for d in couches.filter(|d| !servies.contains(&d.to_string())) {
+            for p in [self.layer_path(d), self.facts_path(d)]
+                .into_iter()
+                .flatten()
+            {
+                let to = tempfile_in(&self.tmp_dir());
+                if fs::rename(&p, &to).is_ok() {
+                    ecartes.push(to);
+                }
+            }
+        }
+        drop(busy);
+        for p in ecartes {
+            // En échec, le dossier temporaire est vidé au prochain démarrage.
+            let _ = match p.is_dir() {
+                true => fs::remove_dir_all(&p),
+                false => fs::remove_file(&p),
+            };
+        }
     }
 
     pub(crate) fn busy(&self) -> Busy {
@@ -406,17 +491,21 @@ impl ImageStore {
         })
     }
 
-    /// Décompresse une couche à sa place et relève ses faits.
-    pub(crate) fn install_layer(&self, blob: &Path, digest: &str) -> Result<(), ImageError> {
+    /// Décompresse une couche à sa place et relève ses faits ; rend la
+    /// place prise, si elle est limitée.
+    pub(crate) fn install_layer(&self, blob: &Path, digest: &str) -> Result<u64, ImageError> {
         let absent = || ImageError::InvalidReference(digest.into());
         let final_dir = self.layer_path(digest).ok_or_else(absent)?;
         if final_dir.is_dir() {
-            return Ok(());
+            return Ok(0);
         }
+        let suivi = Suivi::new(&self.borne);
+        let limite = self.borne.libre();
         let work = tempfile_in(&self.tmp_dir());
         let result = fs::create_dir(&work)
             .map_err(|e| ImageError::io(&work, e))
-            .and_then(|()| extract_layer(blob, &work, digest))
+            .and_then(|()| extract_layer(blob, &work, digest, &suivi))
+            .and_then(|f| suivi.controler().map(|()| f))
             .and_then(|f| self.save_facts(digest, &f))
             // Une couche en place n'est plus jamais relue : sans cela, une
             // coupure de courant y laisserait des fichiers vides pour toujours.
@@ -427,10 +516,26 @@ impl ImageStore {
                 Err(_) if final_dir.is_dir() => Ok(()),
                 Err(e) => Err(ImageError::io(&final_dir, e)),
             });
+        let deplie = match (limite, work.exists()) {
+            (None, _) => 0,
+            (_, true) => size(&work),
+            (_, false) => size(&final_dir),
+        };
         if work.exists() {
             let _ = fs::remove_dir_all(&work);
         }
-        result
+        match result {
+            Ok(()) => Ok(deplie),
+            Err(ImageError::NoRoom { image, .. }) => {
+                lock(&self.besoins).insert(digest.to_owned(), deplie);
+                Err(ImageError::NoRoom {
+                    image,
+                    besoin: deplie,
+                    libre: limite.unwrap_or(0).min(deplie),
+                })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Range un contenu sous son empreinte.

@@ -20,6 +20,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::extract::scan_layer;
 use crate::harden::LABEL_SOURCE;
+use crate::place::{Borne, PAS};
 use crate::store::{ImageConfig, ImageRecord, ImageStore, RootfsLayers, tempfile_in};
 use crate::{ImageError, LOCAL, LayerFacts, digest_hex, registry_allowed};
 
@@ -376,6 +377,7 @@ impl Session<'_> {
         digest: &str,
         size: u64,
         dest: &Path,
+        borne: Option<&Borne>,
     ) -> Result<(), ImageError> {
         let resp = self.get(&format!("blobs/{digest}"), &[]).await?;
         let mut body = resp.into_body();
@@ -383,7 +385,7 @@ impl Session<'_> {
             .await
             .map_err(|e| ImageError::io(dest, e))?;
         let mut hasher = Sha256::new();
-        let mut total: u64 = 0;
+        let (mut total, mut controle) = (0u64, PAS);
         loop {
             let frame = tokio::time::timeout(IO_TIMEOUT, body.frame())
                 .await
@@ -401,6 +403,17 @@ impl Session<'_> {
                         what: format!("couche {digest}"),
                         limit: size,
                     });
+                }
+                // Un autre tirage a pu passer le premier contrôle avec celui-ci.
+                if total >= controle {
+                    controle = total + PAS;
+                    if borne.is_some_and(|b| b.libre() == Some(0)) {
+                        return Err(ImageError::NoRoom {
+                            image: String::new(),
+                            besoin: size,
+                            libre: 0,
+                        });
+                    }
                 }
                 hasher.update(&data);
                 file.write_all(&data)
@@ -656,23 +669,9 @@ pub async fn ensure(
         &cfg_bytes,
     )?;
 
-    for l in &m.layers {
-        let final_dir = store.layer_path(&l.digest).expect("vérifié");
-        if final_dir.is_dir() {
-            continue;
-        }
-        let blob = tempfile_in(&store.tmp_dir());
-        let result = async {
-            s.fetch_blob_to(&l.digest, l.size, &blob).await?;
-            let (store, b, d) = (store.clone(), blob.clone(), l.digest.clone());
-            tokio::task::spawn_blocking(move || store.install_layer(&b, &d))
-                .await
-                .map_err(|e| ImageError::io(&blob, std::io::Error::other(e)))?
-        }
-        .await;
-        let _ = std::fs::remove_file(&blob);
-        result?;
-    }
+    poser(&mut s, store, &m.layers)
+        .await
+        .map_err(|e| e.pour(&image.reference))?;
 
     let rec = ImageRecord {
         manifest: manifest_digest,
@@ -804,6 +803,61 @@ pub async fn empreinte(
     Ok(format!("{}@{digest}", e.nom))
 }
 
+/// Télécharge et pose les couches qui manquent. Si la place vient à manquer,
+/// celles de cet envoi repartent.
+async fn poser(
+    s: &mut Session<'_>,
+    store: &ImageStore,
+    couches: &[Descriptor],
+) -> Result<(), ImageError> {
+    let absente = |l: &&Descriptor| !store.layer_path(&l.digest).expect("vérifié").is_dir();
+    let absentes: Vec<&Descriptor> = couches.iter().filter(absente).collect();
+    let besoin = store.besoin(absentes.iter().map(|l| (l.digest.as_str(), l.size)));
+    let libre = {
+        // Mesurer des volumes peut prendre du temps.
+        let store = store.clone();
+        let libre = tokio::task::spawn_blocking(move || store.loger(besoin)).await;
+        libre.map_err(|e| ImageError::io("place", std::io::Error::other(e)))??
+    };
+    let mut posees: Vec<(&str, u64)> = Vec::new();
+    for l in absentes {
+        // Une même couche peut être citée deux fois.
+        if !absente(&l) {
+            continue;
+        }
+        let blob = tempfile_in(&store.tmp_dir());
+        let result = async {
+            store.loger(l.size)?;
+            s.fetch_blob_to(&l.digest, l.size, &blob, Some(store.borne()))
+                .await?;
+            let (store, b, d) = (store.clone(), blob.clone(), l.digest.clone());
+            tokio::task::spawn_blocking(move || store.install_layer(&b, &d))
+                .await
+                .map_err(|e| ImageError::io(&blob, std::io::Error::other(e)))?
+        }
+        .await;
+        let _ = std::fs::remove_file(&blob);
+        match result {
+            Ok(deplie) => posees.push((&l.digest, deplie)),
+            Err(ImageError::NoRoom {
+                image: nom, besoin, ..
+            }) => {
+                store.retirer(&posees);
+                let avant = posees.iter().map(|(_, n)| *n);
+                let besoin = avant.fold(besoin, u64::saturating_add);
+                return Err(ImageError::NoRoom {
+                    image: nom,
+                    besoin,
+                    // Un autre tirage a pu en prendre une partie entre-temps.
+                    libre: libre.min(besoin),
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Faits de chaque couche, dans l'ordre de [`RootfsLayers::lower_dirs`].
 ///
 /// Une couche tirée par une version de Ruche qui ne les relevait pas est
@@ -844,7 +898,8 @@ pub async fn ensure_facts(
         let size = *size.ok_or_else(|| missing("couche hors du manifeste"))?;
         let blob = tempfile_in(&store.tmp_dir());
         let result = async {
-            s.fetch_blob_to(digest, size, &blob).await?;
+            // Image déjà acceptée : elle ne prend cette place qu'un instant.
+            s.fetch_blob_to(digest, size, &blob, None).await?;
             let (b, d) = (blob.clone(), digest.clone());
             tokio::task::spawn_blocking(move || scan_layer(&b, &d))
                 .await
@@ -931,14 +986,18 @@ pub(crate) async fn tirer_archives(
         if faites.contains(digest) || intacte(&kept, *size, digest).await {
             continue;
         }
+        let place = store.loger(*size).map(drop);
+        place.map_err(|e| e.pour(&origin.reference))?;
         let tmp = tempfile_in(&store.tmp_dir());
-        let result = s.fetch_blob_to(digest, *size, &tmp).await;
+        let result = s
+            .fetch_blob_to(digest, *size, &tmp, Some(store.borne()))
+            .await;
         let result = result
             .and_then(|()| std::fs::rename(&tmp, &kept).map_err(|e| ImageError::io(&kept, e)));
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
-        result?;
+        result.map_err(|e| e.pour(&origin.reference))?;
     }
     Ok(())
 }

@@ -267,6 +267,18 @@ pub fn restes(s: &Store, ns: Option<&NamespacePath>) -> Vec<(VolumeKey, Reste)> 
     out.into_iter().map(|((_, v), r)| (v, r)).collect()
 }
 
+/// Place promise à chaque volume de `machine`, déclaré ou laissé. `None` :
+/// aucune équipe au disque limité n'y a de volume.
+pub fn promis(s: &Store, machine: Option<u64>) -> Option<BTreeMap<VolumeKey, u64>> {
+    let laisses = restes(s, None).into_iter();
+    let laisses = laisses.map(|(v, r)| ((r.machine, v), r.taille));
+    let ici = declares(s).into_iter().chain(laisses);
+    let ici = ici.filter(|((m, _), _)| *m == machine);
+    let ici: BTreeMap<_, _> = ici.map(|((_, v), n)| (v, n)).collect();
+    let limite = |v: &VolumeKey| crate::quota::disque_limite(s, &v.namespace);
+    ici.keys().any(limite).then_some(ici)
+}
+
 /// Parmi les volumes `vus` sur le disque de `machine`, ceux que l'état ignore,
 /// ou dont il n'a pas la place : à mesurer, puis à [noter].
 pub fn inconnus(s: &Store, machine: Option<u64>, vus: &[VolumeKey]) -> Vec<VolumeKey> {

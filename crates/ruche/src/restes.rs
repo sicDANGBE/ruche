@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
+use std::sync::Mutex;
 
 use ruche_api::NoeudError;
 use ruche_core::{Name, NamespacePath};
@@ -128,6 +129,41 @@ pub(crate) fn places(racine: &Path) -> BTreeMap<String, u64> {
         .collect()
 }
 
+/// Ce qui reste aux images : la place libre, moins ce que chaque volume peut
+/// encore prendre sur ce qui lui est promis.
+fn place_libre(libre: u64, volumes: impl IntoIterator<Item = (u64, u64)>) -> u64 {
+    let dus = volumes.into_iter();
+    let dus = dus.map(|(promis, occupe)| promis.saturating_sub(occupe));
+    libre.saturating_sub(dus.fold(0, u64::saturating_add))
+}
+
+/// Octets que les images peuvent prendre sans toucher à la place promise aux
+/// volumes. `None` : aucune équipe au disque limité n'en a ici.
+///
+/// `mesures` garde la place des volumes que le noyau ne compte pas : les relire
+/// à chaque contrôle prendrait trop de temps.
+pub(crate) fn place_des_images(
+    state: &StateNode,
+    racine: &Path,
+    mesures: &Mutex<BTreeMap<VolumeKey, u64>>,
+) -> Option<u64> {
+    let promis = {
+        let machine = numero(state)?;
+        restes::promis(&state.read(), machine)?
+    };
+    let s = rustix::fs::statvfs(racine).ok()?;
+    let mut mesures = mesures.lock().unwrap_or_else(|e| e.into_inner());
+    let volumes = promis.into_iter().map(|(v, n)| {
+        let occupe = compte(racine, &v).unwrap_or_else(|| match mesures.get(&v) {
+            Some(n) => *n,
+            // Pas encore créé : rien à retenir.
+            None => mesurer(racine, &v).map_or(0, |n| *mesures.entry(v).or_insert(n)),
+        });
+        (n, occupe)
+    });
+    Some(place_libre(s.f_bavail * s.f_frsize, volumes))
+}
+
 /// Écarte un volume de ce disque, sauf si un service le déclare ici. Sous le
 /// verrou des volumes : aucun n'est créé entre le contrôle et la fin.
 pub(crate) fn ecarter(state: &StateNode, racine: &Path, v: &VolumeKey) -> Result<(), NoeudError> {
@@ -205,6 +241,36 @@ pub(crate) async fn ranger(state: &StateNode, releve: &Releve) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un volume sans compte du noyau : ce qu'il tient déjà n'est pas promis
+    /// une seconde fois.
+    #[tokio::test]
+    async fn uncounted_volumes_are_measured() {
+        let d = tempfile::tempdir().unwrap();
+        let racine = d.path().join("volumes");
+        std::fs::create_dir_all(racine.join("b_site_base/data")).unwrap();
+        std::fs::write(racine.join("b_site_base/data/f"), vec![1; 64 << 20]).unwrap();
+        let state = etat(&d.path().join("etat")).await;
+        ranger(&state, &trouver(&state, &racine).unwrap()).await;
+        let mesures = Mutex::default();
+        assert_eq!(place_des_images(&state, &racine, &mesures), None);
+        let t = "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"b\"\nnamespace = \"plateforme\"\n[quota]\ndisque = \"1Gi\"\n";
+        let o = ruche_config::load(Path::new("t"), t).unwrap().object;
+        state.write(Command::Put(Box::new(o))).await.unwrap();
+        let place = place_des_images(&state, &racine, &mesures).unwrap();
+        let s = rustix::fs::statvfs(&racine).unwrap();
+        let libre = s.f_bavail * s.f_frsize;
+        assert!(place + (32 << 20) > libre, "{place} sur {libre}");
+    }
+
+    #[test]
+    fn images_get_what_volumes_do_not_need() {
+        assert_eq!(place_libre(10, []), 10);
+        assert_eq!(place_libre(10, [(5, 2), (4, 0)]), 3);
+        assert_eq!(place_libre(10, [(9, 1), (9, 1)]), 0, "jamais négatif");
+        // Au-delà de sa taille, un volume ne rend rien aux autres.
+        assert_eq!(place_libre(10, [(2, 9), (4, 0)]), 6);
+    }
 
     #[test]
     fn debug_copies_and_backup_folders_are_not_leftovers() {

@@ -269,6 +269,16 @@ impl Correction<'_> {
         Ok(())
     }
 
+    /// Octets de contenu, au moins.
+    fn taille(&self) -> u64 {
+        let une = |f: &Fix| match &f.content {
+            None => 0,
+            Some(Content::New(b)) => b.len() as u64,
+            Some(Content::Same(p)) => fs::metadata(p).map_or(0, |m| m.len()),
+        };
+        self.entries.values().map(une).sum()
+    }
+
     fn write(&self, dest: &Path) -> Result<(), ImageError> {
         let io = |e| ImageError::io(dest, e);
         let mut tar = tar::Builder::new(File::create(dest).map_err(io)?);
@@ -327,11 +337,14 @@ pub fn harden(
     };
 
     let blob = tempfile_in(&store.tmp_dir());
-    let added = correction
-        .write(&blob)
+    // L'archive reste, à côté de la couche.
+    let besoin = correction.taille().saturating_mul(2);
+    let added = store
+        .loger(besoin)
+        .and_then(|_| correction.write(&blob))
         .and_then(|()| add_layer(store, &blob));
     let _ = fs::remove_file(&blob);
-    let (layer, size) = added?;
+    let (layer, size) = added.map_err(|e| e.pour(&source.reference))?;
 
     let mut config = read(&base.config)?;
     let mut faites = base.faites_ici(&config);
