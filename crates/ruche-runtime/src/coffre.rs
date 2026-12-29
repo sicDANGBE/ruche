@@ -170,9 +170,13 @@ pub struct Vue {
     pub rendre: bool,
 }
 
-/// Monte un export NFS 4.2 dans un espace à part, que ce processus et ses enfants sont seuls
-/// à voir, et rend le dossier où il est. À faire avec un seul fil. Rien n'est à démonter :
-/// il part avec le dernier d'entre eux.
+/// Versions de NFS essayées, la meilleure d'abord. Jamais 4.0 : sans sessions, une requête
+/// répétée peut y être faite deux fois.
+const VERSIONS: [&str; 2] = ["4.2", "4.1"];
+
+/// Monte un export NFS 4.2, ou 4.1 si le serveur ne sait pas mieux, dans un espace à part,
+/// que ce processus et ses enfants sont seuls à voir, et rend le dossier où il est. À faire
+/// avec un seul fil. Rien n'est à démonter : il part avec le dernier d'entre eux.
 ///
 /// Un serveur muet rend une erreur après une demi-minute environ (`softerr`), au lieu
 /// de bloquer sans fin.
@@ -181,15 +185,24 @@ pub fn monter_nfs(serveur: IpAddr, export: &str) -> std::io::Result<PathBuf> {
         IpAddr::V4(ip) => format!("{ip}:{export}"),
         IpAddr::V6(ip) => format!("[{ip}]:{export}"),
     };
-    let options = format!("vers=4.2,proto=tcp,sec=sys,softerr,timeo=50,retrans=2,addr={serveur}");
-    let options = std::ffi::CString::new(options)?;
     nix::sched::unshare(CloneFlags::CLONE_NEWNS)?;
     let prive = MountPropagationFlags::PRIVATE | MountPropagationFlags::REC;
     rustix::mount::mount_change("/", prive)?;
     // Il existe partout, et l'enfermement le recouvre.
     let ici = PathBuf::from("/proc");
     let sobre = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
-    rustix::mount::mount(source, &ici, "nfs4", sobre, Some(options.as_c_str()))?;
+    let mut fait = Err(rustix::io::Errno::PROTONOSUPPORT);
+    for v in VERSIONS {
+        // Un serveur muet, ou qui refuse, ne sera pas plus aimable avec une autre version.
+        if fait != Err(rustix::io::Errno::PROTONOSUPPORT) {
+            break;
+        }
+        let options =
+            format!("vers={v},proto=tcp,sec=sys,softerr,timeo=50,retrans=2,addr={serveur}");
+        let options = std::ffi::CString::new(options)?;
+        fait = rustix::mount::mount(&source, &ici, "nfs4", sobre, Some(options.as_c_str()));
+    }
+    fait?;
     Ok(ici)
 }
 

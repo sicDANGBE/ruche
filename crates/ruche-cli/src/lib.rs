@@ -267,7 +267,7 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
         #[arg(long, requires_all = ["machine", "depuis"])]
         reseau_local: bool,
         /// Avec un stockage S3 : fichier où est sa clé d'accès, `identifiant:clé`. Sans
-        /// lui, elle est demandée, sans s'afficher.
+        /// lui, elle est demandée, sans s'afficher. Elle remplace celle de la copie.
         #[arg(long, value_name = "FICHIER", requires = "machine")]
         cle_s3: Option<PathBuf>,
         /// Rien de plus récent que cette date, à l'heure d'ici. Sur le disque d'une autre
@@ -295,7 +295,8 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
     ///
     /// « Écriture » : le temps d'écrire 4 Kio et que le disque le confirme, ce
     /// qui compte pour une base. Médiane et pire des 24 dernières heures.
-    /// Mesure toutes les 5 minutes dès qu'un disque est déclaré, sinon à
+    /// Mesure toutes les 5 minutes dès qu'un disque est déclaré, toutes les
+    /// heures par le réseau (S3, NFS), sinon à
     /// chaque consultation.
     #[command(after_help = "Exemples :
   sudo ruche disque                    tous les disques

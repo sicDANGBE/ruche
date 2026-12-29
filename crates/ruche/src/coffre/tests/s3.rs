@@ -6,6 +6,7 @@ mod faux_s3;
 
 use faux_s3::{CLE, SECRET};
 use ruche_config::{Object, SecretSource};
+use ruche_state::StateNode;
 
 use super::super::mesure::sonder_distant;
 use super::super::s3::CleS3;
@@ -15,6 +16,7 @@ use super::super::serveur::{Contenu, Endroit};
 use super::restaurer::{accepter, suite};
 use super::serveur::Neuf;
 use super::*;
+use crate::keyring::Keyring;
 
 const PREFIXE: &str = "ruche/copies";
 
@@ -30,6 +32,22 @@ fn disque(adresse: &str, plus: &str) -> String {
     )
 }
 
+/// Écrit la clé d'accès dans l'état de ce Ruche.
+async fn secret_de(state: &StateNode, ring: &Keyring, valeur: &str) {
+    ring.ensure_ns_key(&"plateforme".parse().unwrap())
+        .await
+        .unwrap();
+    let toml = "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"cle-s3\"\nnamespace = \"plateforme\"\nvaleur = \"x\"\n";
+    let mut o = ruche_config::load(Path::new("x.toml"), toml)
+        .unwrap()
+        .object;
+    let cle = o.key();
+    let Object::Secret(s) = &mut o else { panic!() };
+    s.source = ring.seal(&cle, valeur.as_bytes()).unwrap();
+    assert!(matches!(s.source, SecretSource::Sealed { .. }));
+    state.write(Command::Put(Box::new(o))).await.unwrap();
+}
+
 impl Loin {
     async fn new() -> Loin {
         let l = Loin {
@@ -43,24 +61,7 @@ impl Loin {
     }
 
     async fn secret(&self, valeur: &str) {
-        let ring = &self.e.env.ring;
-        ring.ensure_ns_key(&"plateforme".parse().unwrap())
-            .await
-            .unwrap();
-        let toml = "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"cle-s3\"\nnamespace = \"plateforme\"\nvaleur = \"x\"\n";
-        let mut o = ruche_config::load(Path::new("x.toml"), toml)
-            .unwrap()
-            .object;
-        let cle = o.key();
-        let Object::Secret(s) = &mut o else { panic!() };
-        s.source = ring.seal(&cle, valeur.as_bytes()).unwrap();
-        assert!(matches!(s.source, SecretSource::Sealed { .. }));
-        self.e
-            .env
-            .state
-            .write(Command::Put(Box::new(o)))
-            .await
-            .unwrap();
+        secret_de(&self.e.env.state, &self.e.env.ring, valeur).await;
     }
 
     async fn garni(&self, nom: &str, texte: &str) {
@@ -242,6 +243,96 @@ async fn bucket_without_versioning_is_flagged() {
             .contains("versionnage absent"),
         "{v}"
     );
+}
+
+/// Un contrôle de droits qui échoue n'est pas un bon résultat : c'est dit, avec la raison.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_rights_check_is_said() {
+    let l = Loin::new().await;
+    l.garni("site", "bonjour").await;
+    l.faux
+        .panne("DELETE", "tmp/droits-", faux_s3::Panne::Statut(501), 100);
+    let v = l.mesure().await;
+    let r = v["remarques"].to_string();
+    assert!(r.contains("pas vérifié") && r.contains("501"), "{v}");
+    assert!(v["ecriture_ms"].is_number(), "{v}");
+}
+
+/// Deux Ruche, le même seau et le même préfixe : le second n'écrit rien, même avec une clé
+/// de copie renouvelée, et le conseil donné marche.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_ruche_is_told_to_take_its_own_prefix() {
+    let l = Loin::new().await;
+    l.garni("site", "bonjour").await;
+    let e = Essais::new().await;
+    let adresse = l.faux.seau().adresse;
+    secret_de(&e.env.state, &e.env.ring, &format!("{CLE}:{SECRET}")).await;
+    e.poser(&disque(&adresse, "reseau_local = true\n")).await;
+    let vers = "[sauvegarde]\nvers = [\"loin\"]\n";
+    e.service("site", "exemple.org/site", vers).await;
+    let objets = || l.faux.etat().objets.len();
+    let avant = objets();
+    let r = e.copier("site").await.unwrap_err();
+    assert!(r.code == "R1744" && r.aide().contains("`prefixe`"), "{r}");
+    e.coffre.renouveler().await.unwrap();
+    let r = e.copier("site").await.unwrap_err();
+    assert_eq!(r.code, "R1744", "{r}");
+    assert_eq!(objets(), avant);
+    l.e.copier("site").await.unwrap();
+
+    let sien = disque(&adresse, "reseau_local = true\n").replace(PREFIXE, "second");
+    e.poser(&sien).await;
+    let v = e.hote.volumes.join("m_site/v");
+    std::fs::create_dir_all(&v).unwrap();
+    std::fs::write(v.join("page"), "autre").unwrap();
+    e.copier("site").await.unwrap();
+}
+
+/// Après un piratage, la clé du stockage a changé : celle que donne la commande remplace
+/// celle de l'état remonté, même au second passage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_key_given_wins_over_the_restored_one() {
+    let l = Loin::new().await;
+    ruche_lien::Identite::ouvrir(l.e.env.dir.path()).unwrap();
+    l.garni("site", "bonjour").await;
+    l.e.etat_copie().await;
+    let neuf = Neuf::new().await;
+    let c = l.contenu().await;
+    neuf.poser(&l.e, &c, false).await.unwrap();
+    let m = neuf.demarrer().await;
+    m.ring.unlock(&l.e.env.shares[1..]).unwrap();
+    secret_de(&m.state, &m.ring, "ANCIENNE:revoquee").await;
+    let (v, code) = m.suite(Value::Null).await;
+    assert_ne!(code, 0, "{v}");
+    assert_eq!(m.lu("site"), None);
+    l.faux.etat().fautes.clear();
+
+    let cle = json!({ "cle_s3": { "id": CLE, "secret": SECRET } });
+    let (v, code) = m.suite(cle).await;
+    assert_eq!((code, &v["rendus"]), (0, &json!(1)), "{v}");
+    assert_eq!(m.lu("site").as_deref(), Some("bonjour"));
+    assert_eq!(l.generation(), "1\n");
+    // Les copies suivantes s'en servent aussi.
+    let faits = m.coffre.copier(&cle_de("site")).await.unwrap();
+    faits.into_iter().next().unwrap().resultat.unwrap();
+}
+
+/// La place du cache est rendue quand elle manque, et quand le disque n'est plus déclaré.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cache_leaves_with_its_disk() {
+    let l = Loin::new().await;
+    l.garni("site", "bonjour").await;
+    let cache = l.e.env.dir.path().join("cache-copies");
+    l.e.coffre.balayer_caches();
+    assert!(!vide(&cache.join("loin/machine-1-1/index")));
+    let k = ObjectKey {
+        kind: Kind::Disque,
+        namespace: "plateforme".parse().unwrap(),
+        name: "loin".parse().unwrap(),
+    };
+    l.e.env.state.write(Command::Delete(k)).await.unwrap();
+    l.e.coffre.balayer_caches();
+    assert!(vide(&cache));
 }
 
 /// Un serveur neuf, sans aucun disque déclaré : l'adresse et la clé suffisent. L'ancien

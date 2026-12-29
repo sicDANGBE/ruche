@@ -288,6 +288,21 @@ async fn reprendre(
     marche: bool,
     systemd: bool,
 ) -> Result<ExitCode, Arret> {
+    let donnee = match (a.etape, o.cle_s3) {
+        // Sans elle, celle de l'état remonté sert.
+        (_, None) => None,
+        (Etape::Services | Etape::Reglages, Some(_)) if a.volumes_seuls => {
+            eprintln!(
+                "`--cle-s3` ne sert plus ici : ce cluster a sa propre clé, qui se change avec `ruche secret set`."
+            );
+            None
+        }
+        (Etape::Services | Etape::Reglages, Some(_)) => {
+            let ou = endroit(o)?.unwrap_or_else(|| a.source.dossier.clone());
+            cle(o, &ou).await?
+        }
+        _ => None,
+    };
     match a.etape {
         Etape::Services => {}
         Etape::Reglages => {
@@ -308,7 +323,7 @@ async fn reprendre(
         install::demarrer(api).await?;
     }
     deverrouiller(api, &a.nom, None).await?;
-    suivre(o, api, a).await
+    suivre(o, api, a, donnee).await
 }
 
 fn liste(v: &Value) -> Vec<String> {
@@ -406,6 +421,9 @@ async fn abandonner(
         return Err(Arret::Texte(
             "seuls des volumes reviennent, dans un cluster qui a son état : il n'y a rien à rendre à l'ancienne machine".into(),
         ));
+    }
+    if o.cle_s3.is_some() && !matches!(a.source.dossier, Endroit::S3(_)) {
+        return Err(cle_de_trop(&a.source.dossier));
     }
     if marche {
         demander_l_arret(systemd)?;
@@ -514,10 +532,17 @@ fn endroit(o: &Options<'_>) -> Result<Option<Endroit>, Arret> {
     }
 }
 
+fn cle_de_trop(ou: &Endroit) -> Arret {
+    Arret::Texte(format!(
+        "`--cle-s3` ne va qu'avec un stockage S3, et les copies viennent de {ou}"
+    ))
+}
+
 /// De quoi ouvrir cet endroit, s'il le faut.
 async fn cle(o: &Options<'_>, ou: &Endroit) -> Result<Option<CleS3>, Arret> {
     match ou {
         Endroit::S3(c) => cle_s3(o, c).await.map(Some),
+        _ if o.cle_s3.is_some() => Err(cle_de_trop(ou)),
         _ => Ok(None),
     }
 }
@@ -550,10 +575,10 @@ async fn depots(
                 .into(),
         ));
     };
+    let cle = cle(o, &d).await?;
     let mut depots = match &d {
         Endroit::Dossier(d) => trouver(d)?,
         c => {
-            let cle = cle(o, c).await?;
             eprintln!("Recherche des copies dans {c}…");
             lointain::trouver(lanceur, c, cle.as_ref()).await?
         }
@@ -646,7 +671,9 @@ async fn poser(
     let a = voir(api).await?.unwrap_or_default();
     let a: Avancement =
         serde_json::from_value(a["avancement"].clone()).map_err(|e| e.to_string())?;
-    suivre(o, api, &a).await
+    // Déjà lue ou tapée : l'état remonté a peut-être celle d'avant.
+    let cle = c.depot.loin.as_ref().and_then(|l| l.cle.clone());
+    suivre(o, api, &a, cle).await
 }
 
 /// L'erreur, et si rien n'a changé.
@@ -684,7 +711,12 @@ async fn deverrouiller(api: &ApiClient, nom: &str, parts: Option<&Parts>) -> Res
     install::unlock(api, &p.textes).await.map_err(Arret::Texte)
 }
 
-async fn suivre(o: &Options<'_>, api: &ApiClient, a: &Avancement) -> Result<ExitCode, Arret> {
+async fn suivre(
+    o: &Options<'_>,
+    api: &ApiClient,
+    a: &Avancement,
+    cle_s3: Option<CleS3>,
+) -> Result<ExitCode, Arret> {
     let dossier = match endroit(o)? {
         // Le démon a la clé : il verra lui-même si les copies y sont.
         Some(c) if c.dossier().is_none() => Some(c),
@@ -696,6 +728,7 @@ async fn suivre(o: &Options<'_>, api: &ApiClient, a: &Avancement) -> Result<Exit
     };
     let d = Demande {
         dossier,
+        cle_s3,
         volumes: None,
     };
     Ok(ruche_cli::suivre_serveur(api, &json!(d)).await)
@@ -782,6 +815,8 @@ async fn volumes_seuls(o: &Options<'_>, api: &ApiClient, vu: &Value) -> Result<E
     confirmer(nom).await?;
     let d = Demande {
         dossier: None,
+        // Le cluster a gardé son état : `ruche secret set` y change la sienne.
+        cle_s3: None,
         volumes: Some(Volumes {
             nom: nom.clone(),
             copie: c.copie.id.to_string(),
@@ -880,4 +915,31 @@ async fn images(c: &Contenu) -> Vec<String> {
     let essais: Vec<Option<String>> = essais.collect().await;
     manquent.extend(essais.into_iter().flatten());
     manquent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Donnée pour un dossier ou un NFS, elle tromperait : elle est refusée, pas lue.
+    #[tokio::test]
+    async fn a_key_is_refused_where_it_opens_nothing() {
+        for depuis in ["/mnt/coffre", "nfs://nas/copies"] {
+            let o = Options {
+                depuis: Some(depuis),
+                region: None,
+                reseau_local: false,
+                cle_s3: Some(Path::new("/absent")),
+                copie: None,
+                cluster_perdu: false,
+                abandonner: false,
+                data: Path::new("/absent"),
+                socket: Path::new("/absent"),
+            };
+            let Err(Arret::Texte(t)) = depots(&o, &Lanceur::Fil, None).await else {
+                panic!("{depuis}");
+            };
+            assert!(t.contains("--cle-s3"), "{t}");
+        }
+    }
 }

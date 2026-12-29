@@ -464,6 +464,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             while let Some(c) = coffre.upgrade() {
                 let maintenant = Instant::now();
                 c.balayer_gardes(maintenant - vu).await;
+                let caches = c.clone();
+                let _ = tokio::task::spawn_blocking(move || caches.balayer_caches()).await;
                 vu = maintenant;
                 drop(c);
                 tokio::time::sleep(Duration::from_secs(3600)).await;

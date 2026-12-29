@@ -93,7 +93,9 @@ impl Echec {
             "R1713" => {
                 "si un autre serveur les a reprises, n'y écrivez plus depuis celui-ci ; sinon, ce serveur a peut-être été piraté : `sudo ruche disque mettre-de-cote <dépôt>` sur la machine du disque garde ces copies et laisse la place à un dépôt neuf"
             }
-            "R1720" => "vérifiez que le disque est branché et monté, puis relancez",
+            "R1720" => {
+                "vérifiez que le disque est branché et monté, puis relancez ; un stockage S3 : son adresse, son seau, et sa clé, qui se change avec `ruche secret set <nom> -n plateforme` ; un NFS : son adresse, l'export et ses droits"
+            }
             "R1721" => {
                 "montez-y le disque ; si ce dossier est bien l'endroit voulu : `ruche disque accepter <nom>`"
             }
@@ -149,6 +151,9 @@ impl Echec {
             }
             "R1743" => {
                 "le secret doit être dans `plateforme` et tenir en une ligne, `identifiant:clé` : `ruche secret set <nom> -n plateforme`"
+            }
+            "R1744" => {
+                "rien n'y a été écrit ; un seul Ruche par endroit : donnez à ce disque un autre `prefixe` (S3) ou un autre export (NFS), puis `ruche apply`"
             }
             "R1745" => {
                 "sur la machine qui a ce disque : vérifiez le dossier (`findmnt <dossier>`), puis `sudo ruche disque accepter <nom>`"

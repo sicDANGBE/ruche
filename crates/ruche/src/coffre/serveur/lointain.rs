@@ -272,7 +272,7 @@ pub async fn rendre(
 pub(super) fn disque_de(state: &Store, s: &Source) -> Option<DisqueSpec> {
     let meme = |d: &&DisqueSpec| match (&s.dossier, Endroit::de(d)) {
         (Endroit::S3(a), Endroit::S3(b)) => a.meme(&b),
-        (Endroit::Nfs(a), Endroit::Nfs(b)) => *a == b,
+        (Endroit::Nfs(a), Endroit::Nfs(b)) => a.meme(&b),
         _ => false,
     };
     declare(state, s).or_else(|| disques(state).find(meme).cloned())

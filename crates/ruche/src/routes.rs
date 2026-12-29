@@ -1,6 +1,7 @@
 //! Du contenu de l'état vers le proxy : contrôle des portes et envols à
 //! l'`apply`, table de routage reconstruite à chaque tour.
 
+use crate::coffre::s3::adresse_nue;
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -292,7 +293,8 @@ fn other_default(store: &Store, d: &DisqueSpec) -> Vec<Diagnostic> {
     vec![diag]
 }
 
-/// Où deux disques se rencontrent : l'un est dans le dossier de l'autre.
+/// Où deux disques se rencontrent : l'un est dans le dossier de l'autre. Un nom et une
+/// adresse du même serveur ne se reconnaissent pas.
 fn meeting(a: &Lieu, b: &Lieu) -> Option<String> {
     match (a, b) {
         (
@@ -321,7 +323,9 @@ fn meeting(a: &Lieu, b: &Lieu) -> Option<String> {
             },
         ) => {
             let (x, y) = (Path::new(prefixe), Path::new(other));
-            let meets = a == adresse && s == seau && (x.starts_with(y) || y.starts_with(x));
+            let meets = adresse_nue(a) == adresse_nue(adresse)
+                && s == seau
+                && (x.starts_with(y) || y.starts_with(x));
             meets.then(|| format!("`{other}`) dans le seau `{seau}`"))
         }
         (
@@ -332,7 +336,7 @@ fn meeting(a: &Lieu, b: &Lieu) -> Option<String> {
             },
         ) => {
             let (x, y) = (Path::new(export), Path::new(other));
-            let meets = s == serveur && (x.starts_with(y) || y.starts_with(x));
+            let meets = s.eq_ignore_ascii_case(serveur) && (x.starts_with(y) || y.starts_with(x));
             meets.then(|| format!("`{other}`) sur `{serveur}`"))
         }
         _ => None,
@@ -859,7 +863,13 @@ mod tests {
             let d = check(&s, &obj(&s3("autre", refuse, false)));
             assert_eq!(codes(&d), ["R1710"], "{refuse}");
         }
+        // Une autre façon d'écrire la même adresse.
+        for meme in ["https://s3.example.org:443", "https://S3.Example.org"] {
+            let d = s3("autre", "ruche/a", false).replace("https://s3.example.org", meme);
+            assert_eq!(codes(&check(&s, &obj(&d))), ["R1710"], "{meme}");
+        }
         for permis in [
+            s3("autre", "ruche/a", false).replace("example.org", "example.org:9000"),
             s3("autre", "ruche/ab", false),
             s3("autre", "ruche", false).replace("\"copies\"", "\"copies2\""),
             s3("loin", "ruche/a/b", false),
@@ -880,6 +890,8 @@ mod tests {
             let d = check(&s, &obj(&nfs("autre", "nas", refuse)));
             assert_eq!(codes(&d), ["R1710"], "{refuse}");
         }
+        let d = check(&s, &obj(&nfs("autre", "NAS", "/copies/a")));
+        assert_eq!(codes(&d), ["R1710"]);
         for permis in [
             nfs("autre", "nas", "/copies/b"),
             nfs("autre", "nas2", "/copies/a"),

@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::audit::unavailable;
 use crate::server::{
     ApiContext, Body, NAMESPACES, backup_check, coded, complete, conflict, diag_json, error,
-    forbidden, grant_check, json_body, kept_secret, may_write, note, read_json, record,
+    forbidden, grant_check, json_body, kept_secret, may_write, no_key, note, read_json, record,
     record_change, still_needed, verb_check,
 };
 
@@ -423,6 +423,7 @@ async fn planifier(
             let w = crate::restaurer::unsaved(ctx, &apres, s);
             avertis.extend(w.into_iter().map(|w| l.montrer(w)));
         }
+        avertis.extend(no_key(&apres, &o).map(|w| l.montrer(w)));
         let mut exceptions = vec![];
         if let Some(s) = o.programme()
             && action != Action::Inchange

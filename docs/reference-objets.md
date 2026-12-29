@@ -726,7 +726,7 @@ Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
-| `type` | choix | obligatoire | sorte de disque. `"vm"` : un dossier d'une machine. `"s3"` : un seau d'un stockage compatible S3, que chaque machine joint elle-même. `"nfs"` : un export d'un serveur NFS 4.2, que Ruche monte lui-même, le temps de copier |
+| `type` | choix | obligatoire | sorte de disque. `"vm"` : un dossier d'une machine. `"s3"` : un seau d'un stockage compatible S3, que chaque machine joint elle-même. `"nfs"` : un export d'un serveur NFS 4.2 ou 4.1, que Ruche monte lui-même, le temps de copier |
 | `machine` | nom | obligatoire avec `type = "vm"` | machine où se trouve ce dossier |
 | `dossier` | texte | obligatoire avec `type = "vm"` | chemin absolu du dossier, hors de `/var/lib/ruche` |
 | `adresse` | texte | obligatoire avec `type = "s3"` | adresse du stockage, `https://hôte` ou `https://hôte:port`. `http://` demande `reseau_local = true` |

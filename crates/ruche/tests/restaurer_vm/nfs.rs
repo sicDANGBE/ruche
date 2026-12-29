@@ -4,6 +4,8 @@
 use super::serveur::remonter;
 use super::*;
 
+/// Réglage du serveur, le temps d'un essai.
+const REGLAGE: &str = "/etc/nfs.conf.d/ruche-essai.conf";
 const NAS: &str = "[sauvegarde]\nvers = [\"nas\"]\n";
 const LISIBLE: &str = "une-phrase-tout-a-fait-lisible";
 
@@ -26,6 +28,19 @@ impl Nas {
         sh(&format!(
             "chown nobody {d} && chmod 700 {d} && exportfs -o rw,sync,no_subtree_check 127.0.0.1:{d}"
         ));
+        n
+    }
+
+    /// De même, sans ces versions du protocole.
+    fn sans(versions: &[&str]) -> Nas {
+        let non: String = versions.iter().map(|v| format!("vers{v}=n\n")).collect();
+        std::fs::create_dir_all("/etc/nfs.conf.d").unwrap();
+        std::fs::write(REGLAGE, format!("[nfsd]\n{non}")).unwrap();
+        let n = Nas::new();
+        let la = std::fs::read_to_string("/proc/fs/nfsd/versions").unwrap();
+        for v in versions {
+            assert!(la.contains(&format!("-{v}")), "{la}");
+        }
         n
     }
 
@@ -64,6 +79,7 @@ impl Drop for Nas {
         let _ = Command::new("systemctl")
             .args(["stop", "nfs-server"])
             .status();
+        let _ = std::fs::remove_file(REGLAGE);
     }
 }
 
@@ -102,6 +118,42 @@ fn jamais_en_clair(d: &Path) {
         let vu = b.windows(LISIBLE.len()).any(|w| w == LISIBLE.as_bytes());
         assert!(!vu, "{}", f.path().display());
     }
+}
+
+/// Bien des NAS s'arrêtent à 4.1 : il suffit. Pas 4.0, et c'est dit.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, serveur NFS : lancé dans la VM (RUCHE_IT=1)"]
+async fn nfs_4_1_is_enough_and_4_0_is_not() {
+    let reg = TestRegistry::start().await;
+    let mut nas = Nas::sans(&["4.2"]);
+    let mut e = Essai::new(&reg).await;
+    nas.declarer(&e);
+    e.service(NAS);
+    e.ecrire("x", LISIBLE);
+    e.copier();
+    let depot = nas.disque.mnt.path().join("machine-1-1");
+    e.restic_de(&depot, &["check", "--read-data"]);
+    e.ecrire("x", "perdu");
+    let (bien, dit) = restaurer(&e, &[], "restaurer");
+    assert!(bien, "{dit}\n{}", log_of(&e.data()));
+    e.prete();
+    assert_eq!(e.lu("x").as_deref(), Some(LISIBLE));
+
+    drop(nas);
+    nas = Nas::sans(&["4.1", "4.2"]);
+    nas.declarer(&e);
+    let (bien, dit) = e.ruche(&["sauvegarde", "lancer", "web", "-n", "maison/site"]);
+    assert!(!bien && dit.contains("R1720"), "{dit}");
+    assert!(dit.contains("ni NFS 4.2 ni NFS 4.1"), "{dit}");
+    assert_eq!(
+        std::fs::read_dir(nas.disque.mnt.path())
+            .unwrap()
+            .flatten()
+            .filter(|f| f.file_name() != "lost+found")
+            .count(),
+        0
+    );
+    e.demon.take().unwrap().stop();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -229,7 +281,7 @@ async fn silent_server_never_blocks_ruche() {
     assert!(vite(&["status"], 3).0);
     let (bien, dit) = vite(&autre, 20);
     assert!(bien, "{dit}");
-    let (_, dit) = vite(&["disque", "mesurer", "nas"], 15);
+    let (_, dit) = vite(&["disque", "mesurer", "nas"], 25);
     assert!(dit.contains('✗') && dit.contains("ne répond plus"), "{dit}");
     let (bien, dit) = vite(&["disque", "mesurer", "coffre"], 5);
     assert!(bien && dit.contains('✓'), "{dit}");

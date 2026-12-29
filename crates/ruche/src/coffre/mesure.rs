@@ -6,8 +6,8 @@
 //! Sur un disque de sauvegarde, il n'écrit que dans un dépôt déjà là : un
 //! disque débranché laisse un dossier vide, sur le disque du serveur.
 //!
-//! Un stockage S3 se mesure par `ruche __coffre` ([`super::s3`]), qui a sa clé, et une
-//! fois par heure : chaque requête est facturée.
+//! Un disque du réseau se mesure par `ruche __coffre` ([`super::s3`], [`super::nfs`]), une
+//! fois par heure, et il a 20 s.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
@@ -47,9 +47,11 @@ pub const INTERNE: &str = "interne";
 const ABANDON: Duration = Duration::from_secs(5);
 /// Rythme des mesures, dès qu'un disque est déclaré.
 const RYTHME: Duration = Duration::from_secs(300);
-/// Les mêmes, pour un stockage S3.
-const RYTHME_S3: Duration = Duration::from_secs(3600);
-const ABANDON_S3: Duration = Duration::from_secs(20);
+/// Les mêmes, pour un disque du réseau : un S3 facture chaque requête, un NAS doit pouvoir
+/// dormir.
+const RYTHME_LOIN: Duration = Duration::from_secs(3600);
+/// Temps laissé à un disque du réseau : il faut d'abord le joindre, ou le monter.
+const ABANDON_LOIN: Duration = Duration::from_secs(20);
 /// Ce qui est gardé en mémoire.
 const HISTOIRE: Duration = Duration::from_secs(24 * 3600);
 /// Et au plus : 24 h de mesures, plus celles demandées.
@@ -106,13 +108,13 @@ pub struct Mesure {
     pub a: SystemTime,
 }
 
-/// Ce qu'un stockage S3 dit de lui. `None` : il ne répond pas à la question.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Ce qu'un stockage S3 dit de lui.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Garanties {
-    /// Il garde ce qui est effacé ou remplacé.
+    /// Il garde ce qui est effacé ou remplacé. `None` : il ne le dit pas.
     pub versions: Option<bool>,
-    /// La clé d'accès peut effacer aussi ce qu'il garde.
-    pub efface: Option<bool>,
+    /// La clé d'accès peut effacer aussi ce qu'il garde. Sinon, pourquoi on ne le sait pas.
+    pub efface: Result<bool, String>,
 }
 
 /// État d'un disque.
@@ -144,7 +146,7 @@ pub struct Resume {
     /// Écriture médiane.
     pub mediane: Option<Duration>,
     /// La plus longue des écritures, prises une à une. Un abandon compte pour
-    /// [`ABANDON`], même s'il a duré plus.
+    /// ce qui lui était laissé, même s'il a duré plus.
     pub pire: Option<Duration>,
     /// Lecture médiane.
     pub lecture: Option<Duration>,
@@ -167,6 +169,8 @@ pub struct Suivi {
     travail: bool,
     /// Sur cette machine.
     ici: bool,
+    /// Temps laissé à une mesure.
+    abandon: Duration,
     mesures: VecDeque<Mesure>,
     /// Mesures abandonnées.
     silences: VecDeque<SystemTime>,
@@ -465,6 +469,7 @@ impl Suivi {
             debut: None,
             travail,
             ici,
+            abandon: ABANDON,
             mesures: VecDeque::new(),
             silences: VecDeque::new(),
             rate: None,
@@ -514,7 +519,7 @@ impl Suivi {
         let lectures: Vec<_> = gardees().map(|m| m.lecture).collect();
         let silences = self.silences.iter();
         let silences: Vec<_> = silences.filter(|a| recente(**a, maintenant)).collect();
-        let abandon = (!silences.is_empty()).then_some(ABANDON);
+        let abandon = (!silences.is_empty()).then_some(self.abandon);
         let pire = gardees().map(|m| m.pire).chain(abandon).max();
         let mediane = (!ecritures.is_empty()).then(|| milieu(ecritures));
         let etat = match &self.rate {
@@ -678,8 +683,12 @@ impl Ligne {
         !self.travail && self.ici && self.sorte == "vm"
     }
 
-    fn s3(&self) -> bool {
-        self.sorte == "s3"
+    fn suivi(&self) -> Suivi {
+        let mut s = Suivi::new(self.travail, self.meme());
+        if self.sorte != "vm" {
+            s.abandon = ABANDON_LOIN;
+        }
+        s
     }
 }
 
@@ -701,8 +710,8 @@ impl Mesureur {
         !self.state.read().list(Kind::Disque, None).is_empty()
     }
 
-    /// Mesure toutes les 5 minutes, tant qu'un disque est déclaré ; un stockage S3, toutes
-    /// les heures.
+    /// Mesure toutes les 5 minutes, tant qu'un disque est déclaré ; un disque du réseau,
+    /// toutes les heures.
     pub async fn tourner(&self) {
         let mut rythme = tokio::time::interval(RYTHME);
         rythme.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -711,7 +720,7 @@ impl Mesureur {
             if self.periodique() {
                 let lignes = self.lignes();
                 let dues = lignes.iter().map(async |l| {
-                    if !l.s3() || self.passe(l, RYTHME_S3).await {
+                    if l.sorte == "vm" || self.passe(l, RYTHME_LOIN).await {
                         self.sonder(l, true).await;
                     }
                 });
@@ -795,7 +804,7 @@ impl Mesureur {
     fn suivi(&self, l: &Ligne, cible: &Cible) -> Arc<tokio::sync::Mutex<Un>> {
         let neuf = || Un {
             cible: cible.clone(),
-            suivi: Suivi::new(l.travail, l.meme()),
+            suivi: l.suivi(),
             cours: None,
             dernier: None,
         };
@@ -819,7 +828,7 @@ impl Mesureur {
         }
         if un.cible != *cible {
             un.cible = cible.clone();
-            un.suivi = Suivi::new(l.travail, l.meme());
+            un.suivi = l.suivi();
             un.dernier = None;
         }
         if !force && un.dernier.is_some_and(|t| t.elapsed() < FRAICHE) {
@@ -829,9 +838,9 @@ impl Mesureur {
         let tache = tokio::spawn((self.sonde)(cible.clone(), ordre));
         // Gardée avant d'attendre : un appel abandonné ne l'oublie pas.
         let (tache, _) = un.cours.insert((tache, Some(tuer)));
-        let abandon = match l.s3() {
-            true => self.abandon.max(ABANDON_S3),
-            false => self.abandon,
+        let abandon = match l.sorte {
+            "vm" => self.abandon,
+            _ => self.abandon.max(ABANDON_LOIN),
         };
         match tokio::time::timeout(abandon, tache).await {
             Ok(r) => {
@@ -1007,21 +1016,35 @@ impl Mesureur {
     }
 }
 
-/// Ce qui laisserait un pirate effacer les copies d'un stockage S3.
-fn peser(g: &Garanties) -> Option<String> {
-    let quoi = match (g.versions, g.efface) {
-        (Some(false), _) => {
-            "versionnage absent du seau : qui a la clé peut effacer les copies pour de bon"
+/// Ce qui laisserait un pirate effacer les copies d'un stockage S3, ou ce qu'on n'a pas pu
+/// savoir.
+fn peser(g: &Garanties) -> Vec<String> {
+    let mut dits = Vec::new();
+    match g.versions {
+        // Le reste n'y change rien.
+        Some(false) => {
+            return vec![
+                "versionnage absent du seau : qui a la clé peut effacer les copies pour de bon"
+                    .to_owned(),
+            ];
         }
-        (_, Some(true)) => {
-            "la clé peut effacer aussi les anciennes versions : retirez-lui `s3:DeleteObjectVersion`"
-        }
-        (None, _) => {
+        Some(true) => {}
+        None => dits.push(
             "versionnage du seau inconnu : donnez à la clé `s3:GetBucketVersioning`, ou regardez-le vous-même"
-        }
-        (Some(true), _) => return None,
-    };
-    Some(quoi.to_owned())
+                .to_owned(),
+        ),
+    }
+    match &g.efface {
+        Ok(false) => {}
+        Ok(true) => dits.push(
+            "la clé peut effacer aussi les anciennes versions : retirez-lui `s3:DeleteObjectVersion`"
+                .to_owned(),
+        ),
+        Err(e) => dits.push(format!(
+            "pas vérifié si la clé peut effacer les anciennes versions, parce que : {e}"
+        )),
+    }
+    dits
 }
 
 fn en_ms(d: Option<Duration>) -> Value {
