@@ -241,7 +241,8 @@ partout : seulement ce que cette machine voit. Avec `--cluster`, vos autres mach
 Dès qu'un disque de sauvegarde est déclaré. `ruche sauvegarde`, `ruche status`, `ruche doctor`,
 `ruche monitor` et les alertes disent la même chose, chaque machine pour ses propres copies.
 
-- `R1670` : deux copies prévues de suite ont manqué, ou une seule que rien n'a refaite en un jour. Le
+- `R1670` : deux copies prévues de suite ont manqué, ou une seule que rien n'a refaite en un jour ; ou
+  la machine s'éteint à chaque fois avant la fin de la copie. Le
   détail dit pour quels services, depuis quand, et pourquoi. Avant cela, `ruche sauvegarde` montre
   déjà l'échec et l'heure du nouvel essai.
 - `W1671` : la dernière copie complète est trop vieille. Les suivantes sont écrites, mais il y manque
@@ -251,7 +252,8 @@ Dès qu'un disque de sauvegarde est déclaré. `ruche sauvegarde`, `ruche status
   emporterait tout. Une autre machine, un S3 ou un NFS suffit. Vous gardez un second disque ailleurs ?
   Ruche ne peut pas le savoir : `sudo ruche alerte set --sans W1673`.
 - `W1674` : le disque sera plein dans 14 jours ou moins, d'après la place libre après chaque jour de
-  copies. Seulement si la baisse est régulière, sur 5 jours au moins.
+  copies. Seulement si la baisse est régulière, sur 5 jours au moins. Une fois dit, il le reste tant
+  que ce n'est pas à plus de 21 jours.
 - `W1675` : [le ménage ne peut plus se faire](reference-sauvegarde.md#quand-le-ménage-refuse). Les copies
   continuent, mais les vieilles restent.
 

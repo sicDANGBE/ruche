@@ -29,6 +29,8 @@ const RELEVE: u64 = 20 * 3600;
 const RELEVES: usize = 5;
 /// Un disque plein plus tard que cela ne se dit pas : la corbeille se videra d'ici là.
 const BIENTOT: f64 = 14.0;
+/// Une fois dit, il l'est jusqu'à ce que ce soit nettement plus loin.
+const LOIN: f64 = 21.0;
 /// Part des écarts que la droite doit expliquer pour qu'une tendance soit nette.
 const NETTE: f64 = 0.9;
 
@@ -92,18 +94,32 @@ pub struct Suivi {
     pub essai: Essai,
     /// Dernière copie sans rien qui manque, ni alerte.
     pub bonne: Option<Compte>,
-    /// Passages prévus de suite sans une telle copie, et l'heure du premier. Un nouvel
-    /// essai du même passage ne compte pas.
+    /// Passages prévus de suite sans une telle copie, et l'heure du premier, fini ou coupé.
+    /// Un nouvel essai du même passage ne compte pas.
     #[serde(default)]
     pub manques: u32,
     #[serde(default)]
     pub depuis: u64,
+    /// Passages coupés en route par un arrêt, depuis la dernière bonne.
+    #[serde(default)]
+    pub coupures: u32,
     /// Ce qui a fait manquer la dernière. Reste pendant qu'une autre est essayée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub echec: Option<Echec>,
 }
 
 impl Suivi {
+    fn neuf(essai: Essai) -> Self {
+        Suivi {
+            essai,
+            bonne: None,
+            manques: 0,
+            depuis: 0,
+            coupures: 0,
+            echec: None,
+        }
+    }
+
     /// Pourquoi la dernière copie n'a pas été faite, si elle ne l'a pas été.
     pub fn ratee(&self) -> Option<&Echec> {
         match &self.essai {
@@ -120,6 +136,9 @@ pub struct Remplissage {
     total: u64,
     /// Heure en secondes Unix, et octets libres.
     releves: Vec<(u64, u64)>,
+    /// Il a été dit bientôt plein.
+    #[serde(default)]
+    dit: bool,
 }
 
 impl Remplissage {
@@ -129,19 +148,31 @@ impl Remplissage {
         if self.total != total || autre {
             *self = Remplissage {
                 total,
-                releves: vec![],
+                ..Remplissage::default()
             };
         }
         if self.releves.last().is_none_or(|(d, _)| quand - d >= RELEVE) {
             self.releves.push((quand, libre));
             let trop = self.releves.len().saturating_sub(JOURS);
             self.releves.drain(..trop);
+            self.dit = match (self.dit, self.estimer()) {
+                (_, None) => false,
+                (false, Some((reste, nette))) => nette && reste <= BIENTOT,
+                (true, Some((reste, _))) => reste <= LOIN,
+            };
         }
     }
 
-    /// Jours avant qu'il soit plein, si les relevés le montrent nettement.
-    #[allow(clippy::cast_precision_loss)]
+    /// Jours avant qu'il soit plein, si les relevés l'ont montré nettement.
     pub fn plein_dans(&self) -> Option<u64> {
+        let (reste, _) = self.estimer().filter(|_| self.dit)?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(reste as u64)
+    }
+
+    /// Jours qui restent si la place baisse, et si la baisse est régulière.
+    #[allow(clippy::cast_precision_loss)]
+    fn estimer(&self) -> Option<(f64, bool)> {
         let (debut, _) = *self.releves.first()?;
         let (_, libre) = *self.releves.last()?;
         if self.releves.len() < RELEVES {
@@ -162,12 +193,10 @@ impl Remplissage {
             somme(&|x, y| x * y),
             somme(&|_, y| y * y),
         );
-        if xy >= 0.0 || xx == 0.0 || xy * xy < NETTE * xx * yy {
+        if xy >= 0.0 || xx == 0.0 {
             return None;
         }
-        let reste = libre as f64 / (-xy / xx);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        (reste <= BIENTOT).then_some(reste as u64)
+        Some((libre as f64 / (-xy / xx), xy * xy >= NETTE * xx * yy))
     }
 }
 
@@ -238,22 +267,21 @@ impl Suivis {
         self.changer(|t| {
             let disques = t.entry(service.to_owned()).or_default();
             let avant = disques.remove(disque);
-            let (bonne, manques, depuis, echec) = match (&essai, avant) {
-                (Essai::Faite(c), _) if c.bonne() => (Some(c.clone()), 0, 0, None),
-                (_, Some(s)) => (s.bonne, s.manques, s.depuis, s.echec),
-                (_, None) => (None, 0, 0, None),
-            };
             let echec = match &essai {
                 Essai::Manquee(_, e) => Some(e.clone()),
                 Essai::Faite(_) => None,
-                Essai::EnCours(_) => echec,
+                Essai::EnCours(_) => avant.as_ref().and_then(|s| s.echec.clone()),
             };
-            let suivi = Suivi {
-                essai,
-                bonne,
-                manques,
-                depuis,
-                echec,
+            let suivi = match (&essai, avant) {
+                (Essai::Faite(c), _) if c.bonne() => Suivi {
+                    bonne: Some(c.clone()),
+                    ..Suivi::neuf(essai)
+                },
+                (_, Some(s)) => Suivi { essai, echec, ..s },
+                (_, None) => Suivi {
+                    echec,
+                    ..Suivi::neuf(essai)
+                },
             };
             disques.insert(disque.to_owned(), suivi);
         });
@@ -266,11 +294,25 @@ impl Suivis {
             let suivi = t.get_mut(service).and_then(|d| d.get_mut(disque));
             let bon = |s: &Suivi| matches!(&s.essai, Essai::Faite(c) if c.bonne());
             if let Some(s) = suivi.filter(|s| !bon(s)) {
-                if s.manques == 0 {
+                if s.depuis == 0 {
                     s.depuis = quand;
                 }
                 s.manques = s.manques.saturating_add(1);
             }
+        });
+    }
+
+    /// Un passage prévu, commencé à cette heure, a été coupé avant d'avoir fini celle-ci.
+    pub fn coupee(&self, service: &str, disque: &str, quand: u64) {
+        self.changer(|t| {
+            let disques = t.entry(service.to_owned()).or_default();
+            let neuf = || Suivi::neuf(Essai::Manquee(quand, interrompue()));
+            let s = disques.entry(disque.to_owned()).or_insert_with(neuf);
+            if s.depuis == 0 {
+                s.depuis = quand;
+            }
+            s.coupures = s.coupures.saturating_add(1);
+            s.echec = Some(interrompue());
         });
     }
 
@@ -367,5 +409,30 @@ mod tests {
         let mut r = Remplissage::default();
         (0..10).for_each(|i| r.relever(1_800_000_000 + i, ((100 - i) * GIO, 1000 * GIO)));
         assert_eq!(r.releves.len(), 1);
+    }
+
+    /// Autour de 14 jours, il ne va pas et vient d'un jour à l'autre.
+    #[test]
+    fn full_disk_warning_does_not_flicker() {
+        let mut r = Remplissage::default();
+        let mut jour = 0;
+        let mut releve = |libre: u64| {
+            r.relever(1_800_000_000 + jour * JOUR, (libre * GIO, 5000 * GIO));
+            jour += 1;
+            r.plein_dans()
+        };
+        let mut vus = vec![];
+        for libre in [205, 195, 185, 175, 165, 155, 145, 135] {
+            vus.push(releve(libre));
+        }
+        assert_eq!(vus[..6], [None; 6]);
+        assert_eq!(vus[7], Some(13));
+        // La baisse ralentit un peu : 15 jours, puis 17.
+        for libre in [131, 129] {
+            assert!(releve(libre).is_some(), "{libre}");
+        }
+        // On a fait de la place.
+        assert_eq!(releve(900), None);
+        assert_eq!(releve(890), None);
     }
 }

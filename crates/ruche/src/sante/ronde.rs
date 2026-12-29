@@ -130,6 +130,10 @@ fn pareil(a: &(String, String), b: &(String, String)) -> bool {
     let nom = |t: &str| t.split(' ').next().map(str::to_owned);
     if copie(&a.0) {
         // Un service, puis d'autres : la même panne du même disque.
+        // Écrite, mais incomplète : ce n'est pas réglé, et l'autre annonce le dit.
+        if [&*a.0, &*b.0] == ["W1671", "R1670"] {
+            return true;
+        }
         let fin = |x: &str, y: &str| x.starts_with("copies ") && y.ends_with(x);
         return a.0 == b.0 && (fin(&a.1, &b.1) || fin(&b.1, &a.1));
     }
@@ -491,6 +495,19 @@ mod tests {
         // Un disque revient, pas l'autre.
         assert!(t(&[tous]).is_empty());
         assert_eq!(t(&[tous]), ["-R1670"]);
+    }
+
+    /// Une copie enfin écrite, mais incomplète : l'annonce de la seconde suffit.
+    #[test]
+    fn incomplete_copy_is_not_a_missed_one_fixed() {
+        let mut r = Ronde::default();
+        let mut t = |l: &[&str]| dits(r.comparer(vu(l), 0));
+        assert_eq!(t(&["R1670"]), ["+R1670"]);
+        assert_eq!(t(&["W1671"]), ["+W1671"]);
+        assert!(t(&["W1671"]).is_empty());
+        // Un autre problème de copies ne le cache pas.
+        assert!(t(&["W1673"]).contains(&"+W1673".to_owned()));
+        assert_eq!(t(&["W1673"]), ["-W1671"]);
     }
 
     #[test]

@@ -694,6 +694,8 @@ impl Coffre {
                     (e.to_string(), 1)
                 }
             };
+            // `--renoncer` ou `--annuler` : une copie qui attendait peut partir.
+            self.horaires.revoir.notify_one();
             let (raison, code) = fait;
             let _ = poste.0.send(Trame::Cloture { raison, code }).await;
         });

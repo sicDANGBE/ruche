@@ -90,6 +90,13 @@ impl Essais {
             .count()
     }
 
+    /// Copies de ce service dans le dépôt.
+    async fn relire_les(&self, service: &str) -> usize {
+        let l = self.relire().await.into_iter();
+        l.filter(|i| i["tags"].to_string().contains(service))
+            .count()
+    }
+
     fn reste(&self) -> Value {
         ligne(&self.coffre)["reste"].clone()
     }
@@ -439,5 +446,43 @@ async fn new_server_starts_before_the_end_too() {
     for i in 0..VIDEOS {
         let lu = std::fs::read_to_string(v.join(format!("videos/{i}")));
         assert_eq!(lu.unwrap(), video(i));
+    }
+}
+
+/// Une copie prévue pendant que des fichiers arrivent encore attend, elle n'est pas
+/// manquée : la ligne du service le dit. Elle part dès la fin, ou dès qu'on renonce.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn due_copy_waits_for_the_end_of_the_restore() {
+    use super::horaire::{Fausse, HEURE, JOUR, NUIT, prevue, suivre};
+    for renonce in [false, true] {
+        let e = Essais::new().await;
+        e.repartir().await;
+        e.disque_a(HEURE).await;
+        let h = Fausse::new(NUIT - 3600);
+        let boucle = suivre(&e.coffre, &h, &e.audit);
+        prevue(&e, &e.coffre, "m/site", NUIT).await;
+        for nuit in 0..3 {
+            h.passe(NUIT + nuit * JOUR);
+            prevue(&e, &e.coffre, "m/site", NUIT + (nuit + 1) * JOUR).await;
+        }
+        let s = e.essai("site");
+        assert_eq!((s.echec.unwrap().code.as_str(), s.manques), ("R1750", 0));
+        let dits = e.coffre.problemes();
+        assert!(dits.iter().all(|p| p["code"] != "R1670"), "{dits:?}");
+        assert!(e.coffre.alertes().contains_key("m/site"));
+        if renonce {
+            assert_eq!(e.dire_oui(renoncer()).await.1, 0);
+        } else {
+            e.hote.retenue.store(false, SeqCst);
+        }
+        // Sans que l'horloge avance.
+        attendre(|| e.coffre.suivis().faite("m/site", "coffre")).await;
+        prevue(&e, &e.coffre, "m/site", NUIT + 3 * JOUR).await;
+        assert_eq!(
+            e.relire_les("m/site").await,
+            2,
+            "avant, puis une seule fois"
+        );
+        boucle.abort();
     }
 }

@@ -13,9 +13,9 @@ use super::super::machine::MACHINE;
 use super::*;
 
 /// 28 décembre 2026, 02:00 UTC : 03:00 à Paris.
-const NUIT: i64 = 1_798_423_200;
-const JOUR: i64 = 24 * 3600;
-const HEURE: &str = "heure = \"03:00\"\nfuseau = \"Europe/Paris\"\n";
+pub(super) const NUIT: i64 = 1_798_423_200;
+pub(super) const JOUR: i64 = 24 * 3600;
+pub(super) const HEURE: &str = "heure = \"03:00\"\nfuseau = \"Europe/Paris\"\n";
 
 #[derive(Debug, Clone, Copy)]
 struct Temps {
@@ -26,10 +26,10 @@ struct Temps {
 
 /// Avancée ou déréglée à la main.
 #[derive(Debug)]
-struct Fausse(watch::Sender<Temps>, watch::Sender<Montes>);
+pub(super) struct Fausse(watch::Sender<Temps>, watch::Sender<Montes>);
 
 impl Fausse {
-    fn new(heure: i64) -> Arc<Self> {
+    pub(super) fn new(heure: i64) -> Arc<Self> {
         let t = Temps {
             heure,
             ecoule: 0,
@@ -39,7 +39,7 @@ impl Fausse {
     }
 
     /// Le temps passe jusqu'à cette heure.
-    fn passe(&self, heure: i64) {
+    pub(super) fn passe(&self, heure: i64) {
         self.0.send_modify(|t| {
             t.ecoule += u64::try_from(heure - t.heure).unwrap();
             t.heure = heure;
@@ -100,14 +100,18 @@ impl Horloge for Fausse {
     }
 }
 
-fn suivre(coffre: &Arc<Coffre>, h: &Arc<Fausse>, audit: &Arc<FileTrail>) -> JoinHandle<()> {
+pub(super) fn suivre(
+    coffre: &Arc<Coffre>,
+    h: &Arc<Fausse>,
+    audit: &Arc<FileTrail>,
+) -> JoinHandle<()> {
     let (coffre, h, audit) = (coffre.clone(), h.clone(), audit.clone());
     tokio::spawn(async move { coffre.suivre_l_horaire(&*h, &*audit).await })
 }
 
 impl Essais {
     /// Le disque `coffre`, avec cet horaire.
-    async fn disque_a(&self, quand: &str) {
+    pub(super) async fn disque_a(&self, quand: &str) {
         let dossier = self.disque.path().display();
         self.poser(&format!(
             "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"coffre\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"ici\"\ndossier = \"{dossier}\"\nusage = \"sauvegarde\"\n{quand}",
@@ -143,7 +147,7 @@ impl Essais {
 }
 
 /// Attend que la prochaine copie prévue soit à cette heure.
-async fn prevue(e: &Essais, coffre: &Coffre, service: &str, heure: i64) {
+pub(super) async fn prevue(e: &Essais, coffre: &Coffre, service: &str, heure: i64) {
     attendre(|| e.copie_de(coffre, service)["prochaine"] == heure).await;
 }
 
@@ -810,4 +814,138 @@ async fn a_copy_in_progress_is_known_until_its_end() {
     std::fs::write(&va, "").unwrap();
     copie.await.unwrap().unwrap();
     assert_eq!(e.coffre.occupation(), None);
+}
+
+/// Deux nuits de suite, l'état de Ruche seul ne part pas : l'horaire est celui du service,
+/// qui, lui, est copié. Sans l'état, on ne remonte pas le serveur : c'est dit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_missed_with_a_service_schedule_is_told() {
+    let e = Essais::new().await;
+    e.fichiers("site", HEURE).await;
+    let h = Fausse::new(NUIT - 3600);
+    let boucle = suivre(&e.coffre, &h, &e.audit);
+    prevue(&e, &e.coffre, "m/site", NUIT).await;
+    let images = crate::driver::Paths::under(e.env.dir.path()).images;
+    std::fs::write(images.join("services.json"), "abime").unwrap();
+    let etat = || e.coffre.suivis().lire()[MACHINE]["coffre"].clone();
+    let dit = || dits(&e).into_iter().find(|(c, _)| c == "R1670");
+    h.passe(NUIT);
+    prevue(&e, &e.coffre, "m/site", NUIT + JOUR).await;
+    assert_eq!(etat().manques, 1, "{:?}", etat());
+    h.passe(NUIT + JOUR);
+    prevue(&e, &e.coffre, "m/site", NUIT + 2 * JOUR).await;
+    assert!(e.essai("site").bonne.is_some());
+    assert_eq!((etat().manques, e.essai("site").manques), (2, 0));
+    assert!(dit().unwrap().1.starts_with("ruche/machine"), "{:?}", dit());
+    boucle.abort();
+}
+
+/// Un serveur éteint chaque soir en pleine copie : rien n'est raté pour de bon, et rien
+/// n'est jamais copié. Dit au bout d'un jour, pas dès la première coupure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_cut_night_after_night_is_told() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    // Ce qui rate avant la coupure compte aussi, une fois par nuit.
+    e.export("a", "exit 3").await;
+    let la = e.env.dir.path().join("la");
+    e.export("b", &format!("touch {}; sleep 60", la.display()))
+        .await;
+    e.export("c", "echo jamais atteint").await;
+    // La nuit du passage, comptée en vrai : l'âge se mesure à l'heure de la machine.
+    let hier = SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+    let hier = hier
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let debut = hier - (hier - NUIT).rem_euclid(JOUR);
+    let mut coffre = e.coffre.clone();
+    let r1670 = |c: &Coffre| {
+        let p = c.problemes().into_iter().find(|p| p["code"] == "R1670");
+        p.map(|p| p["detail"].as_str().unwrap().to_owned())
+    };
+    for nuit in 0..3 {
+        // Vu la veille, éteint pendant la copie, rallumé le soir.
+        let h = Fausse::new(debut + nuit * JOUR - 3600);
+        if nuit > 0 {
+            coffre = e.avec(ici(&e.env, &e.local, &e.audit), e.env.ring.clone());
+        }
+        let boucle = suivre(&coffre, &h, &e.audit);
+        if nuit == 0 {
+            prevue(&e, &coffre, "m/b", debut).await;
+            h.passe(debut);
+        } else {
+            attendre(|| !e.copie_de(&coffre, "m/b")["prochaine"].is_null()).await;
+            if nuit == 1 {
+                // « a » a raté pour de bon ; une seule coupure, elle, n'est pas dite.
+                let detail = r1670(&coffre).unwrap_or_default();
+                assert!(!detail.contains("R1725"), "{detail}");
+            }
+            h.passe(debut + nuit * JOUR);
+        }
+        attendre(|| la.exists()).await;
+        match nuit {
+            // Coupure de courant : rien n'est noté, le suivi reste « en cours ».
+            1 => {
+                boucle.abort();
+                let _ = boucle.await;
+            }
+            _ => {
+                coffre.arreter().await;
+                boucle.await.unwrap();
+            }
+        }
+        std::fs::remove_file(&la).unwrap();
+    }
+    let coffre = e.avec(ici(&e.env, &e.local, &e.audit), e.env.ring.clone());
+    let h = Fausse::new(debut + 3 * JOUR - 3600);
+    let boucle = suivre(&coffre, &h, &e.audit);
+    attendre(|| !e.copie_de(&coffre, "m/b")["prochaine"].is_null()).await;
+    let detail = r1670(&coffre).expect("dit");
+    assert!(detail.contains("m/b, m/c : R1725"), "{detail}");
+    assert!(detail.contains("m/a : R1722"), "{detail}");
+    // Enfin finie : réglé.
+    for s in ["a", "b"] {
+        e.export(s, "echo bon").await;
+    }
+    h.passe(debut + 3 * JOUR);
+    attendre(|| r1670(&coffre).is_none()).await;
+    boucle.abort();
+}
+
+/// Une machine qui rejoint un cluster pendant sa copie ne sait plus un moment ce qu'elle
+/// fait tourner : le nouvel essai reste prévu.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_is_kept_while_the_placement_is_unknown() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    let [la, va] = ["la", "va"].map(|n| e.env.dir.path().join(n));
+    let script = format!(
+        "touch {}; while ! test -e {}; do sleep 0.05; done; echo a",
+        la.display(),
+        va.display()
+    );
+    e.export("base", &script).await;
+    let h = Fausse::new(NUIT - 3600);
+    let boucle = suivre(&e.coffre, &h, &e.audit);
+    prevue(&e, &e.coffre, "m/base", NUIT).await;
+    h.passe(NUIT);
+    attendre(|| la.exists()).await;
+    std::fs::create_dir(e.disque.path().join("gel")).unwrap();
+    std::fs::write(&va, "").unwrap();
+    let forme = Forme::Cluster { temoin: false };
+    e.env.state.changer_forme(forme).await.unwrap();
+    attendre(|| e.essai("base").echec.is_some_and(|e| e.code == "R1720")).await;
+    let essai = || {
+        let b = e.local.lire("coffre/horaire").unwrap().unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        v["essais"]["m/base"]["coffre"]["a"] == NUIT + 15 * MINUTE
+    };
+    attendre(essai).await;
+    // Son heure venue, il attend encore de savoir : ni perdu, ni lancé pour rien.
+    h.passe(NUIT + 20 * MINUTE);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(essai());
+    std::fs::remove_dir(e.disque.path().join("gel")).unwrap();
+    boucle.abort();
 }

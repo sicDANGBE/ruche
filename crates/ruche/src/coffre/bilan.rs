@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::Echec;
 use super::etat::{Essai, Suivi, secondes};
+use super::horaire::ATTEND;
 use super::machine::MACHINE;
 use super::service::{Coffre, destinations, disques, nom_machine};
 
@@ -53,9 +54,11 @@ fn nommer(noms: &[String]) -> String {
 }
 
 /// Deux passages prévus de suite sans copie complète, ou un seul que rien n'a refait en un
-/// jour : l'horaire est peut-être hebdomadaire.
+/// jour : l'horaire est peut-être hebdomadaire. De même deux passages coupés en route : une
+/// seule coupure se rattrape au retour.
 fn dure(s: &Suivi, maintenant: u64) -> bool {
-    s.manques >= 2 || (s.manques == 1 && maintenant.saturating_sub(s.depuis) >= JOUR)
+    let un = s.manques == 1 || s.coupures >= 2;
+    s.manques >= 2 || (un && maintenant.saturating_sub(s.depuis) >= JOUR)
 }
 
 fn manquees(disque: &str, m: &Manques) -> Probleme {
@@ -67,6 +70,7 @@ fn manquees(disque: &str, m: &Manques) -> Probleme {
         _ => sur,
     };
     let fois = match m.passages {
+        0 => "commencées, puis coupées à chaque fois".to_owned(),
         1 => "un passage".to_owned(),
         n => format!("{n} passages de suite"),
     };
@@ -81,7 +85,14 @@ fn manquees(disque: &str, m: &Manques) -> Probleme {
             ruche_core::utc(m.depuis * 1000),
             raisons.join(" ; ")
         ),
-        remede: causes.next().map_or("", |(e, _)| e.aide()).into(),
+        remede: match causes.next() {
+            Some((e, _)) if e.code == "R1725" => {
+                "laissez cette machine allumée jusqu'à la fin de la copie, ou choisissez une autre `heure`"
+            }
+            Some((e, _)) => e.aide(),
+            None => "",
+        }
+        .into(),
         dit: false,
     }
 }
@@ -127,8 +138,10 @@ impl Coffre {
             let Some(s) = suivi.filter(|s| dure(s, maintenant)) else {
                 return;
             };
-            // Arrêté exprès, il ne peut rien exporter : ses données ne changent pas.
-            let Some(e) = s.echec.as_ref().filter(|e| !arrete || e.code != "R1722") else {
+            // Arrêté exprès, il ne peut rien exporter : ses données ne changent pas. Et une
+            // copie qui attend la fin d'une restauration est sur la ligne du service.
+            let vaut = |e: &&Echec| e.code != ATTEND && (!arrete || e.code != "R1722");
+            let Some(e) = s.echec.as_ref().filter(vaut) else {
                 return;
             };
             let siens = manques.entry(disque.to_owned()).or_insert(Manques {
@@ -187,7 +200,7 @@ impl Coffre {
                 .max();
             // Une autre, en cours, ne change encore rien.
             let faite = |s: &&Suivi| match s.essai {
-                Essai::Faite(_) => true,
+                Essai::Faite(_) => s.echec.is_none(),
                 Essai::EnCours(_) => s.manques > 0 && s.echec.is_none(),
                 Essai::Manquee(..) => false,
             };

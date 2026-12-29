@@ -46,6 +46,10 @@ L'horaire s'écrit dans un `disque`, ou dans `[sauvegarde]` d'un service : `heur
 - Après un arrêt de la machine, un déverrouillage, ou un arrêt de Ruche en pleine copie : une seule
   copie rattrape tout, 5 minutes après, le temps que les services reviennent. Un passage coupé ne
   refait pas les services déjà copiés.
+- Coupée ainsi plusieurs fois sans jamais finir, elle est annoncée au bout d'un jour (`R1670`) :
+  laissez la machine allumée plus longtemps, ou changez l'`heure`.
+- Une copie prévue pendant que la restauration du service continue n'est pas manquée : elle part dès
+  que tout est arrivé, ou dès `--renoncer`.
 - Écrire, changer ou remettre un horaire ne lance rien pour une heure déjà passée.
 - Changement d'heure : une copie par jour, même si 02:30 n'existe pas cette nuit-là ou existe deux
   fois. `toutes_les` se compte depuis minuit UTC.

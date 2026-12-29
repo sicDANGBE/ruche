@@ -403,8 +403,9 @@ impl Cluster {
         verrou(&self.conduite).attend = None;
         if let Some(quoi) = reste {
             ruche_journal::warn!(
-                "mise à jour vers la {vers} : {} dure encore, elle est coupée ; une copie prévue repartira seule",
-                une(quoi)
+                "mise à jour vers la {vers} : {} dure encore, elle est coupée ; {}",
+                une(quoi),
+                update::apres_coupure(quoi)
             );
         }
     }

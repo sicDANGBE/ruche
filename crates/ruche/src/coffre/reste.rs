@@ -414,6 +414,8 @@ impl Coffre {
             fait.laisses,
             fait.manquants_total
         );
+        // Une copie due pendant ce temps part maintenant.
+        self.horaires.revoir.notify_one();
         Ok(())
     }
 

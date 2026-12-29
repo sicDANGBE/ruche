@@ -43,6 +43,9 @@ const RELECTURE: i64 = 3600;
 /// Attente avant chaque nouvel essai, en secondes ; la dernière se répète.
 const ESSAIS: [i64; 4] = [15 * 60, 30 * 60, 3600, 2 * 3600];
 
+/// Une restauration n'est pas finie : la copie attend, elle n'est pas manquée.
+pub(super) const ATTEND: &str = "R1750";
+
 /// L'heure, et de quoi l'attendre.
 pub trait Horloge: Send + Sync {
     /// Heure de la machine, en secondes depuis 1970. Elle peut sauter.
@@ -173,6 +176,13 @@ struct Agenda {
     /// Copies ratées, à réessayer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     essais: Par<Essai>,
+    /// Passage commencé, et ce qu'il n'a pas encore fait. Vide hors d'un passage, sauf si un
+    /// arrêt l'a coupé.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    depart: Option<(i64, Dus)>,
+    /// Copies dues qui attendent la fin d'une restauration (`R1750`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    attend: Dus,
 }
 
 /// Ce que donne un regard sur l'agenda.
@@ -214,6 +224,42 @@ impl Agenda {
         garder(&mut self.essais, |s, d, _| {
             !horaires(voulus, s, d).is_empty()
         });
+        garder(&mut self.attend, |s, d, _| {
+            voulus.get(s).is_some_and(|v| v.contains_key(d))
+        });
+    }
+
+    /// Ajoute à ce qui est dû les copies qui n'attendent plus la fin d'une restauration,
+    /// sauf celles faites à la main depuis.
+    fn reprendre(
+        &mut self,
+        dus: &mut Dus,
+        attend: impl Fn(&str) -> bool,
+        faite: impl Fn(&str, &str) -> bool,
+        ici: i64,
+    ) {
+        garder(&mut self.attend, |s, d, _| !faite(s, d));
+        self.attend.retain(|service, disques| {
+            if attend(service) {
+                return true;
+            }
+            let siens = dus.entry(service.clone()).or_default();
+            for d in disques.keys() {
+                siens.entry(d.clone()).or_insert(ici);
+            }
+            // Gardé jusqu'à la fin du passage : un arrêt peut le couper.
+            true
+        });
+    }
+
+    /// Ces copies d'un passage sont faites, réussies ou non.
+    fn finir(&mut self, faits: &Dus) {
+        self.traiter(faits);
+        let reste = |s: &str, d: &str| faits.get(s).is_none_or(|v| !v.contains_key(d));
+        if let Some((_, partis)) = &mut self.depart {
+            garder(partis, |s, d, _| reste(s, d));
+        }
+        garder(&mut self.attend, |s, d, _| reste(s, d));
     }
 
     /// Ne garde que les essais encore à faire : ni ceux qu'un passage dû remplace, ni ceux
@@ -475,21 +521,35 @@ impl Coffre {
             placement.borrow_and_update();
             let maintenant = horloge.maintenant();
             let machine = self.state.vue().map_or(1, |v| v.id);
+            let ici = decalage(machine);
             // Sans placement, rien n'est prévu ni oublié : son annonce réveille.
             let mut regard = Regard::default();
-            if let Some(voulus) = self.horaires_voulus() {
+            let voulus = self.horaires_voulus();
+            if let Some(voulus) = &voulus {
                 let avant = agenda.clone();
-                regard = agenda.regarder(&voulus, maintenant, decalage(machine));
+                regard = agenda.regarder(voulus, maintenant, ici);
+                let attend = |s: &str| self.sans_reste(s).is_err();
+                let faite = |s: &str, d: &str| self.suivis.faite(s, d);
+                agenda.reprendre(&mut regard.dus, attend, faite, maintenant - ici);
+                if let Some((quand, partis)) = agenda.depart.take() {
+                    let du =
+                        |s: &str, d: &str| regard.dus.get(s).is_some_and(|v| v.contains_key(d));
+                    for (s, d) in couples(&partis).filter(|(s, d)| du(s, d)) {
+                        self.suivis.coupee(s, d, u64::try_from(quand).unwrap_or(0));
+                    }
+                }
                 if agenda != avant {
                     agenda.ecrire(&self.ici.local);
                 }
             }
             let Regard { dus, a_venir } = regard;
-            let ici = decalage(machine);
             let avant = agenda.essais.clone();
             // Une copie en cours, lancée à la main, n'a encore rien donné.
             let ratee = |s: &str, d: &str| !self.suivis.faite(s, d);
-            let prets = agenda.essais_prets(&dus, ratee, maintenant);
+            let prets = match voulus {
+                Some(_) => agenda.essais_prets(&dus, ratee, maintenant),
+                None => Dus::new(),
+            };
             if agenda.essais != avant {
                 agenda.ecrire(&self.ici.local);
             }
@@ -529,32 +589,37 @@ impl Coffre {
                     true => (&prets, Pourquoi::Encore),
                 };
                 montes = horloge.montes();
-                self.passer(faits, pourquoi, &mut agenda, audit).await;
+                let mut comptes = self
+                    .passer(faits, pourquoi, &mut agenda, horloge, audit)
+                    .await;
                 // Coupé par l'arrêt : ce qui n'est pas fait partira au retour.
                 if !*arret.borrow() {
-                    let maintenant = horloge.maintenant();
+                    let mut reste = faits.clone();
+                    // L'état part avec les services, même quand l'horaire est à eux.
+                    for d in self.vers_l_etat(faits) {
+                        let etat = reste.entry(MACHINE.into()).or_default();
+                        etat.entry(d).or_insert(maintenant - ici);
+                    }
+                    reste.retain(|s, _| !comptes.contains_key(s));
                     if pourquoi == Pourquoi::Heure {
-                        agenda.traiter(faits);
+                        self.compter(&reste, &mut agenda, horloge);
                         agenda.etat.clear();
-                        let quand = u64::try_from(maintenant).unwrap_or(0);
-                        for (s, d) in couples(faits) {
-                            self.suivis.passage(s, d, quand);
-                        }
+                        agenda.depart = None;
                     }
-                    let mut faits = faits.clone();
-                    for d in self.vers_l_etat(&faits) {
-                        let etat = faits.entry(MACHINE.into()).or_default();
-                        etat.entry(d).or_insert(maintenant);
-                    }
-                    let voulus = self.horaires_voulus().unwrap_or_default();
-                    let echec = |s: &str, d: &str| self.suivis.ratee(s, d);
-                    agenda.reessayer(&faits, pourquoi, &voulus, echec, (maintenant, ici));
-                    agenda.ecrire(&self.ici.local);
+                    comptes.extend(reste);
                 }
+                // Le placement peut être devenu inconnu entre-temps.
+                let voulus = self.horaires_voulus().or(voulus).unwrap_or_default();
+                let echec = |s: &str, d: &str| self.suivis.ratee(s, d);
+                let quand = (horloge.maintenant(), ici);
+                agenda.reessayer(&comptes, pourquoi, &voulus, echec, quand);
+                agenda.ecrire(&self.ici.local);
                 continue;
             }
 
-            let essais = agenda.essais.values().flat_map(BTreeMap::values);
+            // Sans placement, ils attendent son annonce.
+            let essais = agenda.essais.values().filter(|_| voulus.is_some());
+            let essais = essais.flat_map(BTreeMap::values);
             let passages = a_venir.values().flat_map(BTreeMap::values).copied();
             let mut reveil = passages.chain(essais.map(|e| e.a)).min();
             if self.state.en_cluster() && self.a_un_disque() {
@@ -629,8 +694,33 @@ impl Coffre {
         !self.state.read().list(Kind::Disque, None).is_empty()
     }
 
-    /// Un passage : le même chemin que `ruche sauvegarde lancer`, au nom de Ruche.
-    async fn passer(&self, dus: &Dus, pourquoi: Pourquoi, agenda: &mut Agenda, audit: &dyn Trail) {
+    /// Un passage a fait ces copies : chacune compte une fois, sauf si elle attend la fin
+    /// d'une restauration.
+    fn compter(&self, faits: &Dus, agenda: &mut Agenda, horloge: &dyn Horloge) {
+        agenda.finir(faits);
+        let maintenant = horloge.maintenant();
+        for (s, d) in couples(faits) {
+            if self.suivis.ratee(s, d).is_some_and(|e| e.code == ATTEND) {
+                let siens = agenda.attend.entry(s.to_owned()).or_default();
+                siens.insert(d.to_owned(), maintenant);
+            } else {
+                let quand = u64::try_from(maintenant).unwrap_or(0);
+                self.suivis.passage(s, d, quand);
+            }
+        }
+    }
+
+    /// Un passage : le même chemin que `ruche sauvegarde lancer`, au nom de Ruche. Rend ce
+    /// qui est déjà compté.
+    async fn passer(
+        &self,
+        dus: &Dus,
+        pourquoi: Pourquoi,
+        agenda: &mut Agenda,
+        horloge: &dyn Horloge,
+        audit: &dyn Trail,
+    ) -> Dus {
+        let mut comptes = Dus::new();
         let encore = pourquoi == Pourquoi::Encore;
         let mut services = self.a_copier(None);
         services.retain(|s| dus.contains_key(&nom(s)));
@@ -667,24 +757,34 @@ impl Coffre {
             for (service, disques) in dus {
                 self.manquer(service, disques.keys(), &e);
             }
-            return;
+            return comptes;
         }
         if encore {
             // Coupé, il se refait au retour : il reste noté jusqu'à la fin.
             let sans_suite = &mut |_: &Dus| {};
             let dus = Some((dus, pourquoi));
             self.enchainer(&services, dus, sans_suite).await;
-            return;
+            return comptes;
         }
         // Noté d'abord : coupé après le dernier service, l'état part encore au retour.
+        let maintenant = horloge.maintenant();
+        let mut partis = dus.clone();
+        for d in &vers {
+            let etat = partis.entry(MACHINE.into()).or_default();
+            etat.insert(d.clone(), maintenant);
+        }
+        agenda.depart = Some((maintenant, partis));
         agenda.etat = vers;
         agenda.ecrire(&self.ici.local);
         let mut fini = |faits: &Dus| {
-            agenda.traiter(faits);
+            // Tout de suite : ce passage peut être coupé plus loin.
+            self.compter(faits, agenda, horloge);
+            comptes.extend(faits.clone());
             agenda.ecrire(&self.ici.local);
         };
         self.enchainer(&services, Some((dus, pourquoi)), &mut fini)
             .await;
+        comptes
     }
 
     /// Disques où l'état de Ruche part avec ce passage : parmi ceux d'ici et ceux que nos
