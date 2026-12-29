@@ -186,6 +186,7 @@ fn servis(m: &Machine, r: &demon::Reponses, b: &mut Bilan) {
     if let Ok(s) = &r.statut {
         demon::services(s, b);
         demon::copies(s, b);
+        demon::quotas(s, r.namespaces.as_ref(), b);
         let verrou = s["verrouille"] == true;
         match &r.sante {
             // Verrouillé, il ne les a pas ouverts.

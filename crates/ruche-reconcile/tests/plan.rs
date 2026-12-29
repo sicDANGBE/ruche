@@ -16,6 +16,7 @@ fn desired(config: &str, stateful: bool) -> Desired {
         copies: 1,
         grace: Duration::from_secs(10),
         has_rollback: false,
+        surplus: true,
     }
 }
 
@@ -307,4 +308,33 @@ fn silent_copies_are_restarted_one_at_a_time() {
     assert_eq!(next(&d, &[b.clone(), c.clone(), new]), []);
     let new = inst("d", "v1", Ready);
     assert_eq!(next(&d, &[b, c, new]), [stop("b", 10)]);
+}
+
+/// Sans place pour une instance de plus, l'ancienne sert et la mise à jour attend.
+#[test]
+fn a_waiting_update_keeps_the_old_one_serving() {
+    let d = Desired {
+        surplus: false,
+        ..copies("v2", 2)
+    };
+    let (a, b) = (inst("a", "v1", Ready), inst("b", "v1", Ready));
+    let p = next(&d, &[a.clone(), b]);
+    let [Action::Wait { reason }] = &p[..] else {
+        panic!("{p:?}")
+    };
+    assert_eq!(reason, "attend une autre mise à jour de l'équipe");
+    // Une copie manque : la remplacer ne dépasse rien.
+    assert_eq!(next(&d, &[a]), [create("v2")]);
+}
+
+/// Une copie tombée, ou jamais lancée, n'est pas une instance en plus.
+#[test]
+fn a_missing_copy_is_never_delayed() {
+    let d = Desired {
+        surplus: false,
+        ..copies("v1", 3)
+    };
+    assert_eq!(next(&d, &[]), vec![create("v1"); 3]);
+    let one = [inst("a", "v1", Ready)];
+    assert_eq!(next(&d, &one), vec![create("v1"); 2]);
 }

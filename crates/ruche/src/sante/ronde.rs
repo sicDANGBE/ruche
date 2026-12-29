@@ -121,7 +121,7 @@ pub fn soucis() -> Vec<(String, String)> {
 
 /// Vrai pour un code des copies.
 pub(super) fn copie(code: &str) -> bool {
-    famille(code).starts_with("167")
+    famille(code).starts_with("168")
 }
 
 /// Le même problème, au même endroit. Un seul disque porte Ruche, mais chaque
@@ -131,7 +131,7 @@ fn pareil(a: &(String, String), b: &(String, String)) -> bool {
     if copie(&a.0) {
         // Un service, puis d'autres : la même panne du même disque.
         // Écrite, mais incomplète : ce n'est pas réglé, et l'autre annonce le dit.
-        if [&*a.0, &*b.0] == ["W1671", "R1670"] {
+        if [&*a.0, &*b.0] == ["W1681", "R1680"] {
             return true;
         }
         let fin = |x: &str, y: &str| x.starts_with("copies ") && y.ends_with(x);
@@ -486,15 +486,15 @@ mod tests {
         };
         let mut r = Ronde::default();
         let mut t = |l: &[(&str, &str)]| dits(r.comparer(releve(l).entier(), 0));
-        let un = ("R1670", "m/a : copies prévues manquées sur « usb »");
-        let tous = ("R1670", "copies prévues manquées sur « usb »");
-        let nas = ("R1670", "copies prévues manquées sur « nas »");
-        assert_eq!(t(&[un, nas]), ["+R1670", "+R1670"]);
-        assert_eq!(t(&[tous, nas]), ["+R1670"]);
+        let un = ("R1680", "m/a : copies prévues manquées sur « usb »");
+        let tous = ("R1680", "copies prévues manquées sur « usb »");
+        let nas = ("R1680", "copies prévues manquées sur « nas »");
+        assert_eq!(t(&[un, nas]), ["+R1680", "+R1680"]);
+        assert_eq!(t(&[tous, nas]), ["+R1680"]);
         assert!(t(&[tous, nas]).is_empty(), "ni réglé, ni redit");
         // Un disque revient, pas l'autre.
         assert!(t(&[tous]).is_empty());
-        assert_eq!(t(&[tous]), ["-R1670"]);
+        assert_eq!(t(&[tous]), ["-R1680"]);
     }
 
     /// Une copie enfin écrite, mais incomplète : l'annonce de la seconde suffit.
@@ -502,12 +502,12 @@ mod tests {
     fn incomplete_copy_is_not_a_missed_one_fixed() {
         let mut r = Ronde::default();
         let mut t = |l: &[&str]| dits(r.comparer(vu(l), 0));
-        assert_eq!(t(&["R1670"]), ["+R1670"]);
-        assert_eq!(t(&["W1671"]), ["+W1671"]);
-        assert!(t(&["W1671"]).is_empty());
+        assert_eq!(t(&["R1680"]), ["+R1680"]);
+        assert_eq!(t(&["W1681"]), ["+W1681"]);
+        assert!(t(&["W1681"]).is_empty());
         // Un autre problème de copies ne le cache pas.
-        assert!(t(&["W1673"]).contains(&"+W1673".to_owned()));
-        assert_eq!(t(&["W1673"]), ["-W1671"]);
+        assert!(t(&["W1683"]).contains(&"+W1683".to_owned()));
+        assert_eq!(t(&["W1683"]), ["-W1681"]);
     }
 
     #[test]

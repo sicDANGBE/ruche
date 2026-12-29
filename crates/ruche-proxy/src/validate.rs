@@ -68,10 +68,6 @@ pub fn effective_domains(chain: &[&NamespaceSpec]) -> Vec<String> {
 pub struct PorteContext<'a> {
     /// Domaines effectifs du namespace.
     pub domains: &'a [String],
-    /// Quota de portes `tls` du namespace.
-    pub tcp_quota: u16,
-    /// Portes `tls` déjà présentes dans le namespace (hors celle-ci).
-    pub tls_portes_in_use: usize,
     /// Socle.
     pub policy: &'a PolicySpec,
     /// Services du namespace.
@@ -132,11 +128,6 @@ pub fn validate_porte(p: &PorteSpec, cx: &PorteContext<'_>) -> Result<(), Vec<Pr
                     "aucune source autorisée : précisez `sources` ou demandez des sources socle"
                         .into(),
                 ));
-            }
-            if cx.tls_portes_in_use + 1 > usize::from(cx.tcp_quota) {
-                errs.push(ProxyError::PortQuota {
-                    quota: cx.tcp_quota,
-                });
             }
         }
     }

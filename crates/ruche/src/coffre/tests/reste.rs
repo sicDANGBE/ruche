@@ -694,7 +694,7 @@ async fn due_copy_waits_for_the_end_of_the_restore() {
         let s = e.essai("site");
         assert_eq!((s.echec.unwrap().code.as_str(), s.manques), ("R1750", 0));
         let dits = e.coffre.problemes();
-        assert!(dits.iter().all(|p| p["code"] != "R1670"), "{dits:?}");
+        assert!(dits.iter().all(|p| p["code"] != "R1680"), "{dits:?}");
         assert!(e.coffre.alertes().contains_key("m/site"));
         if renonce {
             assert_eq!(e.dire_oui(renoncer()).await.1, 0);

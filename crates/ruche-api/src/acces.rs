@@ -365,7 +365,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
             | ["audit"]
             | ["audit", "verify"]
             | ["sauvegarde", "copies", ..]
-            | ["logs" | "historique" | "objects", ..]
+            | ["logs" | "historique" | "objects" | "quota", ..]
             | ["debug", "sessions"]
             | ["maj"]
             | ["maj", "publiee"]
@@ -777,6 +777,13 @@ mod tests {
     /// La machine de confiance « dsm01 », dont la signature est le message.
     fn dsm01(par: &str, message: &[u8], signature: &[u8]) -> bool {
         par == "dsm01" && message == signature
+    }
+
+    #[test]
+    fn quotas_are_read_from_afar_with_the_key_alone() {
+        for segs in [&["quota"][..], &["quota", "boutique", "site"]] {
+            assert!(matches!(exige(&Method::GET, segs), Exige::Cle), "{segs:?}");
+        }
     }
 
     #[test]

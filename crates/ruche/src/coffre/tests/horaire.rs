@@ -651,7 +651,7 @@ async fn alert_after_two_missed_copies() {
         let quand = u64::try_from(NUIT + jour * JOUR).unwrap();
         e.coffre.suivis().passage("m/site", "coffre", quand);
     };
-    let manquees = |titre: &str| ("R1670".to_owned(), titre.to_owned());
+    let manquees = |titre: &str| ("R1680".to_owned(), titre.to_owned());
     let site = manquees("m/site : copies prévues manquées sur « coffre »");
     assert!(e.copier("site").await.is_err());
     compter(20_000);
@@ -679,13 +679,13 @@ async fn alert_after_two_missed_copies() {
                 .passage(&format!("m/{s}"), "coffre", quand);
         }
     }
-    let r1670: Vec<_> = dits(&e).into_iter().filter(|(c, _)| c == "R1670").collect();
-    assert_eq!(r1670, [manquees("copies prévues manquées sur « coffre »")]);
+    let r1680: Vec<_> = dits(&e).into_iter().filter(|(c, _)| c == "R1680").collect();
+    assert_eq!(r1680, [manquees("copies prévues manquées sur « coffre »")]);
 
     prise.remettre(&e);
     e.copier("site").await.unwrap();
     e.copier("appli").await.unwrap();
-    assert!(dits(&e).iter().all(|(c, _)| c != "R1670"), "{:?}", dits(&e));
+    assert!(dits(&e).iter().all(|(c, _)| c != "R1680"), "{:?}", dits(&e));
 }
 
 /// Un disque de cette machine ne protège ni du vol ni du feu. Une autre machine, si.
@@ -694,7 +694,7 @@ async fn same_machine_only_is_flagged() {
     let e = Essais::new().await;
     e.disque_a(HEURE).await;
     e.fichiers("site", "").await;
-    let la = |e: &Essais| dits(e).iter().any(|(c, _)| c == "W1673");
+    let la = |e: &Essais| dits(e).iter().any(|(c, _)| c == "W1683");
     assert!(la(&e));
     e.poser(
         "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"loin\"\nnamespace = \"plateforme\"\ntype = \"nfs\"\nserveur = \"nas\"\nexport = \"/copies\"\nusage = \"sauvegarde\"\n",
@@ -716,13 +716,13 @@ async fn no_backup_is_flagged() {
     assert_eq!(p.len(), 1, "{p:?}");
     assert_eq!(
         (&p[0]["code"], &p[0]["dit"]),
-        (&json!("W1672"), &json!(true))
+        (&json!("W1682"), &json!(true))
     );
     assert!(p[0]["detail"].as_str().unwrap().contains("m/site"));
     // Un disque, mais ni horaire ni copie.
     e.fichiers("site", "").await;
     let jamais = (
-        "W1672".to_owned(),
+        "W1682".to_owned(),
         "services jamais copiés, et sans horaire".to_owned(),
     );
     assert!(dits(&e).contains(&jamais), "{:?}", dits(&e));
@@ -772,26 +772,26 @@ async fn old_copies_full_disk_and_stopped_cleanup_are_told() {
     let maintenant = maintenant.unwrap().as_secs();
     let la = |code: &str| dits(&e).iter().any(|(c, _)| c == code);
     for _ in 0..2 {
-        assert!(!la("W1671"));
+        assert!(!la("W1681"));
         // Une base copiée en marche, sans export : la copie a une alerte.
         e.coffre.suivis().passage("m/base", "coffre", maintenant);
     }
-    assert!(la("W1671"), "{:?}", dits(&e));
-    assert!(!la("R1670"), "elle est écrite");
+    assert!(la("W1681"), "{:?}", dits(&e));
+    assert!(!la("R1680"), "elle est écrite");
 
-    assert!(!la("W1674"));
+    assert!(!la("W1684"));
     for j in 0..6 {
         let quand = maintenant + 1000 + j * 24 * 3600;
         let place = ((100 - 10 * j) << 30, 1000 << 30);
         e.coffre.suivis().relever("coffre", quand, place);
     }
-    assert!(la("W1674"), "{:?}", dits(&e));
+    assert!(la("W1684"), "{:?}", dits(&e));
 
     let panne = Echec::new("R1741", "des index manquent");
     e.coffre.menage_fini("coffre", Err(panne));
     let titre = "ménage des copies sur « coffre » : les vieilles copies ne partent plus";
     assert!(
-        dits(&e).contains(&("W1675".into(), titre.into())),
+        dits(&e).contains(&("W1685".into(), titre.into())),
         "{:?}",
         dits(&e)
     );
@@ -828,7 +828,7 @@ async fn state_missed_with_a_service_schedule_is_told() {
     let images = crate::driver::Paths::under(e.env.dir.path()).images;
     std::fs::write(images.join("services.json"), "abime").unwrap();
     let etat = || e.coffre.suivis().lire()[MACHINE]["coffre"].clone();
-    let dit = || dits(&e).into_iter().find(|(c, _)| c == "R1670");
+    let dit = || dits(&e).into_iter().find(|(c, _)| c == "R1680");
     h.passe(NUIT);
     prevue(&e, &e.coffre, "m/site", NUIT + JOUR).await;
     assert_eq!(etat().manques, 1, "{:?}", etat());
@@ -860,8 +860,8 @@ async fn copy_cut_night_after_night_is_told() {
         .as_secs() as i64;
     let debut = hier - (hier - NUIT).rem_euclid(JOUR);
     let mut coffre = e.coffre.clone();
-    let r1670 = |c: &Coffre| {
-        let p = c.problemes().into_iter().find(|p| p["code"] == "R1670");
+    let r1680 = |c: &Coffre| {
+        let p = c.problemes().into_iter().find(|p| p["code"] == "R1680");
         p.map(|p| p["detail"].as_str().unwrap().to_owned())
     };
     for nuit in 0..3 {
@@ -878,7 +878,7 @@ async fn copy_cut_night_after_night_is_told() {
             attendre(|| !e.copie_de(&coffre, "m/b")["prochaine"].is_null()).await;
             if nuit == 1 {
                 // « a » a raté pour de bon ; une seule coupure, elle, n'est pas dite.
-                let detail = r1670(&coffre).unwrap_or_default();
+                let detail = r1680(&coffre).unwrap_or_default();
                 assert!(!detail.contains("R1725"), "{detail}");
             }
             h.passe(debut + nuit * JOUR);
@@ -901,7 +901,7 @@ async fn copy_cut_night_after_night_is_told() {
     let h = Fausse::new(debut + 3 * JOUR - 3600);
     let boucle = suivre(&coffre, &h, &e.audit);
     attendre(|| !e.copie_de(&coffre, "m/b")["prochaine"].is_null()).await;
-    let detail = r1670(&coffre).expect("dit");
+    let detail = r1680(&coffre).expect("dit");
     assert!(detail.contains("m/b, m/c : R1725"), "{detail}");
     assert!(detail.contains("m/a : R1722"), "{detail}");
     // Enfin finie : réglé.
@@ -909,7 +909,7 @@ async fn copy_cut_night_after_night_is_told() {
         e.export(s, "echo bon").await;
     }
     h.passe(debut + 3 * JOUR);
-    attendre(|| r1670(&coffre).is_none()).await;
+    attendre(|| r1680(&coffre).is_none()).await;
     boucle.abort();
 }
 

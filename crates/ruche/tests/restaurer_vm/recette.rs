@@ -253,10 +253,10 @@ async fn two_nights_off_are_caught_up_once() {
     assert!(String::from_utf8(export).unwrap().contains("\n5000\n"));
     let (_, dit) = e.ruche(&["sauvegarde"]);
     eprintln!("{dit}");
-    assert!(!dit.contains("R1670") && !dit.contains("échec"), "{dit}");
+    assert!(!dit.contains("R1680") && !dit.contains("échec"), "{dit}");
     let depuis = recues(&alertes).split_off(deja);
     eprintln!("alertes : {depuis:#?}");
-    assert!(!depuis.iter().any(|a| a.0 == "R1670"), "{depuis:?}");
+    assert!(!depuis.iter().any(|a| a.0 == "R1680"), "{depuis:?}");
 
     // La nuit suivante, allumé : à l'heure.
     heure.mettre(nuit(trois_heures, 2));
@@ -313,11 +313,11 @@ async fn unplugged_disk_is_tried_again_without_stopping_anything() {
     });
     assert!((29 * 60..=31 * 60).contains(&(prochaine(&e) - maintenant())));
     assert_eq!(e.prete().0, id, "arrêté pour rien");
-    assert!(!dite(&alertes, "R1670", false), "une seule nuit");
+    assert!(!dite(&alertes, "R1680", false), "une seule nuit");
 
     heure.mettre(nuit(trois_heures, 1));
     patienter(&e, "alerte : deux nuits", Duration::from_secs(180), || {
-        dite(&alertes, "R1670", false)
+        dite(&alertes, "R1680", false)
     });
     assert_eq!(e.prete().0, id, "arrêté pour rien");
     let reste = std::fs::read_dir(&dossier).unwrap().count();
@@ -335,11 +335,11 @@ async fn unplugged_disk_is_tried_again_without_stopping_anything() {
         || e.copies_de(web).len() == 2,
     );
     patienter(&e, "alerte réglée", Duration::from_secs(180), || {
-        dite(&alertes, "R1670", true)
+        dite(&alertes, "R1680", true)
     });
     assert_ne!(e.prete().0, id, "arrêté une fois, pour la bonne copie");
     let (_, dit) = e.ruche(&["sauvegarde"]);
-    assert!(!dit.contains("échec") && !dit.contains("R1670"), "{dit}");
+    assert!(!dit.contains("échec") && !dit.contains("R1680"), "{dit}");
     eprintln!("alertes : {:#?}", recues(&alertes));
 }
 

@@ -1162,13 +1162,13 @@ mod tests {
         let tout = |n: &str| [ns(n, "ports_tcp = 1\n"), service(n, "bdd", ""), porte(n)];
         let (mut etat, pc) = cluster(&tout("maison"));
         let mut ports = PortRange::default();
-        ports.allocate(&porte("maison").key(), 1).unwrap();
+        ports.allocate(&porte("maison").key(), &[]).unwrap();
         etat.essayer(Command::PutBlob {
             key: crate::routes::PORTS.into(),
             value: serde_json::to_vec(&ports).unwrap(),
         });
         let mut siens = PortRange::default();
-        siens.allocate(&porte("jardin").key(), 1).unwrap();
+        siens.allocate(&porte("jardin").key(), &[]).unwrap();
         let mut inv = Inventaire {
             objets: tout("jardin").to_vec(),
             ports: siens,
@@ -1181,6 +1181,14 @@ mod tests {
         inv.ports = PortRange::default();
         assert!(inv.ports.fixer(&porte("jardin").key(), 30020));
         assert_eq!(conflits(&etat, &pc, &inv, &connus(&etat)), []);
+    }
+
+    /// Ses services tournent déjà : l'équipe dépasse, et n'ajoute plus rien.
+    #[test]
+    fn a_machine_enters_with_more_than_the_quota() {
+        let maison = ns("maison", "[quota]\nmemory = \"64Mi\"\n");
+        let (a, b) = (service("maison", "a", ""), service("maison", "b", ""));
+        assert_eq!(vus(&[maison.clone(), a], &[maison, b]), []);
     }
 
     /// Une machine louée obtiendrait sinon les secrets des autres.

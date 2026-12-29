@@ -14,6 +14,7 @@ mod niveau;
 mod noeud;
 mod pairs;
 mod placement;
+pub mod quota;
 mod raft;
 mod registre;
 mod signe;

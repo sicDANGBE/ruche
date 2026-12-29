@@ -199,8 +199,8 @@ mod tests {
             namespace: ns("maison"),
             name: n.parse().unwrap(),
         };
-        a.ports.allocate(&porte("a"), 9).unwrap();
-        a.ports.allocate(&porte("b"), 9).unwrap();
+        a.ports.allocate(&porte("a"), &[]).unwrap();
+        a.ports.allocate(&porte("b"), &[]).unwrap();
         let b = format!("/ports/assigned/{}", porte("b")).replace("n/b", "n~1b");
         let b = b.replace("service/", "service~1");
         let bon = serde_json::json!(a);

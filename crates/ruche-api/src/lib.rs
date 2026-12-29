@@ -24,6 +24,7 @@ mod noeud;
 mod passage;
 mod placer;
 mod premier;
+mod quota;
 mod rekey;
 mod restaurer;
 mod sauvegarde;

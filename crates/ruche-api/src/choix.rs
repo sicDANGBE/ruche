@@ -7,7 +7,7 @@ use ruche_core::human;
 use ruche_lien::Role;
 use ruche_state::{Placement, Registre, Store};
 
-use crate::services::{cpu_promised_to, promised_to, system_share};
+use crate::services::{cpu_promised_to, system_share};
 
 /// Ce qu'une machine peut recevoir.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +60,7 @@ pub fn choisir(
     let secrets = groupe.iter().any(|s| s.secrets().next().is_some());
     let somme = |l: &[&ServiceSpec]| -> (u64, u64) {
         l.iter().fold((0, 0), |(m, c), s| {
-            let (memoire, cpu) = (promised_to(s), cpu_promised_to(s));
+            let (memoire, cpu) = (ruche_state::quota::memoire(s), cpu_promised_to(s));
             (m.saturating_add(memoire), c.saturating_add(cpu))
         })
     };

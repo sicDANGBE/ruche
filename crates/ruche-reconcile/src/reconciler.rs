@@ -443,6 +443,8 @@ pub struct Reconciler<D, S, F> {
     /// Services qu'une autre machine sert maintenant.
     partis: BTreeSet<String>,
     departs: BTreeMap<String, Drain>,
+    /// Mémoire qui reste à promettre, par équipe ou projet qui a un quota.
+    quotas: Vec<(NamespacePath, u64)>,
     endpoints: watch::Sender<BTreeMap<String, Vec<String>>>,
 }
 
@@ -467,6 +469,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             stopped: BTreeSet::new(),
             partis: BTreeSet::new(),
             departs: BTreeMap::new(),
+            quotas: Vec::new(),
             endpoints: watch::Sender::new(BTreeMap::new()),
         }
     }
@@ -545,6 +548,45 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             Some(Drain::Since(t)) => return now < *t + DRAIN_PAUSE,
         }
         true
+    }
+
+    /// Mémoire qui reste à promettre à chaque équipe ou projet qui a un quota,
+    /// à la place des précédentes.
+    pub fn set_quotas(&mut self, libres: Vec<(NamespacePath, u64)>) {
+        self.quotas = libres;
+    }
+
+    /// Mémoire des instances que ce service a en plus de ses copies.
+    fn en_plus(&self, prefix: &str, spec: &ServiceSpec) -> u64 {
+        let instances = self.services.get(prefix).map(|s| s.instances.values());
+        let vivantes = instances.into_iter().flatten();
+        let vivantes = vivantes.filter(|t| t.state != InstanceState::Stopped);
+        let voulues = match self.stopped.contains(prefix) {
+            true => 0,
+            false => spec.copies as usize,
+        };
+        let trop = vivantes.count().saturating_sub(voulues) as u64;
+        spec.pod_memory().0.saturating_mul(trop)
+    }
+
+    /// Ce service peut-il avoir une instance de plus que ses copies ? Oui si
+    /// elle tient dans le quota avec celles des autres, ou si elle est la
+    /// seule : une équipe pleine se met à jour, un service après l'autre.
+    fn surplus(
+        &self,
+        prefix: &str,
+        spec: &ServiceSpec,
+        voisins: &BTreeMap<String, &ServiceSpec>,
+    ) -> bool {
+        let siens = self.quotas.iter();
+        let mut siens = siens.filter(|(ns, _)| spec.namespace.is_within(ns));
+        siens.all(|(ns, libre)| {
+            let autres = voisins.iter();
+            let autres = autres.filter(|(p, s)| *p != prefix && s.namespace.is_within(ns));
+            let autres = autres.map(|(p, s)| self.en_plus(p, s));
+            let autres = autres.fold(0, u64::saturating_add);
+            autres == 0 || autres.saturating_add(spec.pod_memory().0) <= *libre
+        })
     }
 
     /// Reprend les instances qui tournent déjà (redémarrage de Ruche) : elles
@@ -632,7 +674,10 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 .await;
             match by_prefix.get(&prefix) {
                 Some(_) if self.stopped.contains(&prefix) => self.halt(&prefix).await,
-                Some(spec) => self.reconcile(&prefix, spec, now).await,
+                Some(spec) => {
+                    let surplus = self.surplus(&prefix, spec, &by_prefix);
+                    self.reconcile(&prefix, spec, surplus, now).await;
+                }
                 None if self.sursis(&prefix, now) => {}
                 None => {
                     self.retire(&prefix).await;
@@ -785,7 +830,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         }
     }
 
-    async fn reconcile(&mut self, prefix: &str, spec: &ServiceSpec, now: Duration) {
+    async fn reconcile(&mut self, prefix: &str, spec: &ServiceSpec, surplus: bool, now: Duration) {
         // La version retenue pour un retour arrière garde ainsi ses réglages.
         let (values, spec) = match prepare(&self.secrets, spec) {
             Ok(r) => r,
@@ -834,6 +879,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 .last_good
                 .as_ref()
                 .is_some_and(|(g, _)| *g != target_config),
+            surplus,
         };
         let actual: Vec<Instance> = svc
             .instances

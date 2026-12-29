@@ -95,6 +95,15 @@ Copie des traces de débogage vers un stockage S3, pour ce namespace et ses proj
 | `secret` | nom | obligatoire | `secret` du même namespace qui contient la clé d'accès |
 | `retention_jours` | entier | `365` | jours pendant lesquels rien ne peut être effacé, de 1 à 3650 |
 
+### `[quota]`
+
+Enveloppe de l'équipe et de tous ses projets. Au-delà, un envoi est refusé ; rien de ce qui tourne ne s'arrête.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `memory` | taille | aucun | total de la mémoire déclarée, avec les copies, les conteneurs ajoutés et les tâches. Un service arrêté ne compte pas. |
+| `projets` | entier | aucun | nombre de projets de l'équipe, de 1 à 255. Dans une équipe seulement. |
+
 ## `service`
 
 Une application : une image, en une ou plusieurs copies.

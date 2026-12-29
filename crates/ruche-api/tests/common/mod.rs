@@ -275,7 +275,7 @@ impl ruche_api::Sauvegardes for FakeCopies {
     }
 
     fn problemes(&self) -> Vec<Value> {
-        vec![serde_json::json!({ "code": "R1670", "titre": "copies manquées" })]
+        vec![serde_json::json!({ "code": "R1680", "titre": "copies manquées" })]
     }
 
     fn occupation(&self) -> Option<&'static str> {

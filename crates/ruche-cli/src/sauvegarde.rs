@@ -731,12 +731,12 @@ mod tests {
     #[test]
     fn each_problem_takes_one_line_and_says_what_to_do() {
         let v = json!([
-            { "code": "R1670", "titre": "a", "detail": "b", "remede": "c", "dit": false },
-            { "code": "W1672", "titre": "d", "detail": "e", "remede": "f", "dit": true },
+            { "code": "R1680", "titre": "a", "detail": "b", "remede": "c", "dit": false },
+            { "code": "W1682", "titre": "d", "detail": "e", "remede": "f", "dit": true },
         ]);
         let l = problemes(&v, |p| p["dit"] != true);
-        assert_eq!(l, ["✗ a (R1670) : b", "  = aide : c"]);
-        assert_eq!(problemes(&v, |_| true)[2], "⚠ d (W1672) : e");
+        assert_eq!(l, ["✗ a (R1680) : b", "  = aide : c"]);
+        assert_eq!(problemes(&v, |_| true)[2], "⚠ d (W1682) : e");
         assert!(
             problemes(&Value::Null, |_| true).is_empty(),
             "un Ruche plus ancien"

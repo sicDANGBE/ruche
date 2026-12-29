@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ruche_api::{ApiClient, ClientError};
+use ruche_core::human;
 use ruche_journal::Entry;
 use serde_json::Value;
 
@@ -380,12 +381,12 @@ pub fn services(statut: &Value, b: &mut Bilan) {
 pub fn copies(statut: &Value, b: &mut Bilan) {
     for p in statut["copies"].as_array().into_iter().flatten() {
         let code = match texte(&p["code"]) {
-            "R1670" => "R1670",
-            "W1671" => "W1671",
-            "W1672" => "W1672",
-            "W1673" => "W1673",
-            "W1674" => "W1674",
-            "W1675" => "W1675",
+            "R1680" => "R1680",
+            "W1681" => "W1681",
+            "W1682" => "W1682",
+            "W1683" => "W1683",
+            "W1684" => "W1684",
+            "W1685" => "W1685",
             // D'un Ruche plus récent que cette commande : `ruche sauvegarde` le dit aussi.
             _ => continue,
         };
@@ -393,6 +394,47 @@ pub fn copies(statut: &Value, b: &mut Bilan) {
         let detail = format!("{}.", texte(&p["detail"]));
         b.constats
             .push(c.detail(detail).remede(texte(&p["remede"])));
+    }
+}
+
+/// Équipes presque au bout de leur mémoire, et celles qui n'ont pas de limite
+/// alors que d'autres en ont une.
+pub fn quotas(statut: &Value, namespaces: Option<&Value>, b: &mut Bilan) {
+    for q in statut["quotas"].as_array().into_iter().flatten() {
+        let nom = texte(&q["namespace"]);
+        let lire = |c: &str| human(q[c].as_u64().unwrap_or(0));
+        let titre = format!("{nom} arrive au bout de son quota de mémoire");
+        b.constats.push(
+            Constat::new("W1670", Services, titre)
+                .detail(format!(
+                    "{} promis sur {} : le prochain envoi peut être refusé.",
+                    lire("promis"),
+                    lire("accorde")
+                ))
+                .remede(format!(
+                    "qui prend quoi : `ruche quota {nom}` ; baissez `memory` d'un service, ou augmentez `[quota]`"
+                )),
+        );
+    }
+    let tous = namespaces.and_then(Value::as_array).into_iter().flatten();
+    let equipes = tous.map(|n| &n["objet"]["Namespace"]);
+    let (avec, sans): (Vec<_>, Vec<_>) = equipes
+        .filter(|n| n["parent"] == "plateforme")
+        .partition(|n| n["quota"]["memory"].is_u64());
+    if !avec.is_empty() && !sans.is_empty() {
+        let noms: Vec<_> = sans.iter().map(|n| texte(&n["path"])).collect();
+        b.constats.push(
+            Constat::new(
+                "W1671",
+                Services,
+                "des équipes n'ont pas de limite de mémoire",
+            )
+            .detail(format!(
+                "D'autres en ont une, mais celles-ci peuvent prendre toute la machine : {}.",
+                noms.join(", ")
+            ))
+            .remede("donnez-leur `memory` dans `[quota]` : `ruche explain namespace.quota`"),
+        );
     }
 }
 
@@ -648,6 +690,36 @@ mod tests {
     }
 
     #[test]
+    fn teams_without_quota_are_named_only_if_another_has_one() {
+        let ns = |parent: &str, nom: &str, quota: Value| json!({ "objet": { "Namespace": { "parent": parent, "path": nom, "quota": quota } } });
+        let codes = |statut: Value, n: Value| {
+            let mut b = Bilan::default();
+            quotas(&statut, Some(&n), &mut b);
+            let c = b.constats.iter().map(|c| (c.code, c.details.join(" ")));
+            c.collect::<Vec<_>>()
+        };
+        let sans = json!([
+            ns("plateforme", "a", Value::Null),
+            ns("plateforme", "b", Value::Null)
+        ]);
+        assert!(codes(json!({}), sans).is_empty());
+        let mixte = json!([
+            ns("plateforme", "a", json!({ "memory": 1 })),
+            ns("a", "a/projet", Value::Null),
+            ns("plateforme", "b", Value::Null)
+        ]);
+        let c = codes(json!({}), mixte);
+        assert_eq!(c.len(), 1);
+        assert!(c[0].0 == "W1671" && c[0].1.ends_with(": b."), "{c:?}");
+        let plein = json!({ "quotas": [{ "namespace": "a", "promis": 9u64 << 30, "accorde": 10u64 << 30 }] });
+        let c = codes(plein, json!([]));
+        assert!(
+            c[0].0 == "W1670" && c[0].1.contains("9 Gio promis sur 10 Gio"),
+            "{c:?}"
+        );
+    }
+
+    #[test]
     fn locked_ruche_explains_waiting_services() {
         let mut b = demon("", Ok(json!({ "verrouille": true })), &[]);
         let attend = Some("en attente : ruche verrouillé (lancez `ruche unlock`)");
@@ -769,10 +841,10 @@ mod tests {
     #[test]
     fn backup_problems_come_from_the_daemon() {
         let p = |code: &str, dit: bool| json!({ "code": code, "titre": "t", "detail": "d", "remede": "r", "dit": dit });
-        let v = json!({ "copies": [p("R1670", false), p("W1672", true), p("W1699", false)] });
+        let v = json!({ "copies": [p("R1680", false), p("W1682", true), p("W1699", false)] });
         let mut b = Bilan::default();
         copies(&v, &mut b);
-        assert_eq!(codes(&b), ["R1670", "W1672"], "{b:?}");
+        assert_eq!(codes(&b), ["R1680", "W1682"], "{b:?}");
         assert_eq!((b.constats[0].details[0].as_str()), "d.");
         assert_eq!(b.constats[0].remede, ["r"]);
         // Un Ruche plus ancien n'en dit rien.

@@ -27,6 +27,7 @@ fn namespace(path: &str, domains: &[&str]) -> NamespaceSpec {
         tcp_port_quota: 1,
         trace: None,
         image_level: None,
+        quota: None,
     }
 }
 
@@ -130,12 +131,9 @@ fn cx<'a>(
     domains: &'a [String],
     policy: &'a PolicySpec,
     services: &'a [ServiceSpec],
-    used: usize,
 ) -> PorteContext<'a> {
     PorteContext {
         domains,
-        tcp_quota: 1,
-        tls_portes_in_use: used,
         policy,
         services,
     }
@@ -148,13 +146,13 @@ fn porte_outside_assigned_domain_refused() {
     assert_eq!(
         codes(validate_porte(
             &https("maison", "n8n.example.org", HttpMode::Refuse),
-            &cx(&d, &p, &svcs, 0)
+            &cx(&d, &p, &svcs)
         )),
         Vec::<&str>::new()
     );
     let e = validate_porte(
         &https("maison", "n8n.autre.org", HttpMode::Refuse),
-        &cx(&d, &p, &svcs, 0),
+        &cx(&d, &p, &svcs),
     )
     .unwrap_err();
     assert_eq!(e[0].code(), "R0701");
@@ -163,7 +161,7 @@ fn porte_outside_assigned_domain_refused() {
     assert_eq!(
         codes(validate_porte(
             &https("maison", "evilexample.org", HttpMode::Refuse),
-            &cx(&d, &p, &svcs, 0)
+            &cx(&d, &p, &svcs)
         )),
         vec!["R0701"]
     );
@@ -177,7 +175,7 @@ fn porte_to_missing_service_refused() {
     assert_eq!(
         codes(validate_porte(
             &https("maison", "a.example.org", HttpMode::Refuse),
-            &cx(&d, &p, &none, 0)
+            &cx(&d, &p, &none)
         )),
         vec!["R0702"]
     );
@@ -185,7 +183,7 @@ fn porte_to_missing_service_refused() {
     assert_eq!(
         codes(validate_porte(
             &https("maison", "a.example.org", HttpMode::Refuse),
-            &cx(&d, &p, &wrong_port, 0)
+            &cx(&d, &p, &wrong_port)
         )),
         vec!["R0702"]
     );
@@ -193,7 +191,7 @@ fn porte_to_missing_service_refused() {
     assert_eq!(
         codes(validate_porte(
             &https("maison", "a.example.org", HttpMode::Refuse),
-            &cx(&d, &p, &other_ns, 0)
+            &cx(&d, &p, &other_ns)
         )),
         vec!["R0702"]
     );
@@ -209,7 +207,7 @@ fn porte_ok_inherited_policy() {
     assert!(
         validate_porte(
             &https("maison/auto", "n8n.example.org", HttpMode::Redirect),
-            &cx(&d, &p, &svcs, 0)
+            &cx(&d, &p, &svcs)
         )
         .is_ok()
     );
@@ -228,46 +226,39 @@ fn clear_http_contradicts_hsts_policy() {
     assert_eq!(
         codes(validate_porte(
             &https("maison", "a.example.org", HttpMode::Clear),
-            &cx(&d, &p, &svcs, 0)
+            &cx(&d, &p, &svcs)
         )),
         vec!["R0703"]
     );
 }
 
 #[test]
-fn tls_porte_sources_and_quota() {
+fn tls_porte_sources() {
     let (p, svcs) = (policy(), [service("maison", "n8n", 5678)]);
     let d = vec!["example.org".to_string()];
-    assert!(validate_porte(&tls("maison", &["203.0.113.7/32"]), &cx(&d, &p, &svcs, 0)).is_ok());
+    assert!(validate_porte(&tls("maison", &["203.0.113.7/32"]), &cx(&d, &p, &svcs)).is_ok());
     assert!(
-        validate_porte(&tls("maison", &[]), &cx(&d, &p, &svcs, 0)).is_ok(),
+        validate_porte(&tls("maison", &[]), &cx(&d, &p, &svcs)).is_ok(),
         "sans sources : celles du socle"
     );
     assert_eq!(
         codes(validate_porte(
             &tls("maison", &["0.0.0.0/0"]),
-            &cx(&d, &p, &svcs, 0)
+            &cx(&d, &p, &svcs)
         )),
         vec!["R0703"]
     );
     assert_eq!(
         codes(validate_porte(
             &tls("maison", &["pas-un-réseau"]),
-            &cx(&d, &p, &svcs, 0)
+            &cx(&d, &p, &svcs)
         )),
         vec!["R0705"]
-    );
-    assert_eq!(
-        codes(validate_porte(&tls("maison", &[]), &cx(&d, &p, &svcs, 1))),
-        vec!["R0704"]
     );
     let mut open = policy();
     open.tcp_sources.clear();
     assert_eq!(
-        codes(validate_porte(
-            &tls("maison", &[]),
-            &cx(&d, &open, &svcs, 0)
-        )),
+        codes(validate_porte(&tls("maison", &[]), &cx(&d, &open, &svcs))),
         vec!["R0703"]
     );
 }

@@ -78,7 +78,7 @@ fn manquees(disque: &str, m: &Manques) -> Probleme {
     let raisons = raisons.map(|(e, s)| format!("{} : {} : {}", nommer(s), e.code, e.texte));
     let raisons: Vec<String> = raisons.collect();
     Probleme {
-        code: "R1670",
+        code: "R1680",
         titre,
         detail: format!(
             "{fois}, depuis le {} ; {}",
@@ -236,7 +236,7 @@ impl Coffre {
             }
         };
         dire(
-            "W1671",
+            "W1681",
             "dernière copie complète trop vieille",
             &vieilles,
             "",
@@ -244,7 +244,7 @@ impl Coffre {
             false,
         );
         dire(
-            "W1672",
+            "W1682",
             "données copiées nulle part",
             &nulle_part,
             "",
@@ -252,7 +252,7 @@ impl Coffre {
             true,
         );
         dire(
-            "W1672",
+            "W1682",
             "services jamais copiés, et sans horaire",
             &jamais,
             "",
@@ -260,11 +260,11 @@ impl Coffre {
             false,
         );
         dire(
-            "W1673",
+            "W1683",
             "aucune copie hors de cette machine",
             &memes,
             " : un vol, un feu ou un pirate emporterait les données et leurs copies",
-            "ajoutez à `vers` le disque d'une autre machine, un S3 ou un NFS ; vous gardez un second disque ailleurs ? voir W1673 dans docs/guide-sante.md",
+            "ajoutez à `vers` le disque d'une autre machine, un S3 ou un NFS ; vous gardez un second disque ailleurs ? voir W1683 dans docs/guide-sante.md",
             false,
         );
         for d in &noms {
@@ -277,7 +277,7 @@ impl Coffre {
                 n => format!("{n} jours"),
             };
             tous.push(Probleme {
-                code: "W1674",
+                code: "W1684",
                 titre: format!("disque de sauvegarde « {d} » bientôt plein"),
                 detail: format!("dans {quand} environ, au rythme des dernières copies"),
                 remede: "faites-y de la place, ou prenez-en un plus grand ; ce que le ménage retire ne rend sa place qu'après 30 jours".into(),
@@ -286,7 +286,7 @@ impl Coffre {
         }
         for (quoi, dit) in self.menages.arretes(&noms, self.delais.menage) {
             tous.push(Probleme {
-                code: "W1675",
+                code: "W1685",
                 titre: format!("{quoi} : les vieilles copies ne partent plus"),
                 detail: dit,
                 remede: "« Quand le ménage refuse », dans docs/reference-sauvegarde.md".into(),

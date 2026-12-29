@@ -206,6 +206,21 @@ pub struct NamespaceSpec {
     /// aucun parent n'en a.
     #[serde(default)]
     pub image_level: Option<Level>,
+    /// Ce que ce namespace et ses projets peuvent promettre. Absent : sans limite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<Quota>,
+}
+
+/// Enveloppe d'un namespace. Un champ absent ne limite rien.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quota {
+    /// Total de la mémoire déclarée par les programmes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Memory>,
+    /// Nombre de projets, pour une équipe seulement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projets: Option<u32>,
 }
 
 /// Exigence envers les images d'un namespace, de la plus souple à la plus stricte.

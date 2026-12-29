@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ruche_config::ObjectKey;
+use ruche_core::NamespacePath;
 use serde::{Deserialize, Serialize};
 
 use crate::NetError;
@@ -39,34 +40,36 @@ impl PortRange {
         self.start + self.len - 1
     }
 
-    /// Port d'une porte `tls`, attribué au premier appel, dans la limite du
-    /// quota du namespace de la porte.
-    pub fn allocate(&mut self, porte: &ObjectKey, quota: usize) -> Result<u16, NetError> {
-        self.allocate_sauf(porte, quota, &[])
+    /// Port d'une porte `tls`, attribué au premier appel si chaque namespace de
+    /// `quotas` a encore de la place, projets compris.
+    pub fn allocate(
+        &mut self,
+        porte: &ObjectKey,
+        quotas: &[(NamespacePath, usize)],
+    ) -> Result<u16, NetError> {
+        self.allocate_sauf(porte, quotas, &[])
     }
 
     /// Comme [`PortRange::allocate`], sans donner un de ces ports-là.
     pub fn allocate_sauf(
         &mut self,
         porte: &ObjectKey,
-        quota: usize,
+        quotas: &[(NamespacePath, usize)],
         evites: &[u16],
     ) -> Result<u16, NetError> {
         let key = porte.to_string();
         if let Some(p) = self.assigned.get(&key) {
             return Ok(*p);
         }
-        let prefix = format!("{}/{}/", porte.kind.as_str(), porte.namespace);
-        let in_ns = self
-            .assigned
-            .keys()
-            .filter(|k| k.starts_with(&prefix))
-            .count();
-        if in_ns >= quota {
-            return Err(NetError::Quota {
-                namespace: porte.namespace.to_string(),
-                quota,
-            });
+        for (ns, quota) in quotas {
+            let prefix = format!("{}/{ns}/", porte.kind.as_str());
+            let pris = self.assigned.keys().filter(|k| k.starts_with(&prefix));
+            if pris.count() >= *quota {
+                return Err(NetError::Quota {
+                    namespace: ns.to_string(),
+                    quota: *quota,
+                });
+            }
         }
         let used: Vec<u16> = self.assigned.values().copied().collect();
         let port = (self.start + CLUSTER_PORTS..=self.end())

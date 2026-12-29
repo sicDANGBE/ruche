@@ -83,13 +83,14 @@ fn ipam_exhaustion_error() {
 fn port_allocator_bounds() {
     let mut r = PortRange::default();
     assert_eq!((r.start, r.len), (30000, 300));
-    let p = r.allocate(&porte("broker"), 10).unwrap();
+    let p = r.allocate(&porte("broker"), &[]).unwrap();
     assert!((30010..=30299).contains(&p), "{p}");
-    assert_eq!(r.allocate(&porte("broker"), 10).unwrap(), p, "idempotent");
-    let err = r.allocate(&porte("autre"), 1).unwrap_err();
+    assert_eq!(r.allocate(&porte("broker"), &[]).unwrap(), p, "idempotent");
+    let un = [(porte("autre").namespace, 1)];
+    let err = r.allocate(&porte("autre"), &un).unwrap_err();
     assert_eq!(err.code(), "R0502", "quota du namespace atteint");
     r.release(&porte("broker"));
-    assert!(r.allocate(&porte("autre"), 1).is_ok());
+    assert!(r.allocate(&porte("autre"), &un).is_ok());
 }
 
 #[test]
@@ -97,14 +98,11 @@ fn reserved_ports_never_allocated() {
     let mut r = PortRange::default();
     let mut seen = vec![];
     for i in 0..290 {
-        let p = r.allocate(&porte(&format!("p{i}")), 1000).unwrap();
+        let p = r.allocate(&porte(&format!("p{i}")), &[]).unwrap();
         assert!(p >= 30010, "30000–30009 réservés au cluster : {p}");
         seen.push(p);
     }
-    assert_eq!(
-        r.allocate(&porte("trop"), 1000).unwrap_err().code(),
-        "R0501"
-    );
+    assert_eq!(r.allocate(&porte("trop"), &[]).unwrap_err().code(), "R0501");
 }
 
 #[test]
@@ -136,7 +134,7 @@ fn a_door_never_takes_a_reserved_or_avoided_port() {
     assert!(p.fixer(&cle("a"), 30299));
     assert!(!p.fixer(&cle("b"), 30299));
     assert_eq!(
-        p.allocate_sauf(&cle("b"), 2, &[30010, 30011]).unwrap(),
+        p.allocate_sauf(&cle("b"), &[], &[30010, 30011]).unwrap(),
         30012
     );
 }
