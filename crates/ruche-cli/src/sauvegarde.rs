@@ -385,15 +385,22 @@ pub(crate) async fn accepter(api: &ApiClient, nom: &Name) -> ExitCode {
     match call(api, "POST", &chemin, Value::Null).await {
         Ok(v) => {
             println!("✓ disque « {nom} » accepté : la prochaine copie y crée son dépôt");
-            match v["dossier"].as_str() {
-                Some(d) => println!(
+            if let Some(d) = v["dossier"].as_str() {
+                println!(
                     "  les autres machines du cluster peuvent y copier : dossier {}, {} % au plus chacune",
                     crate::debug::printable(d),
                     v["part"]
-                ),
-                None => println!(
+                );
+            }
+            if v["systeme"] == true {
+                println!(
+                    "  ⚠ ce dossier est sur le disque du système. Si un autre disque devait y être, branchez-le, puis relancez cette commande"
+                );
+            }
+            if v["loin"] == true {
+                println!(
                     "  lancez aussi cette commande sur la machine qui a ce disque : elle seule l'ouvre aux autres"
-                ),
+                );
             }
             println!("  `ruche disque` le mesurera après cette copie");
             ExitCode::SUCCESS

@@ -67,6 +67,9 @@ const BASES: [&str; 6] = [
 pub struct Delais {
     /// Première réponse d'un disque, une fois son tour venu.
     pub reponse: Duration,
+    /// Tout ce qu'une autre machine peut faire attendre, avant d'ouvrir ou de répondre à
+    /// une demande, même si elle dit qu'elle travaille.
+    pub accueil: Duration,
     /// Disque qui n'avance plus, de l'ouverture du dépôt à sa clôture.
     pub muet: Duration,
     /// Le même, quand le service est arrêté le temps de sa copie.
@@ -97,6 +100,7 @@ impl Default for Delais {
     fn default() -> Self {
         Delais {
             reponse: Duration::from_secs(60),
+            accueil: Duration::from_secs(30 * 60),
             muet: Duration::from_secs(10 * 60),
             muet_arret: Duration::from_secs(2 * 60),
             arret: Duration::from_secs(3600),
@@ -564,8 +568,8 @@ impl Coffre {
 
     /// Reconnaît un disque neuf, ou le dossier où il est monté : la prochaine
     /// copie y créera son dépôt. S'il est sur cette machine, les autres peuvent y copier à
-    /// partir de là, dans le dossier et avec la part rendus. Rien si ce disque n'est pas
-    /// déclaré.
+    /// partir de là, dans le dossier et avec la part rendus ; `systeme` : ce dossier est
+    /// aujourd'hui sur le disque du système. Rien si ce disque n'est pas déclaré.
     pub async fn accepter(&self, nom: &Name) -> Result<Option<Value>, Echec> {
         let lu = {
             let state = self.state.read();
@@ -580,28 +584,34 @@ impl Coffre {
         };
         let dit = match ici {
             true => self.confirmer(&d).await?,
-            false => json!({}),
+            false => json!({ "loin": true }),
         };
         // Un témoin n'écrit rien pour les autres.
         if self.state.est_temoin() {
             return Ok(Some(dit));
         }
-        // Chaque machine a sa fiche : le disque est neuf pour toutes.
-        let cles: BTreeSet<String> = {
-            let state = self.state.read();
-            {
-                let r = Registre::lire(&state);
-                let machines = r.iter().flat_map(|r| &r.machines);
-                let machines = machines.filter(|m| m.role == ruche_lien::Role::Confiance);
-                let loin = machines.map(|m| Fiche::cle(&state, &d, m.id));
-                loin.chain([blob_disque(nom)]).collect()
-            }
-        };
-        let fiche = Fiche {
-            accepte: true,
+        let fiche = |accepte| Fiche {
+            accepte,
             ..Fiche::default()
         };
-        for cle in cles {
+        // Chaque machine a sa fiche : le disque est neuf pour toutes.
+        let mut fiches: BTreeMap<String, Fiche> = {
+            let state = self.state.read();
+            let r = Registre::lire(&state);
+            let machines = r.iter().flat_map(|r| &r.machines);
+            let machines = machines.filter(|m| m.role == ruche_lien::Role::Confiance);
+            let cles = machines.map(|m| Fiche::cle(&state, &d, m.id));
+            cles.map(|c| (c, fiche(true))).collect()
+        };
+        // La fiche de la machine du disque ne laisse écrire sur le disque du système que
+        // si le dossier y est aujourd'hui, vu d'ici : sinon, débranché, il se remplirait
+        // sans que rien ne le dise.
+        if ici {
+            fiches.insert(blob_disque(nom), fiche(dit["systeme"] != false));
+        } else {
+            fiches.remove(&blob_disque(nom));
+        }
+        for (cle, fiche) in fiches {
             self.enregistrer(&fiche, nom, cle).await?;
         }
         Ok(Some(dit))

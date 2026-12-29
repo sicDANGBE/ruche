@@ -32,7 +32,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   l'audit les inscrit au nom de Ruche. Si un `cron` le faisait, retirez-le.
   [Guide](docs/guide-sauvegarde.md#laisser-ruche-copier).
 - **Copier sur le disque d'une autre machine du cluster** : nommez-le dans `vers`, puis lancez
-  `ruche disque accepter` sur la machine qui l'a. Une machine piratée ne
+  `ruche disque accepter` sur la machine qui l'a, et de nouveau si son dossier ou sa part change. Une machine piratée ne
   peut pas y détruire ses anciennes copies : ce qu'elle efface reste 30 jours chez l'autre, et
   `ruche restaurer --avant <date>` retrouve tout ce qui y était arrivé. Un témoin peut porter le disque, et
   n'en lit rien. Le débit laisse la moitié du lien aux sites (`debit_max`), et une machine prend au plus

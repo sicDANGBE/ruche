@@ -1019,6 +1019,37 @@ async fn folder_on_the_system_disk_needs_a_yes() {
     assert_eq!(code(e.copier("site").await), "R1703");
 }
 
+/// Accepter un disque déjà en service, pour l'ouvrir aux autres machines, ne laisse pas
+/// les copies d'ici partir sur le disque du système une fois ce disque débranché.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_disk_is_still_missed_once_unplugged() {
+    let e = Essais::new().await;
+    let (disque, systeme) = (
+        tempfile::tempdir_in("/dev/shm").unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let montage = systeme.path().join("mnt");
+    let vers = |cible: &Path| {
+        let _ = std::fs::remove_file(&montage);
+        std::os::unix::fs::symlink(cible, &montage).unwrap();
+    };
+    for d in [disque.path(), systeme.path()] {
+        std::fs::create_dir(d.join("copies")).unwrap();
+    }
+    vers(disque.path());
+    e.declarer_disque("coffre", &montage.join("copies")).await;
+    e.fichiers("site", "").await;
+    e.copier("site").await.unwrap();
+    let dit = e.coffre.accepter(&"coffre".parse().unwrap()).await;
+    assert_eq!(dit.unwrap().unwrap()["systeme"], false);
+    vers(systeme.path());
+    assert_eq!(code(e.copier("site").await), "R1721");
+    assert!(vide(&systeme.path().join("copies")));
+    vers(disque.path());
+    e.copier("site").await.unwrap();
+    assert!(vide(&systeme.path().join("copies")));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copies_restored_elsewhere_are_not_written() {
     let e = Essais::new().await;

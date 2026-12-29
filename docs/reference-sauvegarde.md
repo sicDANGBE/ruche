@@ -120,9 +120,12 @@ sudo ruche disque accepter chez-pc
 ```
 
 Elle montre le dossier et la part ouverts aux autres machines, et les retient chez elle. Sans cela, ou s'ils
-changent dans la déclaration, elle refuse (`R1744`) : une machine piratée qui sait écrire l'état du cluster
+changent dans la déclaration (`ruche apply` le dit, `W0250`), elle refuse (`R1744`) : une machine piratée qui sait écrire l'état du cluster
 ne choisit donc pas où copier, ni combien. Cette commande ne se lance pas à distance. Relancez-la aussi si
 cette machine a été réinstallée.
+
+Branchez le disque avant. Si le dossier est à ce moment sur le disque du système, la commande le dit, et les
+copies y sont acceptées ; sinon, elles sont refusées le jour où le disque n'est plus monté.
 
 Rien d'autre à régler. Les octets passent par le lien du cluster, l'état de Ruche suit le même chemin,
 et `lancer`, `lister`, `restaurer` et le ménage s'emploient comme avec un disque d'ici. Un témoin peut
@@ -167,6 +170,9 @@ sudo ruche disque accepter chez-pc            # ici, puis sur la machine assaini
 Rien n'est effacé : le dépôt devient `machine-2-1.de-cote-<date>`. Il ne compte plus dans la part, plus rien
 n'y vide la corbeille, et `ruche disque rendre` le lit toujours. Effacez-le à la main quand il ne sert plus.
 La commande refuse tant qu'une machine s'en sert.
+
+Une machine qui dit « attendez » sans jamais répondre est abandonnée au bout de 30 minutes (`R1742`) : les
+autres copies passent.
 
 **La machine des services est perdue**, ou sortie du cluster. Sur celle qui a le disque :
 
@@ -891,6 +897,7 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 |---|---|---|
 | `W0248` | `vers` nomme le disque d'une machine absente du cluster | l'y inscrire, ou citer un autre disque |
 | `W0249` | un volume à garder n'est pas dans les copies | voir [Un volume hors des copies](#un-volume-hors-des-copies) |
+| `W0250` | le disque a changé de dossier, de machine ou de part : les autres machines n'y copient plus | sur la machine qui l'a : [`sudo ruche disque accepter <nom>`](#sur-le-disque-dune-autre-machine) |
 | `R1401` | les parts ne vont pas | 2 parts différentes de l'ancien serveur ; après un `ruche rekey`, les nouvelles, mais **celles d'avant** si le disque n'a reçu aucune copie depuis |
 | `R1529` | ce service est sur une autre machine | lancer la même commande sur celle que nomme le message |
 | `R1503` | une machine qui a des sauvegardes veut rejoindre un cluster | voir [plus haut](#entrer-dans-un-cluster-en-sortir) |

@@ -29,7 +29,7 @@ use tokio::task::AbortHandle;
 use super::Echec;
 use super::debit::Debit;
 use super::processus::{But, Loin};
-use super::service::{Coffre, nom_machine};
+use super::service::{Coffre, duree, nom_machine};
 
 /// Entre deux regards à une machine qui se tait.
 const REGARD: Duration = Duration::from_secs(5);
@@ -87,9 +87,6 @@ pub(super) enum Accueil {
     Refus(String, String),
 }
 
-/// Temps donné en tout à une machine qui dit d'attendre.
-const ACCUEIL: Duration = Duration::from_secs(30 * 60);
-
 /// Une autre machine du cluster, qui a le disque.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Voisine {
@@ -137,6 +134,8 @@ pub(super) struct Voie {
     voisine: Voisine,
     demande: Vec<u8>,
     reponse: Duration,
+    /// Temps donné en tout à une machine qui dit d'attendre.
+    accueil: Duration,
     debit: Arc<Debit>,
     /// Écrit dans le disque.
     debit_max: Option<u64>,
@@ -163,7 +162,7 @@ impl Voie {
             .map_err(|_| non("délai dépassé"))?
             .map_err(|e| non(&e))?;
         let debut = Instant::now();
-        while debut.elapsed() < ACCUEIL {
+        while debut.elapsed() < self.accueil {
             let accueil = self.garder(tete::<Accueil>(&mut flux));
             // Son disque a le temps de se réveiller, et une visite d'avant, de finir.
             match tokio::time::timeout(self.reponse * 2, accueil).await {
@@ -274,10 +273,17 @@ impl Voie {
         let ecrire = async |enfant: &mut UnixStream, b: &[u8]| {
             enfant.write_all(b).await.map_err(|_| Rate::Fini)
         };
+        let debut = Instant::now();
         let (dit, r) = loop {
             let (dit, r) = self.garder(tete::<Reponse>(flux)).await.map_err(coupe)?;
             if r != Reponse::Attends {
                 break (dit, r);
+            }
+            // Sans fin, elle bloquerait toutes les autres copies.
+            if debut.elapsed() >= self.accueil {
+                let trop = duree(self.accueil);
+                let trop = format!("elle dit d'attendre depuis plus de {trop}");
+                return Err(Rate::Coupe(injoignable(&self.voisine, &trop).texte));
             }
             ecrire(enfant, &dit).await?;
         };
@@ -402,6 +408,7 @@ impl Coffre {
             voisine: voisine.clone(),
             demande: serde_json::to_vec(&demande).map_err(super::service::interne)?,
             reponse: self.delais.reponse,
+            accueil: self.delais.accueil,
             debit: self.debit(voisine.id),
             debit_max: d.debit_max.map(|m| m.0),
         };

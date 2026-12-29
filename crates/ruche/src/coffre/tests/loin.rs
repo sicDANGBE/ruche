@@ -36,6 +36,8 @@ struct Lien {
     porte: AtomicU64,
     /// Temps pendant lequel l'autre dit d'attendre avant de répondre, en millisecondes.
     attente: AtomicU64,
+    /// Ouverte, l'autre dit d'attendre sans fin.
+    sans_fin: AtomicBool,
 }
 
 /// Fait passer par le fil ce qui va de `ici` à `la`.
@@ -123,8 +125,18 @@ impl Route for Lien {
                 }
             };
             let (la_bas, attente) = (self.la_bas.clone(), self.attente.load(SeqCst));
+            let sans_fin = self.sans_fin.load(SeqCst);
             tokio::spawn(async move {
                 let mut la = la;
+                if sans_fin {
+                    let mut dit = ruche_coffre::distant::entete(&Accueil::Ouvert).unwrap();
+                    while la.write_all(&dit).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let attends = ruche_coffre::distant::Reponse::Attends;
+                        dit = ruche_coffre::distant::entete(&attends).unwrap();
+                    }
+                    return;
+                }
                 for _ in 0..attente / 50 {
                     let dit = ruche_coffre::distant::entete(&Accueil::Attends).unwrap();
                     la.write_all(&dit).await.unwrap();
@@ -225,6 +237,7 @@ impl Deux {
             fil: Arc::default(),
             porte: 0.into(),
             attente: 0.into(),
+            sans_fin: false.into(),
         });
         let route: std::sync::Weak<Lien> = Arc::downgrade(&lien);
         a.coffre.relier(route);
@@ -566,7 +579,8 @@ async fn place_must_be_confirmed_on_the_machine_that_has_the_disk() {
     assert_eq!(code(d.a.copier("site").await), "R1744");
     // Accepter sur la source n'y fait rien.
     let nom = "loin".parse().unwrap();
-    assert_eq!(d.a.coffre.accepter(&nom).await.unwrap(), Some(json!({})));
+    let dit = d.a.coffre.accepter(&nom).await.unwrap();
+    assert_eq!(dit, Some(json!({ "loin": true })));
     assert_eq!(code(d.a.copier("site").await), "R1744");
     let dit = d.b.coffre.accepter(&nom).await.unwrap().unwrap();
     assert_eq!(dit["part"], 95);
@@ -669,6 +683,49 @@ async fn source_waits_while_the_receiver_says_so() {
     let d = Deux::avec(court, delais()).await;
     d.lien.attente.store(2500, SeqCst);
     d.a.copier("site").await.unwrap();
+}
+
+/// Le comptage qui précède une visite peut durer : le dépôt est déjà tenu.
+#[test]
+fn repository_is_held_while_its_neighbours_are_counted() {
+    use super::super::processus::{But, Mission};
+    let d = tempfile::tempdir_in("/dev/shm").unwrap();
+    let depot = d.path().join("machine-2-2");
+    std::fs::create_dir(&depot).unwrap();
+    let autre = d.path().join("machine-2-1");
+    std::fs::create_dir(&autre).unwrap();
+    for n in 0..4000 {
+        std::fs::write(autre.join(n.to_string()), "").unwrap();
+    }
+    let but = But::Copier;
+    let nom = "machine-2-2".to_owned();
+    let mut m = Mission::seule(Usage::Recevoir(but), "loin", d.path().into(), None, nom);
+    // Un signe à chaque fichier, que personne ne lit : le canal se remplit, et le comptage
+    // s'arrête au milieu.
+    m.battement = Duration::ZERO;
+    let (nous, lui) = UnixStream::pair().unwrap();
+    let compte = std::thread::spawn(move || super::super::recevoir::avant(&lui, &m, but).is_ok());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!compte.is_finished());
+    assert!(!bien(rendre::mettre_de_cote(std::slice::from_ref(&depot))));
+    assert!(depot.exists());
+    drop(std::io::copy(&mut &nous, &mut std::io::sink()));
+    assert!(compte.join().unwrap());
+    assert!(bien(rendre::mettre_de_cote(&[depot])));
+}
+
+/// Une machine piratée qui dit d'attendre pour toujours ne bloque pas les autres copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn endless_wait_is_given_up() {
+    let court = Delais {
+        accueil: Duration::from_secs(1),
+        ..delais()
+    };
+    let d = Deux::avec(court, delais()).await;
+    d.lien.sans_fin.store(true, SeqCst);
+    let copie = tokio::time::timeout(Duration::from_secs(20), d.a.copier("site"));
+    let e = copie.await.expect("elle attend encore").unwrap_err();
+    assert!(e.code == "R1742" && e.texte.contains("attendre"), "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -211,6 +211,19 @@ pub fn occupe(dossier: &Dossier, pas: &mut Pas<'_>) -> io::Result<u64> {
 
 /// Suit le nom d'un dépôt mis de côté. Une date vient après.
 pub const DE_COTE: &str = ".de-cote-";
+
+/// Empêche [`mettre_de_cote`] tant qu'on garde le résultat. [`ErrorKind::WouldBlock`] : il
+/// change de nom en ce moment ; [`ErrorKind::NotFound`] : c'est fait.
+pub fn retenir(depot: &Path) -> io::Result<File> {
+    let tenu = File::open(depot)?;
+    flock(&tenu, FlockOperation::NonBlockingLockShared)?;
+    // Renommé entre les deux, c'est l'ancien qui serait tenu.
+    let (ici, la) = (tenu.metadata()?, fs::metadata(depot)?);
+    match (ici.dev(), ici.ino()) == (la.dev(), la.ino()) {
+        true => Ok(tenu),
+        false => Err(ErrorKind::NotFound.into()),
+    }
+}
 
 /// Change le nom de ce dépôt, sans rien effacer, pour que sa source reparte dans un neuf.
 /// Rend le nouveau. [`ErrorKind::WouldBlock`] : une visite est en cours.

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ruche_api::Tuyau;
-use ruche_coffre::{Calendrier, Depositaire, Dossier, Droit, Recu, Regles, occupe};
+use ruche_coffre::{Calendrier, Depositaire, Dossier, Droit, Recu, Regles, occupe, retenir};
 use ruche_config::{DisqueSpec, Lieu};
 use ruche_core::{Name, human};
 use ruche_lien::{Machine, Role};
@@ -45,8 +45,6 @@ pub(super) const A_NOUS: &[&str] = &[cle::FICHIER, GENERATION];
 const PLACES: &str = "coffre/places";
 /// Clé dans l'état local.
 const CLE: &str = "coffre/recu";
-/// Part d'un disque laissée à une autre machine, en centièmes, sans `part_max`.
-const PART: u64 = 50;
 /// Dépôts d'une machine sur un disque : chaque `cle --renouveler` en ajoute un.
 const DEPOTS: usize = 1000;
 /// Lectures d'une machine à la fois.
@@ -68,6 +66,10 @@ pub struct Tenu {
 pub(super) fn avant(canal: &UnixStream, m: &Mission, but: But) -> Result<Tenu, Echec> {
     let mut autres = 0;
     if matches!(but, But::Copier | But::Menage) {
+        // Compter peut durer : `mettre-de-cote` attend. Rendu avant l'enfermement, où un
+        // dossier ouvert serait une porte de sortie ; la visite le reprend aussitôt.
+        let depot = m.disque.dossier.join(&m.disque.depot);
+        let _tenu = retenir(&depot).map_err(|e| super::processus::rate(&m.disque.nom, e))?;
         let (debut, _) = m.disque.depot.rsplit_once('-').unwrap_or_default();
         let mut vivant = Instant::now();
         let mut pas = || {
@@ -167,7 +169,7 @@ pub(super) struct Confirmee {
 }
 
 fn part(d: &DisqueSpec) -> u64 {
-    d.part_max.map_or(PART, u64::from)
+    d.part().into()
 }
 
 /// Visites en cours.
@@ -250,7 +252,7 @@ impl Coffre {
             part: part(d),
             systeme,
         };
-        let dit = json!({ "dossier": c.dossier, "part": c.part });
+        let dit = json!({ "dossier": c.dossier, "part": c.part, "systeme": c.systeme });
         let _seul = tenir(&self.visites.jours);
         let mut toutes = self.places();
         toutes.insert(d.name.clone(), c);
