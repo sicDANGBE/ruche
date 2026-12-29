@@ -178,6 +178,10 @@ fn tableau(v: &Value) -> String {
                     "⚠ elle attend, et réessaie seule : {}",
                     printable(e)
                 ));
+                fin.push(format!(
+                    "⚠ d'ici là, aucun ménage sur « {} », qui se remplit",
+                    printable(text(&r["disque"]))
+                ));
             }
         }
         let m = &l["manques"];
@@ -680,7 +684,8 @@ mod tests {
             { "service": "m/video", "copies": [], "reste": { "date": 0, "fichiers": 12,
                 "octets": 3 << 20, "secondes": 90, "attend": null } },
             { "service": "m/photo", "copies": [], "reste": { "date": 0, "fichiers": 1,
-                "octets": 0, "secondes": null, "attend": "R1720 : absent" } },
+                "octets": 0, "secondes": null, "attend": "R1720 : absent",
+                "disque": "coffre" } },
             { "service": "m/site", "copies": [], "manques": { "copie": 0, "total": 2,
                 "fichiers": [{ "chemin": "v/a", "raison": "abîmé" }] } },
         ] });
@@ -688,6 +693,7 @@ mod tests {
         for m in [
             "il manque encore 3 Mio en 12 fichier(s), environ 1 min ; aucune copie",
             "elle attend, et réessaie seule : R1720 : absent",
+            "aucun ménage sur « coffre »",
             "2 fichier(s) de la copie du",
             "v/a : abîmé",
             "`ruche restaurer site -n m --renoncer`",

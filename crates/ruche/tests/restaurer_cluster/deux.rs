@@ -117,6 +117,10 @@ fn each_machine_copies_its_own_services_to_its_own_disk() {
     let vers = |d: &str| format!("{DONNEES}[sauvegarde]\nvers = [\"{d}\"]\n");
     let dit = declarer(&a, &service("base", Some("b"), &vers("chez-a")));
     assert!(!dit.contains("W0248"), "{dit}");
+    assert!(
+        dit.contains("W0252") && dit.contains("disque accepter chez-a"),
+        "{dit}"
+    );
     let dit = declarer(&a, &service("web", None, &vers("perdu")));
     assert!(dit.contains("W0248") && dit.contains("perdu"), "{dit}");
 }

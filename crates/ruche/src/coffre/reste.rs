@@ -180,7 +180,11 @@ impl Reste {
             self.fichiers.saturating_sub(vue.fichiers),
         );
         if let Some(e) = &vue.erreur {
-            dit += &format!(" ; elle attend, et réessaie seule : {}", e.texte);
+            // Le ménage d'un disque attend toute suite qui le lit.
+            dit += &format!(
+                " ; en attendant, aucun ménage sur « {} », qui se remplit ; elle attend, et réessaie seule : {}",
+                self.depuis.disque.name, e.texte
+            );
         } else if let Some(t) = self.encore(vue) {
             dit += &format!(", environ {}", duree(std::time::Duration::from_secs(t)));
         }
@@ -747,6 +751,8 @@ mod tests {
         v.erreur = Some(Echec::new("R1720", "disque absent"));
         let dit = r.dire(&v);
         assert!(dit.ends_with("réessaie seule : disque absent"), "{dit}");
+        let menage = format!("aucun ménage sur « {} »", r.depuis.disque.name);
+        assert!(dit.contains(&menage), "{dit}");
         assert!(r.json(&v)["secondes"].is_null());
     }
 }

@@ -409,6 +409,50 @@ async fn everything_thrown_away_comes_back_with_a_date() {
     assert_eq!(e["code"], "R1726", "{e}");
 }
 
+/// Avec une date, la copie n'est peut-être plus que dans la corbeille de l'autre machine :
+/// rien ne la retient entre deux passages d'une suite. Tout revient avant de repartir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dated_restore_leaves_nothing_to_the_bin_of_another_machine() {
+    let d = Deux::new().await;
+    let tot = format!("{VERS}demarrer_apres = \"v/config\"\n");
+    d.a.service("site", "exemple.org/site", &tot).await;
+    let config = d.page().with_file_name("config");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(config.join("cle"), "secrète").unwrap();
+    d.a.copier("site").await.unwrap();
+    let avant = maintenant() + 1;
+    let proposer = async |avant| {
+        let mut r = demande("site");
+        r.avant = avant;
+        let mut l = d.a.coffre.clone().restaurer(r);
+        let p = suite(&mut l).await.0;
+        l.input
+            .send(ruche_debug::trame::Trame::Interruption)
+            .await
+            .unwrap();
+        suite(&mut l).await;
+        p
+    };
+    // Sans date, la copie est encore dans le dépôt : le service repart tôt.
+    let p = proposer(None).await;
+    assert_eq!(p["reste"]["fichiers"], 1, "{p}");
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    d.jeter_tout().await;
+    let p = proposer(Some(avant)).await;
+    assert!(p["reste"].is_null(), "{p}");
+    let dit = p["avertissements"].to_string();
+    assert!(
+        dit.contains("`demarrer_apres` laissé de côté") && dit.contains("--avant"),
+        "{p}"
+    );
+    std::fs::write(d.page(), "chiffré par un pirate").unwrap();
+    let (fin, code) = d.restaurer(Some(avant)).await;
+    assert_eq!(code, 0, "{fin}");
+    assert_eq!(std::fs::read(d.page()).unwrap(), b"bonjour");
+    d.a.coffre.sans_reste("m/site").unwrap();
+}
+
 async fn lire(flux: &mut Box<dyn Tuyau>) -> String {
     let n = flux.read_u32().await.unwrap();
     let mut t = vec![0; n as usize];

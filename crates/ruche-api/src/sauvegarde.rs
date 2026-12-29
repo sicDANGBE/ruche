@@ -360,6 +360,41 @@ pub(crate) fn vers_ailleurs(
     (!loin.is_empty()).then(|| (porteur.nom.unwrap_or_default(), loin))
 }
 
+/// Ceux de [`chez_les_autres`] que ce service n'avait pas avant.
+pub(crate) fn nouveaux_ailleurs(
+    (avant, p_avant): (&Store, &Placement),
+    (apres, p_apres): (&Store, &Placement),
+    s: &ServiceSpec,
+) -> BTreeMap<Name, Name> {
+    let mut chez = chez_les_autres(apres, p_apres, s);
+    let k = ObjectKey {
+        kind: Kind::Service,
+        namespace: s.namespace.clone(),
+        name: s.name.clone(),
+    };
+    if let Some(Object::Service(a)) = avant.get(&k).map(|v| &v.value) {
+        let deja = chez_les_autres(avant, p_avant, a);
+        chez.retain(|d, _| !deja.contains_key(d));
+    }
+    chez
+}
+
+/// Disques d'autres machines du cluster où ce service se copie, avec leur machine : elles
+/// n'y ouvrent rien sans `ruche disque accepter`.
+fn chez_les_autres(state: &Store, p: &Placement, s: &ServiceSpec) -> BTreeMap<Name, Name> {
+    let porteur = Porteur::de(state, p, s);
+    let Some(r) = s.sauvegarde.as_ref().filter(|_| !porteur.temoin) else {
+        return BTreeMap::new();
+    };
+    if porteur.perdue {
+        return BTreeMap::new();
+    }
+    let loin = disques(state)
+        .filter(|d| r.vers.contains(&d.name) && !porteur.a(d) && dans_le_cluster(p, d));
+    let loin = loin.filter_map(|d| Some((d.name.clone(), d.lieu.machine()?.clone())));
+    loin.collect()
+}
+
 /// Ce qui ne se copie pas d'ici, par machine : `machine`, `services`, et `temoin` ou
 /// `perdue` si rien ne le copie.
 fn pas_d_ici(ctx: &ApiContext, projet: Option<&NamespacePath>) -> Vec<Value> {
@@ -769,6 +804,56 @@ mod tests {
         assert_eq!(&*mot, "tres-secret");
         let texte = format!("{:?}", Ok::<_, ()>(mot));
         assert_eq!(texte, "Ok(MotDePasse(***))");
+    }
+
+    /// Dit une fois, quand le service commence à s'y copier.
+    #[test]
+    fn a_disk_of_another_machine_is_new_only_once() {
+        use ruche_lien::{ClePublique, Role};
+        use ruche_state::{Bus, Command, Registre};
+        let k = |n: u8| ClePublique::depuis([n; 32]);
+        let mut registre = Registre::nouveau("dsm01".parse().unwrap(), k(1), vec![]);
+        registre.ajouter("pc".parse().unwrap(), k(2), Role::Confiance, vec![]);
+        let p = Placement::Cluster { moi: 1, registre };
+        let mettre = |etat: &mut Store, toml: &str| {
+            let o = ruche_config::load("t.toml".as_ref(), toml).unwrap().object;
+            etat.apply(Command::Put(Box::new(o.clone())));
+            o
+        };
+        let mut etat = Store::new(Bus::new(4));
+        for (nom, machine) in [("coffre", "dsm01"), ("chez-pc", "pc"), ("parti", "vieux")] {
+            mettre(
+                &mut etat,
+                &format!(
+                    "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"{nom}\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"{machine}\"\ndossier = \"/mnt/{nom}\"\nusage = \"sauvegarde\"\n"
+                ),
+            );
+        }
+        let mut poser = |vers: &str| {
+            let avant = etat.copie();
+            let toml = format!(
+                "api = \"ruche/v1\"\nkind = \"service\"\nname = \"base\"\nnamespace = \"a/x\"\nnode = \"dsm01\"\n[image]\nref = \"docker.io/x/y@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.data]\npath = \"/data\"\n[sauvegarde]\nvers = [{vers}]\n",
+                "a".repeat(64)
+            );
+            let Object::Service(s) = mettre(&mut etat, &toml) else {
+                panic!("un service");
+            };
+            etat.apply(Command::choisir(&s.namespace, &s.name, Some(1)));
+            let neufs = nouveaux_ailleurs((&avant, &p), (&etat, &p), &s).into_iter();
+            neufs
+                .map(|(d, m)| format!("{d} {m}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for (vers, attendu) in [
+            ("\"coffre\"", ""),
+            ("\"coffre\", \"chez-pc\", \"parti\"", "chez-pc pc"),
+            ("\"coffre\", \"chez-pc\"", ""),
+            ("\"coffre\"", ""),
+            ("\"chez-pc\"", "chez-pc pc"),
+        ] {
+            assert_eq!(poser(vers), attendu, "{vers}");
+        }
     }
 
     #[test]

@@ -739,18 +739,15 @@ impl Contenu {
     /// Le numéro à prendre : plus grand que tous ceux qu'on connaît.
     pub fn generation(&self) -> Result<u64, Echec> {
         let etat = magasin(self.relue.etat());
-        let mut plus_grand = nombre(etat.blob(BLOB_GENERATION).unwrap_or_default());
+        let sur = nombre(etat.blob(BLOB_GENERATION).unwrap_or_default());
+        let mut plus_grand = sur;
         for d in ses_depots(&etat, &self.source).iter().chain(&self.loin) {
-            match d.generation() {
-                Ok(Lue::Numero(n)) => plus_grand = plus_grand.max(n),
-                // Pris tel quel, il finirait par ne plus pouvoir augmenter.
-                Ok(Lue::Absurde) => {
-                    return Err(super::processus::illisible(
-                        &d.chemin().display().to_string(),
-                    ));
-                }
-                // Dit par [`Contenu::a_savoir`] ; il sera refait.
-                Ok(Lue::Absente | Lue::Illisible) | Err(_) => {}
+            // Le reste est dit par [`Contenu::a_savoir`], et sera refait : un disque
+            // hostile n'empêche pas de revenir, et ne choisit pas ce numéro.
+            if let Ok(Lue::Numero(n)) = d.generation()
+                && generation::plausible(n, sur)
+            {
+                plus_grand = plus_grand.max(n);
             }
         }
         match plus_grand < generation::MAX {
@@ -772,8 +769,15 @@ impl Contenu {
         let etat = magasin(self.relue.etat());
         let mut dits = absents(&etat, &self.source);
         dits.extend(pas_regardes(&etat, &self.source));
+        let sur = nombre(etat.blob(BLOB_GENERATION).unwrap_or_default());
         for d in ses_depots(&etat, &self.source).iter().chain(&self.loin) {
             let quoi = match d.generation() {
+                Ok(Lue::Numero(n)) if !generation::plausible(n, sur) => {
+                    format!("dit {n}, invraisemblable : ignoré, il sera refait")
+                }
+                Ok(Lue::Absurde) => {
+                    "dit un nombre invraisemblable : ignoré, il sera refait".to_owned()
+                }
                 Ok(Lue::Illisible) => "illisible, il sera refait".to_owned(),
                 Err(e) => e.to_string(),
                 Ok(_) => continue,
@@ -1217,7 +1221,9 @@ impl Place {
         for d in siens {
             self.pas()?;
             let fait = match d.generation() {
-                Ok(Lue::Numero(n)) if n > a.generation => {
+                Ok(Lue::Numero(n))
+                    if n > a.generation && generation::plausible(n, a.generation) =>
+                {
                     Err(format!("à la génération {n}, un autre serveur l'a repris"))
                 }
                 _ => d.marquer(a.generation).map_err(|e| e.to_string()),

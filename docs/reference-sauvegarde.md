@@ -171,7 +171,8 @@ sudo ruche restaurer base -n maison/site --depuis chez-pc --avant 2026-12-20
 
 Compte tout ce qui était **arrivé** chez « pc » avant ce jour à 0 h, même effacé depuis ; rien de ce qui est
 arrivé après. L'heure de la machine piratée ne compte pas. Écrivez `"2026-12-20 14:30"` pour une heure.
-Vous avez 30 jours.
+Vous avez 30 jours. Ici, `demarrer_apres` ne sert pas : « pc » vide sa corbeille à son heure, donc tout est
+rendu avant de repartir. L'accord le dit.
 
 Restaurez d'abord. Ensuite, si la machine assainie ne peut plus copier (dépôt plein de parasites, ou `R1713`
 alors qu'aucun autre serveur n'a repris ces copies), faites-la repartir dans un dépôt neuf. Sur celle qui a
@@ -606,7 +607,7 @@ gardés a disparu.
 |---|---|
 | `--copie 1f3a9c2e` | une copie plus ancienne ; les numéros : `ruche sauvegarde lister` |
 | `--depuis usb` | ce disque, et lui seul |
-| `--avant 2026-12-20` | rien de plus récent ; sur [le disque d'une autre machine](#sur-le-disque-dune-autre-machine), même ce qui a été effacé depuis |
+| `--avant 2026-12-20` | rien de plus récent ; sur [le disque d'une autre machine](#sur-le-disque-dune-autre-machine), même ce qui a été effacé depuis, et `demarrer_apres` n'y sert pas |
 | `--renoncer` | n'attend plus les fichiers qui arrivent encore ([repartir avant la fin](#repartir-avant-la-fin)) |
 
 - **Copie incomplète** : la commande liste ce qui manque, donne la dernière copie complète s'il y en
@@ -675,10 +676,12 @@ gardés a disparu.
   puis refusent (`R1720`) sans rien toucher. Deux processus n'écrivent jamais dans un même volume.
 - **Le disque ne répond pas** : elle réessaie seule, toutes les 10 minutes au plus. Elle ne passe pas à la
   copie d'un autre disque.
+- **Tant qu'elle dure, aucun ménage sur ce disque**, pour aucun service : il se remplit. Bloquée, elle le dit dans
+  `ruche status`. Si le disque ou la copie ne reviendra pas : `--renoncer`.
 - La date d'un dossier change quand un fichier y arrive. Jusqu'à la fin, un fichier qui a plusieurs noms (lien dur)
   en montre un de plus.
-- Un dossier de `demarrer_apres` absent de la copie : tout est rendu avant de repartir, et c'est dit avant
-  l'accord.
+- Un dossier de `demarrer_apres` absent de la copie, ou `--avant` sur le disque d'une autre machine : tout est
+  rendu avant de repartir, et c'est dit avant l'accord.
 
 ### Recharger une base
 
@@ -1015,7 +1018,7 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `W0249` | un volume à garder n'est pas dans les copies | voir [Un volume hors des copies](#un-volume-hors-des-copies) |
 | `W0250` | un serveur NFS à une adresse publique : rien n'est chiffré en route | son adresse sur votre réseau ou dans un VPN, ou un S3 en `https://` |
 | `W0251` | le secret d'un disque S3 n'existe pas encore | `ruche secret set <nom> -n plateforme` |
-| `W0252` | le disque a changé de dossier, de machine ou de part : les autres machines n'y copient plus | sur la machine qui l'a : [`sudo ruche disque accepter <nom>`](#sur-le-disque-dune-autre-machine) |
+| `W0252` | un service commence à se copier chez une autre machine, ou ce disque a changé de dossier, de machine ou de part : elle n'ouvre rien aux autres sans accord | sur la machine qui l'a : [`sudo ruche disque accepter <nom>`](#sur-le-disque-dune-autre-machine) |
 | `R1401` | les parts ne vont pas | 2 parts différentes de l'ancien serveur ; après un `ruche rekey`, les nouvelles, mais **celles d'avant** si le disque n'a reçu aucune copie depuis |
 | `R1529` | ce service est sur une autre machine | lancer la même commande sur celle que nomme le message |
 | `R1503` | une machine qui a des sauvegardes veut rejoindre un cluster | voir [plus haut](#entrer-dans-un-cluster-en-sortir) |
@@ -1056,7 +1059,7 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1734` | la restauration du serveur s'est arrêtée en route | corriger la cause, relancer la même commande sans `--abandonner` : elle reprend |
 | `R1735` | les volumes d'avant n'ont pas pu être remis ; le service est arrêté | rien n'est effacé : `--annuler`, ou redémarrer Ruche, réessaie |
 | `R1736` | le service a changé depuis l'accord | rien n'a changé pour ses données ; relancer |
-| `R1737` | `ruche.generation` est illisible, ou son numéro est absurde | si ce serveur n'a jamais été remonté ailleurs, effacer ce fichier du dépôt ; la copie suivante le refait |
+| `R1737` | `ruche.generation` est illisible, ou son numéro est absurde | si ce serveur n'a jamais été remonté ailleurs, effacer ce fichier du dépôt ; la copie suivante le refait. `ruche restaurer --machine` passe outre, le dit, et le refait |
 | `R1738` | le service a été relancé à la main : ses volumes ne sont pas remis | `ruche stop <service>`, puis relancer la même commande |
 | `R1739` | ce serveur porte une restauration abandonnée | `sudo ruche uninstall --effacer-donnees`, puis `sudo ruche install` |
 | `R1740` | quelque chose se sert du dépôt, ou une coupure y a laissé un verrou | rien : ménage et copies prévues réessaient seuls ; relancer une copie faite à la main ; voir [Un verrou ou un index abîmé](#un-verrou-ou-un-index-abîmé) |

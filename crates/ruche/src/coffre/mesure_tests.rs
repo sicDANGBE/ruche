@@ -409,7 +409,7 @@ async fn a_restored_server_learns_it_from_a_measure() {
     for (n, voulu) in [
         ("0", false),
         ("x", false),
-        ("9999999999", false),
+        ("9999999999999", false),
         ("1", true),
         ("0", false),
     ] {

@@ -94,13 +94,22 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Une mise à jour, demandée ou ordonnée par le maître, laisse finir la copie ou la restauration en cours
   au lieu de la couper. L'attente est bornée, et dite.
 - `ruche apply` ne prévient plus (`W0248`) quand `vers` nomme le disque d'une autre machine du cluster :
-  la copie y va. Il prévient encore si cette machine n'est pas dans le cluster.
+  la copie y va. Il prévient encore si cette machine n'est pas dans le cluster, et (`W0252`) quand un service
+  commence à se copier chez une autre machine, qui doit d'abord l'accepter.
+- `ruche --sur <machine> disque accepter` est refusé : lancez `sudo ruche disque accepter <nom>` sur la machine
+  qui a le disque. Elle ouvre un de ses dossiers aux autres, un compte à distance ne suffit plus.
 
 ### À faire en mettant à jour
 
-- Dès le premier `disque` de type `s3` ou `nfs`, le premier `heure`, `toutes_les`, `debit_max` ou `part_max` d'un `disque`, ou le premier horaire dans
-  `[sauvegarde]`, l'état ne se relit plus avec une 0.5 : **y revenir devient impossible**, même après les
+- Dès le premier `disque` de type `s3` ou `nfs`, le premier `heure`, `toutes_les`, `debit_max` ou `part_max` d'un `disque`, ou le premier horaire
+  ou `demarrer_apres` dans `[sauvegarde]`, l'état ne se relit plus avec une 0.5 : **y revenir devient impossible**, même après les
   avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas en 0.6.0.
+- Tant que rien de cette liste n'a servi, revenir à la 0.5.0 : `sudo systemctl stop ruche ruche-entree`, puis son
+  `ruche install`, puis `sudo ruche unlock`.
+- Attendez que la mise à jour se dise réussie avant de vous servir de cette liste : dans les 5 premières minutes,
+  un retour automatique trouverait un état que la 0.5 ne lit pas.
+- Un service nommait déjà dans `vers` le disque d'une autre machine du cluster ? Sur celle-ci, lancez
+  `sudo ruche disque accepter <nom>` : rien n'y part avant.
 - Une 0.3 ou une 0.4 passe d'abord par la 0.5.
 
 ## [0.5.0] - 2026-12-28

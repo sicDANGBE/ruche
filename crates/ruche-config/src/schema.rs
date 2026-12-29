@@ -782,7 +782,7 @@ pub(crate) const SERVICE_SAUVEGARDE: &[Field] = &[
         Type::TextList,
         Required,
         "[\"coffre\"]",
-        "noms des `disque` qui reçoivent une copie. Ils doivent être sur la machine du service : copier vers une autre n'est pas encore possible. Deux valent mieux ; débranchez-en un de temps en temps, et gardez-le ailleurs.",
+        "noms des `disque` qui reçoivent une copie : de cette machine, d'une autre machine du cluster (`sudo ruche disque accepter <nom>` y est alors à lancer une fois), S3 ou NFS. Deux valent mieux, dont un ailleurs.",
     ),
     field(
         "export",
@@ -1779,7 +1779,7 @@ memory = "256Mi"
             "Un service le nomme dans `[sauvegarde]` : `ruche explain service.sauvegarde`. Tant qu'un service le nomme, il ne se supprime pas.",
             "Un disque de la même machine ne protège pas de la perte de cette machine.",
             "Avec `heure` et `fuseau`, ou `toutes_les`, Ruche y copie de lui-même son état et les services qui y vont. Un service qui a son propre horaire dans `[sauvegarde]` suit le sien. Sans aucun horaire, rien ne part seul : `ruche sauvegarde lancer`.",
-            "Un `s3` se joint de chaque machine. La clé d'accès va dans un `secret` de `plateforme`, `identifiant:clé`. Le seau garde ses anciennes versions, et la clé ne peut pas les effacer : `ruche disque` signale l'inverse. Droits à donner : guide de la sauvegarde.",
+            "Un `s3` se joint de chaque machine. La clé d'accès va dans un `secret` de `plateforme`, `identifiant:clé`. Le seau garde ses anciennes versions, et la clé ne peut pas les effacer : `ruche disque` signale l'inverse. [Droits à donner](reference-sauvegarde.md#dans-un-stockage-s3).",
             "Un `nfs` se joint aussi de chaque machine. Il ne reçoit que des données chiffrées, mais n'a pas d'effacement différé : un pirate qui tient la machine peut y détruire les copies.",
             "Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.",
         ],

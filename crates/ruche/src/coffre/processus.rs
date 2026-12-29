@@ -69,6 +69,8 @@ pub(super) const EXPORT: &str = "export";
 const TRAME: usize = 4 << 20;
 /// Dépôts dits au plus : chaque `cle --renouveler` en ajoute un.
 const PRESENTS: usize = 1000;
+/// Plus grand numéro de dépôt suivi.
+const NUMERO_MAX: u64 = 1_000_000;
 /// Rythme auquel un export muet est surveillé.
 const VEILLE: Duration = Duration::from_millis(250);
 
@@ -113,6 +115,8 @@ impl Marque {
     /// repris.
     pub(super) fn ecrire(&self, ici: Lue) -> Option<bool> {
         match (ici, self.de) {
+            // Personne n'a pu aller si loin : le numéro est faux, il est refait.
+            (Lue::Numero(n), None) if !generation::plausible(n, self.vers) => Some(true),
             (Lue::Numero(n), de) if n > de.unwrap_or(self.vers) => None,
             (Lue::Numero(n), Some(de)) => Some(n == de),
             (Lue::Numero(n), None) => Some(n != self.vers),
@@ -700,7 +704,7 @@ pub(super) fn numeros<'a>(noms: impl Iterator<Item = &'a str>, machine: u64) -> 
     let siens = noms.filter_map(|nom| {
         let n = nom.rsplit_once('-')?.1.parse().ok()?;
         // Un nombre énorme n'est pas de nous, et ne laisserait plus de place au suivant.
-        (n <= generation::MAX && nom == nom_depot(machine, n)).then_some(n)
+        (n <= NUMERO_MAX && nom == nom_depot(machine, n)).then_some(n)
     });
     let mut siens: Vec<u64> = siens.collect();
     siens.sort_unstable_by_key(|n| std::cmp::Reverse(*n));

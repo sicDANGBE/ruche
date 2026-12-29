@@ -25,7 +25,9 @@ use tokio::sync::oneshot;
 
 use crate::audit::unavailable;
 use crate::load::switch;
-use crate::sauvegarde::{Porteur, Restauration, pas_ici, sans_copie, vers_ailleurs};
+use crate::sauvegarde::{
+    Porteur, Restauration, nouveaux_ailleurs, pas_ici, sans_copie, vers_ailleurs,
+};
 use crate::server::{
     ApiContext, Body, Who, coded, commit, error, json_body, note, platform, read_json, verb_check,
 };
@@ -383,6 +385,29 @@ pub(crate) fn a_confirmer(state: &Store, o: &Object) -> Option<Diagnostic> {
     );
     let aide = format!("sur « {machine} » : `sudo ruche disque accepter {nom}`");
     Some(Diagnostic::warning("W0252", texte).help(aide))
+}
+
+/// Prévient quand un service commence à se copier chez une autre machine, entre ces deux
+/// états : rien n'y part tant que personne ne l'y a accepté.
+pub(crate) fn a_accepter(
+    ctx: &ApiContext,
+    avant: &Store,
+    apres: &Store,
+    s: &ServiceSpec,
+) -> Vec<Diagnostic> {
+    let (p_avant, p_apres) = (ctx.state.placement(avant), ctx.state.placement(apres));
+    let neufs = nouveaux_ailleurs((avant, &p_avant), (apres, &p_apres), s).into_iter();
+    let dits = neufs.map(|(disque, machine)| {
+        let texte = format!(
+            "`{}` : le disque « {disque} » est sur « {machine} », qui n'en ouvre rien aux autres machines tant que personne ne l'y a accepté",
+            s.name
+        );
+        let aide = format!(
+            "si ce n'est pas déjà fait, sur « {machine} » : `sudo ruche disque accepter {disque}`"
+        );
+        Diagnostic::warning("W0252", texte).help(aide)
+    });
+    dits.collect()
 }
 
 /// Prévient pour un service dont les données n'ont aucun disque où aller, ou pas

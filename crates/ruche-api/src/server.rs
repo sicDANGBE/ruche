@@ -1242,6 +1242,7 @@ pub(crate) async fn declare(
             warnings.extend(crate::placer::sans_machine(&etat, s));
             warnings.extend(crate::placer::nom_coupe(&etat, s));
             warnings.extend(crate::restaurer::unsaved(ctx, &etat, s));
+            warnings.extend(crate::restaurer::a_accepter(ctx, &avant, &etat, s));
         }
     }
     warnings.extend(no_key(&ctx.state.read(), &object));

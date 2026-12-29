@@ -246,6 +246,7 @@ tourne. Un fichier n'apparaît qu'une fois entier.
   un disque est réessayé dans les 10 minutes.
 - **Aucune copie du service pendant ce temps** (`R1750`) : elle n'aurait pas tout. Les copies reprennent à la fin.
 - S'il manque alors des fichiers, elles se disent incomplètes, et la dernière complète est gardée.
+- **Aucun ménage non plus sur ce disque**, pour aucun service : si la suite reste bloquée, il se remplit.
 - `--annuler` marche toujours, pendant et après.
 - Le disque ne reviendra pas, ou ces fichiers ne servent plus ? `sudo ruche restaurer video -n maison/site --renoncer`
   garde le service sans eux, et les copies se disent complètes. **C'est définitif** : pour les ravoir, il

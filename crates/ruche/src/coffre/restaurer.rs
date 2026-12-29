@@ -61,6 +61,8 @@ const MARGE: u64 = 64 << 20;
 const AVIS: Duration = Duration::from_secs(10);
 /// Instances différentes au bout desquelles le service est dit cassé.
 const RELANCES: usize = 3;
+/// Dit quand une restauration `--avant` ne se fait pas en deux temps.
+const VIDABLE: &str = "`demarrer_apres` laissé de côté, tout est rendu avant de repartir : avec `--avant`, la copie n'est peut-être plus que dans la corbeille de l'autre machine, qui se vide";
 /// Noms montrés dans une proposition, et leur longueur.
 const NOMS: usize = 40;
 const LONGUEUR: usize = 300;
@@ -1339,6 +1341,12 @@ impl Coffre {
         }
     }
 
+    /// Si cette copie est lue dans la corbeille d'une autre machine : celle-ci la vide à
+    /// son heure, et n'attend pas une restauration qui dure.
+    fn vidable(&self, d: &Depuis) -> Result<bool, Echec> {
+        Ok(d.avant.is_some() && self.voisine(&self.state.read(), &d.disque)?.is_some())
+    }
+
     /// Remplit des volumes neufs avec cette copie.
     async fn remplir(
         &self,
@@ -1415,6 +1423,12 @@ impl Coffre {
             .assez_de_place(s, &choisie.copie, export, &volumes, &mut alertes)
             .await?;
         let neufs = Lieux::new(&racine, &service).neufs();
+        let tot = s.sauvegarde.as_ref().map(|r| r.demarrer_apres.clone());
+        let mut tot = tot.unwrap_or_default();
+        if !tot.is_empty() && self.vidable(&choisie.depuis)? {
+            tot.clear();
+            alertes.push(VIDABLE.into());
+        }
         let debut = Instant::now();
         let revenu = match export {
             true => {
@@ -1433,13 +1447,12 @@ impl Coffre {
                 }
             }
             false => {
-                let vers = (&neufs, &volumes[..]);
+                let vers = (&neufs, &volumes[..], &tot[..]);
                 self.rendre(s, &choisie, vers, reserve.as_ref(), poste, coupure)
                     .await?
             }
         };
         drop(reserve);
-        let tot = s.sauvegarde.as_ref().map(|r| &r.demarrer_apres[..]);
         let mut restes = vec![];
         if revenu.restes.is_empty() {
             reprise::jeter_un(&neufs, ATELIERS);
@@ -1453,7 +1466,7 @@ impl Coffre {
                 depuis: depuis.clone(),
                 copie: choisie.copie.id.to_string(),
                 date: secondes(choisie.copie.date),
-                tot: tot.unwrap_or_default().to_vec(),
+                tot: tot.clone(),
                 fichiers: r.fichiers,
                 octets: r.octets,
             });
@@ -1552,7 +1565,7 @@ impl Coffre {
         &self,
         s: &ServiceSpec,
         c: &Choisie,
-        (vers, volumes): (&Neufs, &[String]),
+        (vers, volumes, tot): (&Neufs, &[String], &[String]),
         reserve: Option<&Reserve>,
         poste: &Poste,
         coupure: &mut Coupure,
@@ -1561,10 +1574,9 @@ impl Coffre {
         let neufs = coupure.sous(neufs).await?;
         let base_uid = neufs.base_uid;
         let id = c.copie.id.to_string();
-        let tot = s.sauvegarde.as_ref().map(|r| r.demarrer_apres.clone());
-        let (dossiers, ordre) = match tot.filter(|t| !t.is_empty()) {
-            None => (neufs.dossiers, Ordre::Rendre { id, base_uid }),
-            Some(tot) => {
+        let (dossiers, ordre) = match tot.is_empty() {
+            true => (neufs.dossiers, Ordre::Rendre { id, base_uid }),
+            false => {
                 let ateliers = volumes.iter().map(|v| Atelier {
                     volume: vers.dossier.join(v),
                     atelier: vers.dossier.join(ATELIERS).join(v),
@@ -1574,7 +1586,7 @@ impl Coffre {
                 let ordre = Ordre::RendreEnDeux(EnDeux {
                     id,
                     base_uid,
-                    tot,
+                    tot: tot.to_vec(),
                     volumes: volumes.iter().map(|v| (v.clone(), None)).collect(),
                     ateliers: ATELIERS.into(),
                     suite: false,

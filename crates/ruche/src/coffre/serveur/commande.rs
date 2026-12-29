@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use ruche_api::ApiClient;
+use ruche_cli::printable;
 use ruche_config::{ImageRef, ServiceSpec};
 use ruche_image::{ImageError, LOCAL};
 use ruche_lien::Identite;
@@ -80,6 +81,12 @@ impl From<String> for Arret {
     }
 }
 
+/// Comme [`printable`], ligne par ligne : qui a écrit la copie ne commande pas ce terminal.
+fn lignes(t: &str) -> String {
+    let t: Vec<String> = t.lines().map(printable).collect();
+    t.join("\n")
+}
+
 fn dire(e: &Echec) -> ExitCode {
     let v = json!({ "code": e.code, "erreur": e.complet(), "aide": e.aide() });
     ruche_cli::refused(&v)
@@ -91,7 +98,7 @@ pub async fn commande(o: Options<'_>) -> ExitCode {
         Ok(code) => code,
         Err(Arret::Echec(e)) => dire(&e),
         Err(Arret::Texte(t)) => {
-            eprintln!("erreur : {t}");
+            eprintln!("erreur : {}", lignes(&t));
             ExitCode::FAILURE
         }
         Err(a @ (Arret::Renonce | Arret::Suspendu)) => {
@@ -254,7 +261,7 @@ async fn mener(o: &Options<'_>) -> Result<ExitCode, Arret> {
                     court(&a.copie)
                 )));
             }
-            eprintln!("Reprise de la restauration de « {} ».", a.nom);
+            eprintln!("Reprise de la restauration de « {} ».", printable(&a.nom));
             let suite = reprendre(o, &api, &a, &vu, marche, systemd).await;
             suite.map_err(|e| match e {
                 Arret::Renonce => Arret::Suspendu,
@@ -341,7 +348,7 @@ fn a_demarrer(a: &Avancement) -> ExitCode {
         if let Some(pem) = &r.acme_racine {
             println!(
                 "et `--acme-racine` avec un fichier qui contient :\n{}",
-                pem.trim()
+                lignes(pem.trim())
             );
         }
     }
@@ -357,7 +364,7 @@ fn options(r: &Reglages) -> String {
     ];
     o.extend(r.acme_contact.iter().map(|c| format!("--acme-contact {c}")));
     o.extend(r.miroirs.iter().map(|m| format!("--miroir {m}")));
-    o.join(" ")
+    printable(&o.join(" "))
 }
 
 fn demander_l_arret(systemd: bool) -> Result<(), Arret> {
@@ -394,11 +401,14 @@ fn prendre(p: &Place, systemd: bool) -> Result<Avancement, Arret> {
         .ok_or_else(|| Arret::Texte("avancement perdu".into()))?;
     if let (true, Etape::Reglages, Some(r)) = (systemd, a.etape, &a.reglages) {
         for n in install::reprendre(r)? {
-            eprintln!("⚠ {n}");
+            eprintln!("⚠ {}", printable(&n));
         }
     }
     for r in p.marquer()? {
-        eprintln!("⚠ non marqué, l'ancien serveur pourrait encore y écrire : {r}");
+        eprintln!(
+            "⚠ non marqué, l'ancien serveur pourrait encore y écrire : {}",
+            printable(&r)
+        );
     }
     Ok(a)
 }
@@ -432,7 +442,7 @@ async fn abandonner(
     if engagee && a.etape != Etape::Abandonnee {
         eprintln!(
             "« {0} » pourra de nouveau copier sur ses disques, et redémarrer. Ce serveur-ci, qui a son\nidentité, restera arrêté et sera à réinstaller.",
-            a.nom
+            printable(&a.nom)
         );
         demander_le_nom("Pour abandonner cette restauration", &a.nom).await?;
     }
@@ -472,21 +482,21 @@ async fn abandonner(
         }
         println!(
             "✓ restauration de « {} » oubliée : rien n'avait changé ici",
-            a.nom
+            printable(&a.nom)
         );
         return Ok(ExitCode::SUCCESS);
     }
     for r in &rates {
-        eprintln!("⚠ pas rendu à « {} » : {r}", a.nom);
+        eprintln!("⚠ pas rendu à « {} » : {}", printable(&a.nom), printable(r));
     }
     match rates.is_empty() {
         true => println!(
             "✓ restauration abandonnée : « {} » a retrouvé ses disques",
-            a.nom
+            printable(&a.nom)
         ),
         false => println!(
             "⚠ restauration abandonnée, mais « {} » ne copiera pas encore sur ces disques : branchez-les, puis relancez la même commande",
-            a.nom
+            printable(&a.nom)
         ),
     }
     println!(
@@ -663,7 +673,7 @@ async fn poser(
         }
         return Err(e);
     }
-    println!("✓ état de « {} » en place", c.relue.entete.nom);
+    println!("✓ état de « {} » en place", printable(&c.relue.entete.nom));
     if let Some(code) = finir(o, api, systemd).await? {
         return Ok(code);
     }
@@ -689,7 +699,11 @@ async fn remplacer(
     let fait = async {
         p.poser(c, o.cluster_perdu, &acteur).await?;
         for (i, pourquoi) in p.images(lanceur, &parts.lues, c).await? {
-            eprintln!("⚠ image {i} non reprise : {pourquoi}");
+            eprintln!(
+                "⚠ image {} non reprise : {}",
+                printable(&i.to_string()),
+                printable(&pourquoi)
+            );
         }
         Ok::<_, Echec>(())
     };
@@ -707,7 +721,7 @@ async fn deverrouiller(api: &ApiClient, nom: &str, parts: Option<&Parts>) -> Res
     if let Some(p) = parts {
         return install::unlock(api, &p.textes).await.map_err(Arret::Texte);
     }
-    let p = demander_parts(&format!("« {nom} »")).await?;
+    let p = demander_parts(&format!("« {} »", printable(nom))).await?;
     install::unlock(api, &p.textes).await.map_err(Arret::Texte)
 }
 
@@ -743,6 +757,8 @@ async fn confirmer(nom: &str) -> Result<(), Arret> {
 }
 
 async fn demander_le_nom(si: &str, nom: &str) -> Result<(), Arret> {
+    // Tel qu'il est montré : on ne tape que ce qu'on voit.
+    let nom = printable(nom);
     if std::io::stdin().is_terminal() {
         eprint!("{si}, tapez son nom, « {nom} » : ");
     }
@@ -920,6 +936,25 @@ async fn images(c: &Contenu) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L'auteur de la copie choisit ces textes : ils ne commandent pas le terminal de root.
+    #[test]
+    fn texts_from_the_copy_do_not_drive_the_terminal() {
+        let r = Reglages {
+            https: "[::]:443".into(),
+            http: "[::]:80\r\u{1b}[2K".into(),
+            miroirs: vec!["https://m\u{1b}]0;x\u{7}".into()],
+            acme_annuaire: "https://a\nfaux".into(),
+            acme_contact: Some("moi@exemple.org".into()),
+            acme_racine: None,
+            cgroup: String::new(),
+            admin: "non".into(),
+        };
+        let dit = options(&r);
+        assert!(!dit.contains(char::is_control), "{dit:?}");
+        assert!(dit.contains("--acme-contact moi@exemple.org"), "{dit}");
+        assert_eq!(lignes("a\u{1b}[2J\nb\r"), "a·[2J\nb·");
+    }
 
     /// Donnée pour un dossier ou un NFS, elle tromperait : elle est refusée, pas lue.
     #[tokio::test]

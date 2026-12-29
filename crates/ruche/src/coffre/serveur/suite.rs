@@ -598,6 +598,13 @@ impl Coffre {
         Ok((suite.into_iter().map(|(_, s, d)| (s, d)).collect(), vus))
     }
 
+    /// Nom de cette machine, tel que le registre le connaît. Seule, il ne sert à rien.
+    fn nom_ici(&self) -> Name {
+        let nom = self.ici_id().map(|id| nom_machine(&self.state.read(), id));
+        let nom = nom.ok().and_then(|n| n.parse().ok());
+        nom.unwrap_or_else(|| "ici".parse().expect("nom permis"))
+    }
+
     /// Où chercher : le dépôt de l'ancien serveur, ses autres disques branchés, puis leurs
     /// dépôts d'avant un `cle --renouveler`, et ceux que l'état ne connaît pas. Avec eux,
     /// les disques qui n'ont pas pu être regardés.
@@ -605,9 +612,10 @@ impl Coffre {
         let (mut anciens, mut muets) = (vec![], vec![]);
         // Avant de lire l'état ici : elles le lisent aussi.
         let mut presents = vec![];
+        let ici = self.nom_ici();
         if a.volumes_seuls {
             let d = disque_de(&self.state.read(), &a.source);
-            let d = d.unwrap_or_else(|| sans_nom(&a.source));
+            let d = d.unwrap_or_else(|| sans_nom(&a.source, &ici));
             match self.presents(&d, a.source.machine).await {
                 Ok(n) => presents = n,
                 Err(e) => muets.push(e.texte),
@@ -623,7 +631,7 @@ impl Coffre {
         let state = self.state.read();
         let connu = disque_de(&state, &a.source);
         let source = Depuis {
-            disque: connu.clone().unwrap_or_else(|| sans_nom(&a.source)),
+            disque: connu.clone().unwrap_or_else(|| sans_nom(&a.source, &ici)),
             depot: Ou::Serveur(a.source.clone()),
             avant: None,
         };
@@ -853,15 +861,16 @@ fn specs(state: &Store) -> Vec<&ServiceSpec> {
     tous.collect()
 }
 
-/// Pour un disque que l'état ne connaît pas : le nom de son dépôt.
-fn sans_nom(s: &Source) -> DisqueSpec {
+/// Pour un disque que l'état ne connaît pas : le nom de son dépôt. Il est sur `ici`,
+/// cette machine.
+fn sans_nom(s: &Source, ici: &Name) -> DisqueSpec {
     let nom = nom_depot(s.machine, s.numero);
     DisqueSpec {
         name: nom.parse().expect("nom de dépôt permis"),
         namespace: "plateforme".parse().expect("nom permis"),
         usage: UsageDisque::Sauvegarde,
         lieu: Lieu::Vm {
-            machine: "ici".parse().expect("nom permis"),
+            machine: ici.clone(),
             dossier: s.dossier.to_string(),
         },
         defaut: false,

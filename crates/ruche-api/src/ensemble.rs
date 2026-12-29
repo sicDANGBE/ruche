@@ -420,7 +420,8 @@ async fn planifier(
         avertis.extend(crate::restaurer::a_confirmer(avant, &o).map(|w| l.montrer(w)));
         // Même inchangé : le disque où il se copiait peut partir avec ce dossier.
         if let Object::Service(s) = &o {
-            let w = crate::restaurer::unsaved(ctx, &apres, s);
+            let mut w = crate::restaurer::unsaved(ctx, &apres, s);
+            w.extend(crate::restaurer::a_accepter(ctx, avant, &apres, s));
             avertis.extend(w.into_iter().map(|w| l.montrer(w)));
         }
         avertis.extend(no_key(&apres, &o).map(|w| l.montrer(w)));
