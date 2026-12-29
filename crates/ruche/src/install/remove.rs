@@ -32,6 +32,18 @@ fn alive(cg: &Path) -> bool {
     std::fs::read_to_string(cg.join("cgroup.events")).is_ok_and(|t| t.contains("populated 1"))
 }
 
+/// Cgroups des instances, y compris dans les groupes des équipes : eux seuls
+/// ont un point dans leur nom.
+fn instances(cg: &Path) -> Vec<PathBuf> {
+    let groupe = |d: &Path| {
+        d.file_name()
+            .is_some_and(|n| n.to_string_lossy().contains('.'))
+    };
+    let (groupes, mut out): (Vec<_>, Vec<_>) = dirs(cg).into_iter().partition(|d| groupe(d));
+    out.extend(groupes.iter().flat_map(|g| instances(g)));
+    out
+}
+
 fn remove_tree(cg: &Path) -> Result<(), String> {
     for d in dirs(cg) {
         remove_tree(&d)?;
@@ -59,7 +71,7 @@ fn stop_containers(cg: &Path) -> Result<(), String> {
     }
     // Tout est constaté arrêté : le noter, sinon un Ruche réinstallé garderait
     // ces instances « inconnues » et ne relancerait pas leurs services.
-    for d in dirs(cg) {
+    for d in instances(cg) {
         let Some(id) = d.file_name() else { continue };
         let i = Path::new(DATA).join("instances").join(id);
         let exit = i.join("exit");
@@ -204,6 +216,20 @@ fn erase(at: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instances_are_found_inside_the_groups() {
+        let d = tempfile::tempdir().unwrap();
+        for i in ["seule-1", "eq.a/web-1", "eq.a/pr.b/base-1/app", "eq.vide"] {
+            std::fs::create_dir_all(d.path().join(i)).unwrap();
+        }
+        let mut vues = instances(d.path());
+        vues.sort();
+        let attendu = ["eq.a/pr.b/base-1", "eq.a/web-1", "seule-1"];
+        assert_eq!(vues, attendu.map(|i| d.path().join(i)));
+        remove_tree(d.path()).unwrap();
+        assert!(!d.path().exists());
+    }
 
     #[test]
     fn only_ruche_mounts_deepest_first() {

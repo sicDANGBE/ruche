@@ -396,6 +396,20 @@ async fn planifier(
     for (o, l) in objets.iter().zip(lus) {
         refus.extend(crate::quota::plafond(avant, &apres, o).map(|e| l.montrer(e)));
     }
+    blobs.extend(crate::quota::laisser(avant, &mut apres));
+    for (_, o) in &retires {
+        if let Some(Object::Namespace(n)) = o
+            && let Some(d) = crate::server::content(&apres, id, n)
+        {
+            return Err(conflict(&d));
+        }
+    }
+    for (o, l) in objets.iter().zip(lus) {
+        let nus = crate::quota::sans_taille(avant, &apres, o);
+        refus.extend(nus.into_iter().map(|e| l.montrer(e)));
+        let petits = crate::quota::trop_petit(ctx, avant, &apres, o);
+        refus.extend(petits.into_iter().map(|e| l.montrer(e)));
+    }
     let trop = crate::quota::refus(avant, &apres, "ce dossier");
     // C'est l'ensemble qui dépasse, pas l'un de ses fichiers.
     refus.extend(trop.into_iter().map(|mut e| {

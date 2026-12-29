@@ -1,17 +1,22 @@
 //! Exploitation vue du nœud : état des services, journaux, relances.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use futures::future::BoxFuture;
 use ruche_api::{
-    Historique, Live, LogFile, MesureMachine, MesureService, OpenError, Operator, ServiceView,
+    Historique, Live, LogFile, MesureMachine, MesureService, NoeudError, OpenError, Operator,
+    ServiceView,
 };
 use ruche_config::ServiceSpec;
 use ruche_core::{EtatTache, Name, NamespacePath};
 use ruche_debug::trame::Trame;
 use ruche_reconcile::{InstanceState, ServiceStatus};
 use ruche_runtime::{Input, Program};
+use ruche_state::VolumeKey;
+use ruche_state::restes::nom;
 use tokio::sync::{mpsc, watch};
 
 use crate::driver::RuntimeDriver;
@@ -31,6 +36,8 @@ pub struct NodeOperator {
     lancements: Mutex<BTreeSet<(NamespacePath, Name)>>,
     /// Avertissements sur les volumes, par service.
     volumes: Mutex<BTreeMap<String, Vec<String>>>,
+    /// Volumes de ce disque que l'état ignore, et leur place.
+    restes: Mutex<BTreeMap<String, u64>>,
     loads: Loads,
     certificats: Certificats,
     /// Services tenus arrêtés le temps de leur copie.
@@ -75,6 +82,7 @@ impl NodeOperator {
             taches: Mutex::default(),
             lancements: Mutex::default(),
             volumes: Mutex::default(),
+            restes: Mutex::default(),
             loads: Loads::default(),
             certificats,
             pauses: Arc::default(),
@@ -108,7 +116,7 @@ impl NodeOperator {
             .iter()
             .map(|s| {
                 let key = format!("{}/{}", s.namespace, s.name);
-                (key, self.driver.volume_warnings(s))
+                (key, self.driver.disk_warnings(s))
             })
             .collect();
         let mut old = self.volumes.lock().unwrap_or_else(|e| e.into_inner());
@@ -153,6 +161,17 @@ impl NodeOperator {
         let machine = mesures::machine();
         let mut m = self.mesures.lock().unwrap_or_else(|e| e.into_inner());
         m.retenir(releve, &machine, Instant::now());
+    }
+
+    /// Retient les volumes trouvés que l'état ignore, pour le dire au maître.
+    pub fn noter_restes(&self, trouves: &BTreeMap<VolumeKey, u64>) {
+        let dits = trouves.iter().map(|(v, n)| (nom(v), *n));
+        *self.restes.lock().unwrap_or_else(|e| e.into_inner()) = dits.collect();
+    }
+
+    /// Dossier des volumes.
+    pub fn racine_volumes(&self) -> &Path {
+        self.driver.racine_volumes()
     }
 
     /// Relances demandées depuis le dernier tour.
@@ -274,6 +293,32 @@ impl Operator for NodeOperator {
     fn memory(&self) -> Option<u64> {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
         crate::debug::meminfo(&text, "MemTotal")
+    }
+
+    fn disque(&self) -> Option<u64> {
+        let s = rustix::fs::statvfs(self.driver.racine_volumes()).ok()?;
+        Some(s.f_blocks * s.f_frsize)
+    }
+
+    fn restes(&self) -> BTreeMap<String, u64> {
+        self.restes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn places(&self) -> BTreeMap<String, u64> {
+        crate::restes::places(self.driver.racine_volumes())
+    }
+
+    fn effacer<'a>(&'a self, v: &'a VolumeKey) -> BoxFuture<'a, Result<(), NoeudError>> {
+        Box::pin(async move {
+            self.driver.effacer(v).await?;
+            // Le maître ne le rangera pas de nouveau.
+            let mut restes = self.restes.lock().unwrap_or_else(|e| e.into_inner());
+            restes.remove(&nom(v));
+            Ok(())
+        })
     }
 
     fn load(&self, instance: &str, command: &[String]) -> Result<Live, OpenError> {

@@ -11,7 +11,7 @@ use ruche_audit::{AuditError, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::Kind;
 use ruche_core::{EtatTache, Name, NamespacePath};
-use ruche_state::{Command, StateError};
+use ruche_state::{Command, StateError, VolumeKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -246,6 +246,15 @@ pub struct EtatMachine {
     /// Leur sorte : `x86_64`, `aarch64`.
     #[serde(default)]
     pub sorte: String,
+    /// Taille du disque de ses volumes, en octets.
+    #[serde(default)]
+    pub disque: Option<u64>,
+    /// Volumes de son disque que l'état ignore, `ns/service/volume`, et leur place.
+    #[serde(default)]
+    pub restes: BTreeMap<String, u64>,
+    /// Place prise par chacun de ses volumes, si son disque la compte.
+    #[serde(default)]
+    pub places: BTreeMap<String, u64>,
     /// Ses sites mal protégés par le DNS.
     #[serde(default)]
     pub caa: BTreeMap<String, CaaVu>,
@@ -462,6 +471,25 @@ pub trait Noeuds: Send + Sync {
     /// Ce que chaque machine peut recevoir ; vide hors d'un cluster.
     fn offres(&self) -> Vec<crate::Offre> {
         vec![]
+    }
+    /// Taille du disque des volumes d'une machine, si elle l'a déjà dite.
+    fn disque(&self, _nom: &str) -> Option<u64> {
+        None
+    }
+    /// Place des volumes d'une machine, d'après son dernier état.
+    fn places(&self, _nom: &str) -> BTreeMap<String, u64> {
+        BTreeMap::new()
+    }
+    /// Demande à une autre machine d'effacer un volume laissé sur son disque,
+    /// une fois qu'elle a reçu l'état jusqu'à `revision`.
+    fn effacer<'a>(
+        &'a self,
+        _machine: &'a str,
+        _volume: &'a VolumeKey,
+        _revision: u64,
+        _par: &'a str,
+    ) -> BoxFuture<'a, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
     }
 }
 

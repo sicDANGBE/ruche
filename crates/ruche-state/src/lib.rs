@@ -17,6 +17,7 @@ mod placement;
 pub mod quota;
 mod raft;
 mod registre;
+pub mod restes;
 mod signe;
 mod store;
 

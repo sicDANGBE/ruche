@@ -286,6 +286,7 @@ pub fn services(statut: &Value, b: &mut Bilan) {
     let tous = statut["services"].as_array().map(Vec::as_slice);
     let mut prets = 0;
     let mut sans_quota = Vec::new();
+    let mut sans_debit = None;
     for s in tous.unwrap_or_default() {
         if !s["arrete"].is_null() {
             continue;
@@ -302,6 +303,10 @@ pub fn services(statut: &Value, b: &mut Bilan) {
             }
             // Un choix, pas une panne : `ruche status` et `ruche sauvegarde` le disent.
             if a.starts_with("aucune sauvegarde") {
+                continue;
+            }
+            if let Some(pourquoi) = a.strip_prefix("débit du disque non imposé : ") {
+                sans_debit = Some(pourquoi.to_owned());
                 continue;
             }
             b.constats.push(reserve(&nom, a));
@@ -372,6 +377,14 @@ pub fn services(statut: &Value, b: &mut Bilan) {
                 .remede("suivez « Limiter la taille des volumes » dans docs/guide-installation.md ; les services s'arrêtent un moment"),
         );
     }
+    if let Some(pourquoi) = sans_debit {
+        b.constats.push(
+            Constat::new("W1609", Theme::Disque, "le débit du disque n'est pas limité")
+                .detail(format!("Une équipe a un `debit_disque`, mais {pourquoi}."))
+                .detail("Elle peut ralentir le disque de toutes les autres.")
+                .remede("il faut un noyau avec le contrôleur `io` des cgroups, et des données sur un disque, un volume LVM ou un fichier ; sinon retirez `debit_disque` de `[quota]`"),
+        );
+    }
     if prets > 0 {
         b.bien(Services, nombre(prets, "service prêt", "services prêts"));
     }
@@ -403,7 +416,10 @@ pub fn quotas(statut: &Value, namespaces: Option<&Value>, b: &mut Bilan) {
     for q in statut["quotas"].as_array().into_iter().flatten() {
         let nom = texte(&q["namespace"]);
         let lire = |c: &str| human(q[c].as_u64().unwrap_or(0));
-        let titre = format!("{nom} arrive au bout de son quota de mémoire");
+        let titre = format!(
+            "{nom} arrive au bout de son quota ({})",
+            texte(&q["ressource"])
+        );
         b.constats.push(
             Constat::new("W1670", Services, titre)
                 .detail(format!(
@@ -412,28 +428,39 @@ pub fn quotas(statut: &Value, namespaces: Option<&Value>, b: &mut Bilan) {
                     lire("accorde")
                 ))
                 .remede(format!(
-                    "qui prend quoi : `ruche quota {nom}` ; baissez `memory` d'un service, ou augmentez `[quota]`"
+                    "qui prend quoi : `ruche quota {nom}` ; baissez `memory` ou `size` d'un service, ou augmentez `[quota]`"
                 )),
         );
     }
     let tous = namespaces.and_then(Value::as_array).into_iter().flatten();
     let equipes = tous.map(|n| &n["objet"]["Namespace"]);
-    let (avec, sans): (Vec<_>, Vec<_>) = equipes
-        .filter(|n| n["parent"] == "plateforme")
-        .partition(|n| n["quota"]["memory"].is_u64());
-    if !avec.is_empty() && !sans.is_empty() {
+    let equipes: Vec<_> = equipes.filter(|n| n["parent"] == "plateforme").collect();
+    for (champ, quoi) in [
+        ("memory", "de mémoire"),
+        ("cpu", "de processeur"),
+        ("debit_disque", "de débit du disque"),
+    ] {
+        let (avec, sans): (Vec<_>, Vec<_>) = equipes
+            .iter()
+            .copied()
+            .partition(|n: &&Value| n["quota"][champ].is_u64());
+        if avec.is_empty() || sans.is_empty() {
+            continue;
+        }
         let noms: Vec<_> = sans.iter().map(|n| texte(&n["path"])).collect();
         b.constats.push(
             Constat::new(
                 "W1671",
                 Services,
-                "des équipes n'ont pas de limite de mémoire",
+                format!("des équipes n'ont pas de limite {quoi}"),
             )
             .detail(format!(
                 "D'autres en ont une, mais celles-ci peuvent prendre toute la machine : {}.",
                 noms.join(", ")
             ))
-            .remede("donnez-leur `memory` dans `[quota]` : `ruche explain namespace.quota`"),
+            .remede(format!(
+                "donnez-leur `{champ}` dans `[quota]` : `ruche explain namespace.quota`"
+            )),
         );
     }
 }
@@ -711,12 +738,33 @@ mod tests {
         let c = codes(json!({}), mixte);
         assert_eq!(c.len(), 1);
         assert!(c[0].0 == "W1671" && c[0].1.ends_with(": b."), "{c:?}");
-        let plein = json!({ "quotas": [{ "namespace": "a", "promis": 9u64 << 30, "accorde": 10u64 << 30 }] });
+        let part = json!([
+            ns("plateforme", "a", json!({ "cpu": 4000 })),
+            ns(
+                "plateforme",
+                "b",
+                json!({ "cpu": 1000, "debit_disque": 1 << 20 })
+            )
+        ]);
+        let c = codes(json!({}), part);
+        assert_eq!(c.len(), 1);
+        assert!(c[0].0 == "W1671" && c[0].1.ends_with(": a."), "{c:?}");
+        let plein = json!({ "quotas": [{ "namespace": "a", "ressource": "disque", "promis": 9u64 << 30, "accorde": 10u64 << 30 }] });
         let c = codes(plein, json!([]));
         assert!(
             c[0].0 == "W1670" && c[0].1.contains("9 Gio promis sur 10 Gio"),
             "{c:?}"
         );
+    }
+
+    #[test]
+    fn a_disk_rate_left_to_itself_is_said_once() {
+        let mut s = service("web", 1, None);
+        s["avertissements"] = json!(["débit du disque non imposé : ce noyau n'a pas `io`"]);
+        let mut b = Bilan::default();
+        services(&json!({ "services": [s.clone(), s] }), &mut b);
+        assert_eq!(codes(&b), ["W1609"], "{b:?}");
+        assert!(b.constats[0].details[0].contains("n'a pas `io`"), "{b:?}");
     }
 
     #[test]

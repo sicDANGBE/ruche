@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ruche_api::{LogFile, Running, SignalError, Tools};
+use ruche_api::{LogFile, NoeudError, Running, SignalError, Tools};
 use ruche_config::{EnvValue, ImageRef, Kind, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath, human};
 use ruche_debug::ps::{self, Proc};
@@ -24,13 +24,14 @@ use ruche_runtime::spec::{
     build_spec,
 };
 use ruche_runtime::{InstanceStatus, Runtime, quota, rootfs, volume};
-use ruche_state::{Local, StateNode};
+use ruche_state::{Local, StateNode, VolumeKey};
 use serde::{Deserialize, Serialize};
 
 #[path = "pod.rs"]
 mod pod;
 
 use crate::alloc::Alloc;
+use crate::groupes::{self, Groupes};
 use crate::images::{NodeImages, allowed_registries};
 use crate::journal::Archive;
 use crate::keyring::Keyring;
@@ -158,6 +159,10 @@ struct Inner {
     quotas: bool,
     /// Images en train d'arriver.
     arrivees: Mutex<BTreeMap<(NamespacePath, String), Arrivee>>,
+    /// Un volume ne se crée pas pendant qu'un autre s'efface.
+    volumes: tokio::sync::Mutex<()>,
+    /// Processeur et débit des équipes.
+    groupes: Mutex<Groupes>,
 }
 
 /// Téléchargement en cours, qui se poursuit seul.
@@ -204,6 +209,10 @@ fn net_err(e: ruche_net::NetError) -> String {
 fn size_warning(name: &str, size: u64, usage: Option<quota::Usage>) -> Option<String> {
     let max = human(size);
     match usage {
+        Some(u) if u.limit.is_some_and(|l| l > size) => Some(format!(
+            "volume `{name}` : {} occupés pour une taille de {max}, il ne peut plus grossir ; augmentez `size`, ou libérez de la place",
+            human(u.used)
+        )),
         Some(u) if u.limit.is_some_and(|l| u.used / 9 >= l / 10) => Some(format!(
             "volume `{name}` presque plein : {} sur {max}",
             human(u.used)
@@ -216,6 +225,23 @@ fn size_warning(name: &str, size: u64, usage: Option<quota::Usage>) -> Option<St
         _ => Some(format!(
             "volume `{name}` : taille de {max} imposée au prochain `ruche restart`"
         )),
+    }
+}
+
+/// Volume sans plafond de fichiers parce qu'il en a déjà trop, ou presque au bout.
+fn files_warning(name: &str, size: u64, usage: Option<quota::Usage>) -> Option<String> {
+    let u = usage?;
+    let max = quota::file_cap(size);
+    match u.file_limit {
+        Some(l) if u.files >= l - l / 10 => Some(format!(
+            "volume `{name}` : {} fichiers sur {l} permis ; augmentez `size`, qui en permet un par 16 Kio",
+            u.files
+        )),
+        None if u.files > max => Some(format!(
+            "volume `{name}` : {} fichiers pour {max} permis par sa taille, leur nombre est laissé sans plafond ; augmentez `size`, ou supprimez-en puis `ruche restart`",
+            u.files
+        )),
+        _ => None,
     }
 }
 
@@ -348,6 +374,8 @@ impl RuntimeDriver {
             nets: Mutex::new(nets),
             stopped: Mutex::new(BTreeSet::new()),
             twins: Mutex::new(BTreeMap::new()),
+            volumes: tokio::sync::Mutex::default(),
+            groupes: Mutex::default(),
             reported: Mutex::new(BTreeSet::new()),
             probes: Mutex::new(BTreeMap::new()),
             quotas: quotas.is_ok(),
@@ -944,7 +972,9 @@ impl RuntimeDriver {
                 };
                 err("R0904", msg)
             })?;
+        let _volumes = self.0.volumes.lock().await;
         let quotas = self.0.quotas;
+        let ferme = ruche_state::quota::disque_limite(&self.0.state.read(), &spec.namespace);
         let wanted: Vec<_> = spec
             .volumes
             .iter()
@@ -962,7 +992,7 @@ impl RuntimeDriver {
                 }
                 if quotas {
                     // Sans plafond, le service marche : le dire vaut mieux que l'arrêter.
-                    if let Err(e) = quota::prepare(&host, size.map(|s| s.0)) {
+                    if let Err(e) = quota::prepare(&host, size.map(|s| s.0), ferme) {
                         ruche_journal::error!("taille du volume {owner}/{name} non imposée : {e}");
                     }
                 }
@@ -1024,29 +1054,89 @@ impl RuntimeDriver {
         Some([total.saturating_sub(v.f_bavail * v.f_frsize), total])
     }
 
-    /// Ce qu'il faut savoir de la place des volumes d'un service.
-    pub fn volume_warnings(&self, spec: &ServiceSpec) -> Vec<String> {
+    fn groupes(&self) -> std::sync::MutexGuard<'_, Groupes> {
+        self.0.groupes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Met le processeur et le débit des équipes au niveau de leurs quotas.
+    pub fn tenir_groupes(&self) {
+        let voulus = groupes::voulus(&self.0.state.read());
+        let mut g = self.groupes();
+        g.tenir(&self.0.rt, &self.0.paths.volumes, &voulus);
+    }
+
+    /// Place une instance préparée dans le groupe de son équipe.
+    fn placer(&self, rt: &Runtime, id: &str, ns: &NamespacePath) -> Result<(), String> {
+        let voulus = groupes::voulus(&self.0.state.read());
+        let mut g = self.groupes();
+        let g = g.accueillir(&self.0.rt, &self.0.paths.volumes, &voulus, ns);
+        rt.placer(id, g.as_ref()).map_err(runtime_err)
+    }
+
+    /// Dossier des volumes.
+    pub fn racine_volumes(&self) -> &Path {
+        &self.0.paths.volumes
+    }
+
+    /// Efface un volume de ce disque, s'il n'est ni déclaré ni utilisé.
+    pub async fn effacer(&self, v: &VolumeKey) -> Result<(), NoeudError> {
+        let _volumes = self.0.volumes.lock().await;
+        let (this, v) = (self.clone(), v.clone());
+        let fait = tokio::task::spawn_blocking(move || {
+            let racine = this.racine_volumes();
+            let de = format!("{}/{}", v.namespace, v.service);
+            let dossier = volume::volume_dir(racine, &de, v.volume.as_str());
+            let instance = this.0.rt.utilise(&dossier);
+            if let Some(i) = instance.or_else(|| this.0.annexes.utilise(&dossier)) {
+                let msg = format!("volume `{}` encore utilisé par l'instance {i}", v.volume);
+                let aide = "attendez la fin de son arrêt, puis recommencez";
+                return Err(NoeudError::new("R0837", msg, aide));
+            }
+            crate::restes::ecarter(&this.0.state, racine, &v)
+        });
+        let e = |e: tokio::task::JoinError| NoeudError::new("R0901", e.to_string(), "");
+        fait.await.map_err(e)??;
+        let racine = self.racine_volumes().to_owned();
+        tokio::task::spawn_blocking(move || crate::restes::finir(&racine));
+        Ok(())
+    }
+
+    /// Ce qu'il faut savoir du disque d'un service : place de ses volumes, et
+    /// débit de son équipe.
+    pub fn disk_warnings(&self, spec: &ServiceSpec) -> Vec<String> {
+        let limite = || {
+            let chaine = self.0.state.read().chain(&spec.namespace);
+            let mut quotas = chaine.into_iter().filter_map(|n| n.quota);
+            quotas.any(|q| q.debit_disque.is_some())
+        };
+        let manque = self.groupes().debit_manque().map(str::to_owned);
+        let debit = manque
+            .filter(|_| limite())
+            .map(|e| format!("débit du disque non imposé : {e}"));
         let owner = format!("{}/{}", spec.namespace, spec.name);
         let sized = spec
             .volumes
             .iter()
             .filter_map(|(n, v)| Some((n, v.size?.0)));
-        sized
-            .filter_map(|(name, size)| {
-                if !self.0.quotas {
-                    return Some(format!(
-                        "volume `{name}` : taille non imposée, le disque de Ruche n'a pas de quotas"
-                    ));
-                }
-                let dir = volume::volume_dir(&self.0.paths.volumes, &owner, name.as_str());
-                // Illisible : la création du volume l'a déjà dit au journal.
-                let usage = quota::usage(&dir).ok()?;
-                if usage.is_none() && !dir.exists() {
-                    return None;
-                }
-                size_warning(name.as_str(), size, usage)
-            })
-            .collect()
+        let places = sized.flat_map(|(name, size)| {
+            if !self.0.quotas {
+                return vec![format!(
+                    "volume `{name}` : taille non imposée, le disque de Ruche n'a pas de quotas"
+                )];
+            }
+            let dir = volume::volume_dir(&self.0.paths.volumes, &owner, name.as_str());
+            // Illisible : la création du volume l'a déjà dit au journal.
+            let Ok(usage) = quota::usage(&dir) else {
+                return vec![];
+            };
+            if usage.is_none() && !dir.exists() {
+                return vec![];
+            }
+            let place = size_warning(name.as_str(), size, usage);
+            let fichiers = files_warning(name.as_str(), size, usage);
+            place.into_iter().chain(fichiers).collect()
+        });
+        debit.into_iter().chain(places).collect()
     }
 
     /// Image présente sur ce nœud ? Sinon, son téléchargement commence ou
@@ -1189,8 +1279,9 @@ impl RuntimeDriver {
             .await?;
         self.stopped().remove(id);
         if !added.is_empty() {
-            return self.launch_pod(id, &dir, added, (cs, secret)).await;
+            return self.launch_pod(id, ns, &dir, added, (cs, secret)).await;
         }
+        self.placer(&self.0.rt, id, ns)?;
         self.0.rt.create(&cs, secret).await.map_err(runtime_err)?;
         Ok(())
     }
@@ -1663,7 +1754,13 @@ mod tests {
     #[test]
     fn size_warnings_name_the_remedy() {
         const G: u64 = 1 << 30;
-        let w = |used, limit| size_warning("data", 5 * G, Some(quota::Usage { used, limit }));
+        let usage = |used, limit| quota::Usage {
+            used,
+            limit,
+            files: 0,
+            file_limit: None,
+        };
+        let w = |used, limit| size_warning("data", 5 * G, Some(usage(used, limit)));
         assert_eq!(w(4 * G, Some(5 * G)), None);
         let full = w(5 * G - G / 4, Some(5 * G)).unwrap();
         assert!(full.contains("presque plein : 4,7 Gio sur 5 Gio"), "{full}");
@@ -1673,6 +1770,29 @@ mod tests {
         assert!(w(4 * G, None).unwrap().contains("ruche restart"));
         let new = size_warning("data", 5 * G, None);
         assert!(new.unwrap().contains("ruche restart"));
+    }
+
+    #[test]
+    fn ruche_status_says_files_are_nearly_out() {
+        let w = |files, file_limit| {
+            let u = quota::Usage {
+                used: 0,
+                limit: None,
+                files,
+                file_limit,
+            };
+            files_warning("data", 64 << 20, Some(u))
+        };
+        assert_eq!(w(3685, Some(4096)), None);
+        let presque = w(3687, Some(4096)).unwrap();
+        assert!(presque.contains("3687 fichiers sur 4096"), "{presque}");
+        let trop = w(5000, None).unwrap();
+        assert!(
+            trop.contains("sans plafond") && trop.contains("4096"),
+            "{trop}"
+        );
+        // Plafond pas encore posé : il le sera au prochain lancement.
+        assert_eq!(w(10, None), None);
     }
 
     #[test]

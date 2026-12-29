@@ -64,7 +64,7 @@ fn existing_volume_is_counted_then_capped() {
 
     // Déjà trop gros : aucun plafond, l'application continue d'écrire.
     assert_eq!(quota::usage(&vol).unwrap(), None);
-    let u = quota::prepare(&vol, Some(5 * MIB)).unwrap();
+    let u = quota::prepare(&vol, Some(5 * MIB), false).unwrap();
     assert!((7 * MIB..8 * MIB).contains(&u.used), "{u:?}");
     assert_eq!(u.limit, None);
     dd(&b.join("trois"), 2).unwrap();
@@ -72,11 +72,11 @@ fn existing_volume_is_counted_then_capped() {
     std::fs::rename(&b, vol.join("b")).unwrap();
 
     // Assez de place : plafond, que l'application rencontre.
-    let u = quota::prepare(&vol, Some(12 * MIB)).unwrap();
+    let u = quota::prepare(&vol, Some(12 * MIB), false).unwrap();
     assert_eq!(u.limit, Some(12 * MIB));
     let e = dd(&a.join("quatre"), 9).unwrap_err();
     assert!(e.contains("Disk quota exceeded"), "{e}");
-    let Usage { used, limit } = quota::usage(&vol).unwrap().unwrap();
+    let Usage { used, limit, .. } = quota::usage(&vol).unwrap().unwrap();
     assert!(used <= 12 * MIB && used > 11 * MIB, "{used}");
     assert_eq!(limit, Some(12 * MIB));
     // Les voisins ne sentent rien.
@@ -98,10 +98,92 @@ fn existing_volume_is_counted_then_capped() {
     assert_eq!(std::fs::metadata(&mine).unwrap().uid(), 1500);
 
     // Plafond relevé, puis retiré.
-    quota::prepare(&vol, Some(30 * MIB)).unwrap();
+    quota::prepare(&vol, Some(30 * MIB), false).unwrap();
     dd(&mine, 9).unwrap();
-    assert_eq!(quota::prepare(&vol, None).unwrap().limit, None);
+    assert_eq!(quota::prepare(&vol, None, false).unwrap().limit, None);
     dd(&mine, 40).unwrap();
+}
+
+/// Crée des fichiers vides sous un compte ordinaire, jusqu'à `n` ou l'échec ;
+/// rend combien, et l'erreur.
+fn vides(dans: &Path, prefixe: &str, n: u32) -> (u64, String) {
+    let boucle = format!(
+        "i=0; while [ $i -lt {n} ]; do : > {prefixe}$i || break; i=$((i+1)); done; echo $i"
+    );
+    let out = Command::new("bash")
+        .args(["-c", &boucle])
+        .current_dir(dans)
+        .env("LC_ALL", "C")
+        .uid(1500)
+        .gid(1500)
+        .output()
+        .unwrap();
+    let faits = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    (faits, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// Des fichiers vides ne prennent pas de place, mais le disque n'en a qu'un
+/// nombre fini : chaque volume a sa part.
+#[test]
+#[ignore = "root, ext4, quota_v2 : lancé dans la VM (RUCHE_IT=1)"]
+fn empty_files_hit_a_limit() {
+    let fs = ext4();
+    let (vol, voisin) = (fs.mnt.path().join("vol"), fs.mnt.path().join("voisin"));
+    fs.add_quotas();
+    quota::enable(fs.mnt.path()).unwrap();
+    for p in [&vol, &voisin] {
+        std::fs::create_dir(p).unwrap();
+        std::os::unix::fs::chown(p, Some(1500), Some(1500)).unwrap();
+        let u = quota::prepare(p, Some(64 * MIB), false).unwrap();
+        assert_eq!(u.file_limit, Some(4096));
+    }
+    let (faits, e) = vides(&vol, "f", 5000);
+    assert!((4000..=4096).contains(&faits), "{faits}");
+    assert!(e.contains("Disk quota exceeded"), "{e}");
+    assert_eq!(vides(&voisin, "f", 50).0, 50);
+
+    // Une taille plus grande en permet plus.
+    let u = quota::prepare(&vol, Some(128 * MIB), false).unwrap();
+    assert_eq!(u.file_limit, Some(8192));
+    assert_eq!(vides(&vol, "g", 500).0, 500);
+    // Déjà plus que permis : l'application en crée toujours.
+    let u = quota::prepare(&vol, Some(64 * MIB), false).unwrap();
+    assert!(u.file_limit.is_none() && u.limit.is_some(), "{u:?}");
+    assert_eq!(vides(&vol, "h", 50).0, 50);
+
+    // Sous un quota d'équipe, baisser la taille ne retire pas le plafond.
+    quota::prepare(&vol, Some(128 * MIB), true).unwrap();
+    let u = quota::prepare(&vol, Some(64 * MIB), true).unwrap();
+    assert_eq!(u.file_limit, Some(u.files));
+    assert_eq!(vides(&vol, "i", 5).0, 0);
+    assert!(dd(&voisin.join("gros"), 20).is_ok());
+    let u = quota::prepare(&voisin, Some(MIB), true).unwrap();
+    assert!(u.limit == Some(u.used) && u.used > 19 * MIB, "{u:?}");
+    assert!(dd(&voisin.join("autre"), 5).is_err());
+
+    // Une copie revient avec tous ses fichiers ; le lancement suivant les compte.
+    let remise = fs.mnt.path().join("remise");
+    std::fs::create_dir(&remise).unwrap();
+    std::os::unix::fs::chown(&remise, Some(1500), Some(1500)).unwrap();
+    let u = quota::prepare_remise(&remise, Some(16 * MIB)).unwrap();
+    assert_eq!((u.limit, u.file_limit), (Some(16 * MIB), None));
+    assert_eq!(vides(&remise, "f", 1500).0, 1500);
+    let u = quota::prepare(&remise, Some(16 * MIB), true).unwrap();
+    assert!(u.file_limit.is_none(), "{u:?}");
+
+    // De même quand le reste arrive après le départ du service, qui a remis le plafond.
+    let (tot, atelier) = (fs.mnt.path().join("tot"), fs.mnt.path().join("atelier"));
+    for d in [&tot, &atelier] {
+        std::fs::create_dir(d).unwrap();
+        std::os::unix::fs::chown(d, Some(1500), Some(1500)).unwrap();
+    }
+    let u = quota::prepare(&tot, Some(16 * MIB), true).unwrap();
+    assert_eq!(u.file_limit, Some(1024));
+    quota::joindre(&tot, &atelier).unwrap();
+    assert_eq!(vides(&atelier, "f", 1500).0, 1500);
+    std::fs::rename(atelier.join("f0"), tot.join("f0")).unwrap();
+    let u = quota::usage(&tot).unwrap().unwrap();
+    assert_eq!((u.limit, u.file_limit), (Some(16 * MIB), None));
 }
 
 /// Un service qui remplit son volume ne gêne pas son voisin ; un volume déjà
@@ -217,5 +299,50 @@ async fn services_keep_to_their_size() {
     wait(&d, &|s| ready(s) && s.contains("presque plein"));
     assert_eq!(instances(&data), same);
     assert!(!load(&d, "db", 30));
+
+    // Le service part, ses données restent jusqu'à ce qu'on les efface ; le
+    // voisin garde les siennes, et la place revient.
+    let vieux = data.join("volumes/maison_libre");
+    let libre = || rustix::fs::statvfs(&data).unwrap().f_bavail;
+    let o = ruche(&d.socket, &["delete", "service", "libre", "-n", "maison"]);
+    let dit = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(dit.contains("ruche volume delete libre/data"), "{dit}");
+    let o = ruche(&d.socket, &["volume", "-n", "maison"]);
+    let dit = String::from_utf8_lossy(&o.stdout).to_string();
+    let ligne = dit.lines().find(|l| l.contains("maison/libre/data"));
+    let ligne = ligne.unwrap_or_else(|| panic!("{dit}"));
+    assert!(ligne.contains("laissé depuis"), "{dit}");
+    assert!(vieux.join("data").exists());
+    let avant = libre();
+    let debut = Instant::now();
+    loop {
+        // Refusé tant que l'instance s'arrête.
+        let o = ruche(
+            &d.socket,
+            &["volume", "delete", "libre/data", "-n", "maison", "--oui"],
+        );
+        if o.status.success() {
+            break;
+        }
+        let e = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(e.contains("encore utilisé"), "{e}");
+        assert!(debut.elapsed() < Duration::from_secs(60), "{e}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    while std::fs::read_dir(&vieux).unwrap().count() > 1 {
+        assert!(
+            debut.elapsed() < Duration::from_secs(90),
+            "place non rendue"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let rendu = (libre() - avant) * rustix::fs::statvfs(&data).unwrap().f_frsize;
+    assert!(rendu > 38 * MIB, "{rendu} octets rendus");
+    let o = ruche(
+        &d.socket,
+        &["volume", "delete", "db/data", "-n", "maison", "--oui"],
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("R0837"));
+    assert!(data.join("volumes/maison_db/data/recu").exists());
     d.stop();
 }

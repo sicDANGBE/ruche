@@ -388,35 +388,76 @@ namespace = "plateforme"
 ports_tcp = 2            # ports `tls` dédiés, pour toute l'équipe
 
 [quota]
+cpu = "4"                # cœurs que ses services se partagent, sur chaque machine
 memory = "8Gi"           # somme des `memory` de ses services et de ses tâches
+disque = "100Gi"         # somme des `size` de ses volumes
+debit_disque = "50Mi"    # lus, et autant d'écrits, par seconde, sur chaque machine
 projets = 10             # nombre de projets, même non déclarés
 ```
 
 Seul un `admin` de `plateforme` change le quota d'une équipe. Celle-ci peut découper le sien : un
-projet accepte aussi `[quota] memory`, sans pouvoir dépasser celui de l'équipe (`R0836`).
+projet accepte aussi `cpu`, `memory` et `disque` dans `[quota]`, sans pouvoir dépasser celui de l'équipe (`R0836`).
 
 Ce qui dépasserait est refusé à l'envoi (`R0834`), avec le compte exact. Rien de ce qui tourne ne
 s'arrête, et ce qui fait baisser le total passe toujours. Un service arrêté par `ruche stop` ne
-compte plus. Une tâche compte même entre deux passages, pour qu'elle ait sa place à l'heure dite.
+compte plus dans la mémoire, mais garde son disque. Une tâche compte même entre deux passages, pour qu'elle ait sa place à l'heure dite.
 
 `ruche quota` montre où en est chaque équipe :
 
 ```
 ÉQUIPE              PROMIS      ACCORDÉ
 boutique
+  processeur        partagé     4 cœurs
   mémoire           7 Gio       8 Gio       87 %
+    boutique/site   5 Gio       6 Gio       83 %
+    boutique/admin  2 Gio       sans limite
+  disque            30 Gio      100 Gio     30 %
+    boutique/site   30 Gio      sans limite
+  débit du disque   partagé     50 Mio/s
   projets           3           10          30 %
   ports `tls`       1           2           50 %
-  boutique/site     5 Gio       6 Gio       83 %
-  boutique/admin    2 Gio       sans limite
 ```
 
 - Un membre ne voit que son équipe et ses propres projets.
 - Pendant une mise à jour, l'ancienne et la nouvelle instance prennent de la mémoire ensemble. Si
   l'équipe est pleine, ses mises à jour passent l'une après l'autre.
 - `ruche apply` prévient si un quota est plus petit que ce qui est déjà promis (`W0834`), ou si les
-  quotas réunis dépassent la mémoire des machines (`W0835`).
+  quotas réunis dépassent la mémoire ou le disque des machines (`W0835`).
 - Une machine qui rejoint le cluster y entre avec ses services, même si l'équipe dépasse alors son
   quota : ils tournaient déjà. L'équipe ne peut plus rien ajouter tant qu'elle dépasse.
 - Sans `[quota]`, rien ne change : l'équipe n'a pas de limite.
-- Le processeur et le disque ne sont pas encore limités par équipe.
+
+`cpu` et `debit_disque` ne refusent rien : au-delà, les services de l'équipe ralentissent, et ceux des
+voisins gardent leur vitesse.
+
+- Quand la machine est pleine, chaque équipe reçoit selon son `cpu`, quel que soit le nombre de ses
+  services. Un service d'une équipe sans `cpu` pèse comme un cœur : donnez un `cpu` à toutes.
+- Un changement vaut tout de suite. Mais un service déjà lancé quand l'équipe reçoit son premier
+  `cpu` ou `debit_disque` n'y entre qu'à son prochain lancement : `ruche restart` pour ne pas attendre.
+- Une session de débogage ne compte pas dans la part de l'équipe.
+- `debit_disque` demande le contrôleur `io` des cgroups, présent dans Debian et Ubuntu. S'il manque,
+  `ruche status` et `ruche doctor` disent « débit non imposé » (`W1609`).
+
+Avec `disque`, tout volume nouveau ou changé doit avoir un `size` (`R0835`) : c'est lui qui est
+compté, et le noyau empêche le volume de le dépasser. `size` ne descend pas sous ce que le volume
+occupe déjà (`R0843`). Un service déjà déclaré sans `size` continue,
+et `ruche quota` le nomme.
+
+### Effacer les données d'un ancien service
+
+Supprimer un service garde ses données. Elles comptent toujours dans le disque de l'équipe, et le
+service les retrouve s'il revient sous le même nom. Pour les voir, puis les effacer pour de bon :
+
+```sh
+ruche volume -n boutique/site                      # volumes, et ceux laissés par d'anciens services
+ruche volume delete ancien/data -n boutique/site   # redemande le nom ; `--oui` dans un script
+```
+
+Ruche refuse d'effacer un volume qu'un service déclare encore, même arrêté (`R0837`). Un namespace
+ne se supprime qu'une fois ses volumes effacés (`R0824`), sinon une autre équipe du même nom en
+hériterait.
+
+Dans un cluster, la commande se lance de n'importe quelle machine de confiance ; celle qui porte le
+volume doit être reliée. Une machine coupée des autres n'efface rien. Si le lien casse au mauvais
+moment, Ruche dit que le résultat est inconnu (`R0842`) : relancez la même commande. D'ici là, aucun
+service ne reprend ce volume (`R0841`).

@@ -91,10 +91,15 @@ Lisez **À faire en mettant à jour**, plus bas, avant d'installer.
 
 #### Partager la machine entre équipes
 
-- **Un quota par équipe** : `[quota]` dans un `namespace` limite la mémoire et le nombre de projets
-  d'une équipe. Son responsable y fait ce qu'il veut ; ce qui prendrait la part des voisins est
-  refusé à l'envoi, avec le compte exact. `ruche quota` montre où chacun en est.
+- **Un quota par équipe** : `[quota]` dans un `namespace` limite la mémoire, le disque et le
+  nombre de projets d'une équipe. Son responsable y fait ce qu'il veut ; ce qui prendrait la part des
+  voisins est refusé à l'envoi, avec le compte exact. Le processeur (`cpu`) et le débit du disque
+  (`debit_disque`) se partagent : au-delà, ses services ralentissent et ceux des voisins gardent leur
+  vitesse. `ruche quota` montre où chacun en est.
   [Guide](docs/guide-demarrage.md#8-partager-la-machine-entre-équipes).
+- **`ruche volume`** montre où sont les données et ce qu'elles prennent, celles d'anciens services
+  comprises, et `ruche volume delete` efface ces dernières. `ruche delete service` le rappelle.
+  [Guide](docs/guide-demarrage.md#effacer-les-données-dun-ancien-service).
 
 #### Suivre un dépôt Git
 
@@ -110,6 +115,12 @@ Lisez **À faire en mettant à jour**, plus bas, avant d'installer.
 
 ### Changé
 
+- `size` limite aussi le nombre de fichiers d'un volume, un par tranche de 16 Kio : des millions de
+  fichiers vides ne bloquent plus les autres services. Un volume qui en a déjà trop n'est pas
+  bloqué, et `ruche status` le signale.
+  [Guide](docs/guide-installation.md#limiter-la-taille-des-volumes).
+- Un namespace qui contient encore des données d'anciens services ne se supprime plus : effacez-les
+  d'abord avec `ruche volume delete`.
 - `ports_tcp` d'une équipe vaut pour l'équipe et ses projets réunis, et non plus pour chacun. Les
   ports déjà ouverts restent ; seul un port de plus est refusé.
 - Une mise à jour, demandée ou ordonnée par le maître, laisse finir la copie ou la restauration en cours

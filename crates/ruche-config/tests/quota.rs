@@ -3,7 +3,7 @@ use std::path::Path;
 
 use ruche_config::niveau::requis;
 use ruche_config::{Diagnostic, NamespaceSpec, Object, Quota, load};
-use ruche_core::Memory;
+use ruche_core::{Cpu, Memory};
 
 fn lire(nom: &str, parent: &str, suite: &str) -> Result<NamespaceSpec, Vec<Diagnostic>> {
     let src = format!(
@@ -29,9 +29,12 @@ fn erreur(r: Result<NamespaceSpec, Vec<Diagnostic>>) -> (&'static str, String) {
 
 #[test]
 fn quota_is_read() {
-    let n = equipe("[quota]\nmemory = \"8Gi\"\nprojets = 10\n").unwrap();
+    let n = equipe("[quota]\ncpu = \"4\"\nmemory = \"8Gi\"\ndisque = \"100Gi\"\ndebit_disque = \"50Mi\"\nprojets = 10\n").unwrap();
     let attendu = Quota {
+        cpu: Some(Cpu(4000)),
+        debit_disque: Some(Memory(50 << 20)),
         memory: Some(Memory(8 << 30)),
+        disque: Some(Memory(100 << 30)),
         projets: Some(10),
     };
     assert_eq!(n.quota, Some(attendu));
@@ -64,17 +67,26 @@ fn projects_quota_belongs_to_a_team() {
     assert!(texte.contains("boutique"), "{texte}");
 }
 
-/// Les accepter sans les appliquer tromperait.
+/// Le noyau refuse une part plus petite, et un débit trop bas fige les services.
 #[test]
-fn not_yet_available_fields_say_so() {
-    for champ in [
-        "cpu = \"4\"",
-        "disque = \"100Gi\"",
-        "debit_disque = \"50Mi\"",
-    ] {
-        let (_, texte) = erreur(equipe(&format!("[quota]\nmemory = \"1Gi\"\n{champ}\n")));
-        assert!(texte.contains("pas encore disponible"), "{texte}");
+fn a_share_too_small_to_work_is_refused() {
+    for champ in ["cpu = \"9m\"", "debit_disque = \"1023Ki\""] {
+        let (code, texte) = erreur(equipe(&format!("[quota]\n{champ}\n")));
+        assert_eq!(code, "R0107", "{texte}");
     }
+    equipe("[quota]\ncpu = \"10m\"\ndebit_disque = \"1Mi\"\n").unwrap();
+}
+
+#[test]
+fn the_disk_rate_belongs_to_a_team() {
+    let (code, texte) = erreur(lire(
+        "site",
+        "boutique",
+        "[quota]\ndebit_disque = \"5Mi\"\n",
+    ));
+    assert_eq!(code, "R0836");
+    assert!(texte.contains("boutique"), "{texte}");
+    lire("site", "boutique", "[quota]\ncpu = \"1\"\n").unwrap();
 }
 
 #[test]

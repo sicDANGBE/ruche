@@ -86,6 +86,18 @@ impl FromStr for Memory {
     }
 }
 
+/// Un nombre de cœurs pour l'affichage : `1,5 cœur`, `4 cœurs`.
+pub fn cores(c: Cpu) -> String {
+    let (entiers, reste) = (c.0 / 1000, c.0 % 1000);
+    let reste = format!("{reste:03}");
+    let reste = match reste.trim_end_matches('0') {
+        "" => String::new(),
+        r => format!(",{r}"),
+    };
+    let s = if entiers > 1 { "s" } else { "" };
+    format!("{entiers}{reste} cœur{s}")
+}
+
 /// Une taille pour l'affichage : `1,5 Gio`, à une décimale.
 pub fn human(bytes: u64) -> String {
     const UNITS: [(&str, u64); 3] = [("Gio", 1 << 30), ("Mio", 1 << 20), ("Kio", 1 << 10)];
@@ -103,6 +115,19 @@ pub fn human(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cores_are_shown_without_useless_zeros() {
+        for (c, attendu) in [
+            (4000, "4 cœurs"),
+            (1500, "1,5 cœur"),
+            (1000, "1 cœur"),
+            (50, "0,05 cœur"),
+            (2025, "2,025 cœurs"),
+        ] {
+            assert_eq!(cores(Cpu(c)), attendu);
+        }
+    }
 
     #[test]
     fn sizes_are_shown_with_one_decimal() {
