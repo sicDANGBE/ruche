@@ -542,7 +542,7 @@ fn namespace_obj(
 /// Le noyau ne partage pas moins d'une milliseconde par dixième de seconde.
 const CPU_MIN: u32 = 10;
 /// En dessous, les services attendraient le disque sans fin.
-const DEBIT_MIN: u64 = 1 << 20;
+const DEBIT_DISQUE_MIN: u64 = 1 << 20;
 
 fn quota_obj(cx: &mut Cx<'_>, s: &Sec<'_>, parent: &NamespacePath) -> Option<Quota> {
     cx.unknown_keys(s, schema::NAMESPACE_QUOTA);
@@ -564,7 +564,7 @@ fn quota_obj(cx: &mut Cx<'_>, s: &Sec<'_>, parent: &NamespacePath) -> Option<Quo
         cx.err("R0107", format!("`cpu` : au moins `{CPU_MIN}m`"), span);
     }
     let debit: Option<Memory> = cx.parsed(s, "debit_disque", "debit_disque = \"50Mi\"", false);
-    if debit.is_some_and(|d| d.0 < DEBIT_MIN) {
+    if debit.is_some_and(|d| d.0 < DEBIT_DISQUE_MIN) {
         let span = Cx::item_span(s, "debit_disque");
         cx.err("R0107", "`debit_disque` : au moins `1Mi`", span);
     }
