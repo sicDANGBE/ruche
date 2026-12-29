@@ -369,6 +369,99 @@ async fn a_capped_team_never_delays_the_images_of_others() {
     assert!(gene < 2.0 * libre + 5.0);
 }
 
+/// Une image trop grosse est refusée sans rien arrêter, et le volume du voisin
+/// se remplit jusqu'à sa taille.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn an_image_never_takes_room_promised_to_volumes() {
+    let fs = ext4();
+    fs.add_quotas();
+    let b = Banc::neuf(fs).await;
+    let volume = "[volumes.data]\npath = \"/data\"\nsize = \"260Mi\"\n";
+    let base = |action: &[&str]| {
+        let i = probe_image_cmd(&b.reg, "1000", "base", action);
+        service("sobre", "base", &i, volume)
+    };
+    let web = |mode: &str, zeros| probe_image_plus(&b.reg, "1000", mode, &["http", "8080"], zeros);
+    let libre = || {
+        let s = rustix::fs::statvfs(&b.data).unwrap();
+        (s.f_bavail * s.f_frsize) >> 20
+    };
+    b.poser(&[
+        b.equipe("sobre", "[quota]\ndisque = \"300Mi\"\n"),
+        b.equipe("large", ""),
+        base(&["http", "8080"]),
+        service("large", "web", &web("web", 0), ""),
+    ]);
+    b.prete("base");
+    let avant = b.prete("web");
+    println!("libres : {} Mio, dont 260 promis", libre());
+
+    // Elle tiendrait sur le disque, mais pas à côté de ce qui est promis.
+    assert!(libre() > 330, "{} Mio", libre());
+    let place = libre();
+    b.poser(&[service("large", "web", &web("lourde", 300), "")]);
+    b.attendre("refus", || b.run(&["status"]).contains("R0838"));
+    println!("{}", b.run(&["status"]));
+    assert_eq!(
+        b.instance("web"),
+        Some(avant.clone()),
+        "l'ancienne sert toujours"
+    );
+    let rendu = libre();
+    assert!(rendu + 5 > place, "{rendu} Mio libres, {place} avant");
+    let o = ruche(
+        b.socket(),
+        &["image", "check", &web("lourde", 300), "-n", "large"],
+    );
+    let dit = String::from_utf8_lossy(&o.stderr).into_owned();
+    println!("{dit}");
+    assert!(!o.status.success() && dit.contains("R0838"), "{dit}");
+    b.poser(&[service("large", "web", &web("web", 0), "")]);
+    b.attendre("retour", || !b.run(&["status"]).contains("R0838"));
+
+    // Une base de données non plus ne s'arrête pas pour rien.
+    let base_avant = b.prete("base");
+    let lourde = web("lourde", 300);
+    b.poser(&[service("sobre", "base", &lourde, volume)]);
+    b.attendre("refus", || b.run(&["status"]).contains("R0838"));
+    std::thread::sleep(Duration::from_secs(15));
+    println!("{}", b.run(&["status"]));
+    assert_eq!(
+        b.instance("base"),
+        Some(base_avant.clone()),
+        "elle sert toujours"
+    );
+    b.poser(&[base(&["http", "8080"])]);
+    b.attendre("retour", || !b.run(&["status"]).contains("R0838"));
+    assert_eq!(b.instance("base"), Some(base_avant));
+
+    // Une image oubliée part avant de refuser la suivante.
+    let vieille = web("vieille", 90);
+    b.run(&["image", "check", &vieille, "-n", "large"]);
+    let hex = vieille.rsplit(':').next().unwrap();
+    let note = b.data.join(format!("images/images/sha256/{hex}.json"));
+    let hier = std::time::SystemTime::now() - Duration::from_secs(86400);
+    let f = std::fs::File::open(&note).unwrap();
+    f.set_modified(hier).unwrap();
+    b.poser(&[service("large", "web", &web("neuve", 110), "")]);
+    b.attendre("neuve", || b.instance("web").is_some_and(|i| i != avant));
+    assert!(!note.exists(), "l'ancienne image est partie");
+
+    // Le voisin remplit son volume : rien ne lui manque.
+    b.poser(&[base(&["http-ecrire", "8080", "/data/gros", "250"])]);
+    let gros = || {
+        let d = std::fs::read_dir(b.data.join("volumes/sobre_base/data")).unwrap();
+        let d = d.flatten().map(|e| e.metadata().map_or(0, |m| m.len()));
+        d.max().unwrap_or(0) >> 20
+    };
+    b.attendre("volume plein", || gros() == 250);
+    std::thread::sleep(Duration::from_secs(5));
+    let journal = b.run(&["logs", "base", "-n", "sobre"]);
+    println!("libres : {} Mio, volume {} Mio\n{journal}", libre(), gros());
+    assert!(!journal.contains("écriture :"), "{journal}");
+}
+
 /// Un disque neuf de 3 Gio, dans un fichier.
 struct Disque {
     dev: String,

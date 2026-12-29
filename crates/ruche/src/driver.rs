@@ -32,7 +32,7 @@ mod pod;
 
 use crate::alloc::Alloc;
 use crate::groupes::{self, Groupes};
-use crate::images::{NodeImages, allowed_registries};
+use crate::images::{Garde, NodeImages, allowed_registries};
 use crate::journal::Archive;
 use crate::keyring::Keyring;
 
@@ -42,6 +42,9 @@ const NET_FILE: &str = "net.json";
 pub(crate) const LAST_WORDS: u64 = 64 << 10;
 /// Volumes des copies, sous celui des volumes : `_` n'ouvre aucun namespace.
 const COPIES: &str = "_copies";
+/// Quand la place manque, une image servie depuis plus longtemps peut partir :
+/// le temps qu'un envoi en cours l'utilise.
+const IMAGES_MENAGE: Duration = Duration::from_secs(600);
 /// Étiquette de dérivation de la clé des volumes d'un namespace.
 pub(crate) const VOLUME_LABEL: &str = "volumes";
 
@@ -381,7 +384,9 @@ impl RuntimeDriver {
             quotas: quotas.is_ok(),
             arrivees: Mutex::new(BTreeMap::new()),
         });
-        Ok(Self(inner, Depart::Aussitot))
+        let pilote = Self(inner, Depart::Aussitot);
+        pilote.garder_place();
+        Ok(pilote)
     }
 
     /// Retire les secrets des spécifications écrites par une version antérieure.
@@ -466,6 +471,43 @@ impl RuntimeDriver {
     pub fn prune_logs(&self) {
         let declared = self.declared();
         self.0.archive.prune(|p| declared.contains(p));
+    }
+
+    /// Garde aux volumes la place qui leur est promise sur ce disque, si le
+    /// noyau y compte leur place et si les images y sont aussi.
+    fn garder_place(&self) {
+        use std::os::unix::fs::MetadataExt;
+        let paths = &self.0.paths;
+        let disque = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+        if !self.0.quotas || disque(&paths.images) != disque(&paths.volumes) {
+            return;
+        }
+        let (state, racine) = (self.0.state.clone(), paths.volumes.clone());
+        let pilote = Arc::downgrade(&self.0);
+        let mesures = Mutex::default();
+        self.0.images.garder(Garde {
+            place: Arc::new(move || crate::restes::place_des_images(&state, &racine, &mesures)),
+            menage: Box::new(move || {
+                let pilote = pilote.upgrade().map(|p| RuntimeDriver(p, Depart::Aussitot));
+                Box::pin(async move {
+                    let Some(p) = pilote else {
+                        return false;
+                    };
+                    // Un autre tirage le retient : lui laisser un peu de temps.
+                    for _ in 0..5 {
+                        match p.clean_images(IMAGES_MENAGE).await {
+                            Ok(Some(fait)) => return fait.bytes > 0,
+                            Ok(None) => tokio::time::sleep(Duration::from_secs(1)).await,
+                            Err(e) => {
+                                ruche_journal::error!("images non nettoyées : {e}");
+                                return false;
+                            }
+                        }
+                    }
+                    false
+                })
+            }),
+        });
     }
 
     /// Efface les images dont plus rien ne se sert. `None` : à refaire plus
@@ -651,14 +693,8 @@ impl RuntimeDriver {
             } else {
                 allowed_registries(&self.0.state, ns)
             };
-            let l = ruche_image::ensure(
-                &t.image,
-                &allowed,
-                &self.0.images.store,
-                &self.0.images.puller,
-            )
-            .await
-            .map_err(|e| err(e.code(), e))?;
+            let l = self.0.images.tirer(&t.image, &allowed).await;
+            let l = l.map_err(|e| err(e.code(), e))?;
             config.get_or_insert(l.config);
             dirs.extend(l.lower_dirs);
         }
@@ -1170,9 +1206,8 @@ impl RuntimeDriver {
         image: &ImageRef,
     ) -> Result<ruche_image::RootfsLayers, String> {
         let allowed = allowed_registries(&self.0.state, ns);
-        ruche_image::ensure(image, &allowed, &self.0.images.store, &self.0.images.puller)
-            .await
-            .map_err(|e| err(e.code(), e))
+        let l = self.0.images.tirer(image, &allowed).await;
+        l.map_err(|e| err(e.code(), e))
     }
 
     /// Réseau du projet, adresse de l'instance et plage d'uid.
@@ -1338,10 +1373,7 @@ impl RuntimeDriver {
         env: &[(String, String)],
         files: &[(String, String)],
     ) -> Result<(ContainerSpec, Confidentiel), String> {
-        let allowed = allowed_registries(&self.0.state, &spec.namespace);
-        let images = &self.0.images;
-        let layers = ruche_image::ensure(&spec.image, &allowed, &images.store, &images.puller);
-        let layers = layers.await.map_err(|e| err(e.code(), e))?;
+        let layers = self.layers(spec).await?;
         std::fs::create_dir_all(dir).map_err(|e| err("R0901", e))?;
         self.assemble(Build {
             id,
