@@ -75,6 +75,7 @@ pub fn fil(canal: UnixStream, mut m: Mission, tube: Option<OwnedFd>, prise: Opti
             let place = Place {
                 usage: m.usage,
                 nom: m.disque.nom.clone(),
+                distant: m.disque.distant.is_some(),
                 depot: m.disque.dossier.join(&m.disque.depot),
                 volumes: m.volumes.clone(),
                 tube,

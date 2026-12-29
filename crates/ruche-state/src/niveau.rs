@@ -328,6 +328,18 @@ mod tests {
             let e = preparer(&s, 1, &put).unwrap_err();
             assert_eq!(e.machines, ["pc (0.2.0)"], "{neuf}");
         }
+        // Une sorte de disque de plus.
+        let vm = "type = \"vm\"\nmachine = \"dsm01\"\ndossier = \"/mnt/d\"\n";
+        for sorte in [
+            "type = \"s3\"\nadresse = \"https://h\"\nregion = \"r\"\nseau = \"s\"\nsecret = \"cle\"\n",
+            "type = \"nfs\"\nserveur = \"nas\"\nexport = \"/a\"\n",
+        ] {
+            let ecrit = toml.replace(vm, sorte);
+            let o = ruche_config::load(std::path::Path::new("t.toml"), &ecrit);
+            let put = Command::Put(Box::new(o.unwrap().object));
+            let e = preparer(&s, 1, &put).unwrap_err();
+            assert_eq!(e.machines, ["pc (0.2.0)"], "{sorte}");
+        }
     }
 
     /// Une nouveauté attend que toutes les machines sachent la lire, éteintes

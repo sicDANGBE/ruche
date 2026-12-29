@@ -1,6 +1,7 @@
 //! Passage d'un document TOML brut à un objet validé.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::ops::Range;
 use std::path::Path;
 use std::str::FromStr;
@@ -2356,6 +2357,9 @@ fn lieu_s3(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Lieu> {
     let adresse = cx.req_str(root, "adresse", exemple);
     let adresse = adresse.and_then(|a| {
         let msg = match (a.split_once("://"), reseau_local) {
+            (Some((_, h)), _) if hote_et_port(h) && lien_local(h) => {
+                "`adresse` : 169.254.0.0/16 et fe80::/10 sont refusés, ce ne sont pas des adresses de stockage"
+            }
             (Some(("https", h)), _) | (Some(("http", h)), true) if hote_et_port(h) => {
                 return Some(a);
             }
@@ -2407,6 +2411,14 @@ fn lieu_nfs(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Lieu> {
     let serveur = cx.req_str(root, "serveur", "serveur = \"nas.maison\"");
     let serveur = serveur.and_then(|s| {
         if mot(&s) || s.parse::<std::net::Ipv6Addr>().is_ok() {
+            if s.parse().is_ok_and(publique) {
+                cx.warnings.push(
+                    Diagnostic::warning("W0250", "`serveur` est une adresse publique")
+                        .at(cx.map, Cx::item_span(root, "serveur"))
+                        .label("NFS ne chiffre rien en route, et ne vérifie pas qui répond")
+                        .help("prenez l'adresse du serveur sur votre réseau ou dans un VPN, ou un disque `type = \"s3\"` en `https://`"),
+                );
+            }
             return Some(s);
         }
         let span = Cx::item_span(root, "serveur");
@@ -2440,6 +2452,33 @@ fn chemin_absolu(ecrit: &str) -> Option<&str> {
     match ecrit {
         "/" => Some(ecrit),
         _ => d.strip_prefix('/').is_some_and(droit).then_some(d),
+    }
+}
+
+/// Vrai si cet `hôte[:port]` est une adresse du seul câble. Chez un hébergeur, l'une
+/// d'elles donne les droits de la machine à qui la joint.
+fn lien_local(h: &str) -> bool {
+    let ip = match h.strip_prefix('[').and_then(|h| h.split_once(']')) {
+        Some((ip, _)) => ip,
+        None => h.split(':').next().unwrap_or(h),
+    };
+    ip.parse::<IpAddr>()
+        .is_ok_and(|ip| match ip.to_canonical() {
+            IpAddr::V4(v4) => v4.is_link_local(),
+            IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        })
+}
+
+/// Vrai si cette adresse est sur Internet, et pas sur un réseau à soi.
+fn publique(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            // 100.64.0.0/10 : celles d'un VPN comme Tailscale.
+            let partagee = a == 100 && b & 0xc0 == 64;
+            !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || partagee)
+        }
+        IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()),
     }
 }
 

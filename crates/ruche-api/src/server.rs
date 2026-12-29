@@ -15,8 +15,8 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize, may_grant};
 use ruche_config::{
-    ConfigSpec, Diagnostic, Kind, NamespaceSpec, Object, ObjectKey, SecretSource, ServiceSpec,
-    Severity, SourceMap, TacheSpec, load,
+    ConfigSpec, Diagnostic, Kind, Lieu, NamespaceSpec, Object, ObjectKey, SecretSource, SecretSpec,
+    ServiceSpec, Severity, SourceMap, TacheSpec, load,
 };
 use ruche_core::{Name, NamespacePath};
 use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode, Store, ensemble};
@@ -906,6 +906,46 @@ pub(crate) fn content(state: &Store, id: &Identity, n: &NamespaceSpec) -> Option
     Some(Diagnostic::error("R0824", msg).help(help))
 }
 
+/// Ce qui empêche de supprimer un secret : le disque qu'il ouvre.
+fn opens(state: &Store, s: &SecretSpec) -> Option<Diagnostic> {
+    let mut disques = state.list(Kind::Disque, Some(&s.namespace)).into_iter();
+    let d = disques.find_map(|v| match &v.value {
+        Object::Disque(d) => match &d.lieu {
+            Lieu::S3 { secret, .. } if *secret == s.name => Some(&d.name),
+            _ => None,
+        },
+        _ => None,
+    })?;
+    let msg = format!("le secret `{}` ouvre le disque `{d}`", s.name);
+    Some(Diagnostic::error("R1708", msg).help(format!(
+        "pour changer cette clé : `ruche secret set {} -n {}` ; sinon, supprimez d'abord le disque",
+        s.name, s.namespace
+    )))
+}
+
+/// Prévient pour un disque dont la clé manque encore.
+pub(crate) fn no_key(state: &Store, o: &Object) -> Option<Diagnostic> {
+    let Object::Disque(d) = o else { return None };
+    let Lieu::S3 { secret, .. } = &d.lieu else {
+        return None;
+    };
+    let key = ObjectKey {
+        kind: Kind::Secret,
+        namespace: d.namespace.clone(),
+        name: secret.clone(),
+    };
+    let msg = format!(
+        "le secret `{secret}` manque dans `{}` : rien ne se copiera sur `{}`",
+        d.namespace, d.name
+    );
+    state.get(&key).is_none().then(|| {
+        Diagnostic::warning("W0251", msg).help(format!(
+            "`ruche secret set {secret} -n {}`, puis tapez `identifiant:clé`",
+            d.namespace
+        ))
+    })
+}
+
 /// Ce qui empêche de supprimer un disque : les services qui s'y copient.
 fn copied_to(state: &Store, disk: &Name) -> Option<Diagnostic> {
     let uses = |s: &ServiceSpec| s.sauvegarde.iter().any(|b| b.vers.contains(disk));
@@ -1170,6 +1210,7 @@ pub(crate) async fn declare(
             return crate::noeud::ecriture_refusee(&e);
         }
     }
+    warnings.extend(no_key(&ctx.state.read(), &object));
     if owner.is_some() {
         let (key, value) = ensemble::liberer(&key);
         if let Err(e) = ctx.state.write(Command::PutBlob { key, value }).await {
@@ -1434,6 +1475,7 @@ pub(crate) fn still_needed(state: &Store, id: &Identity, o: &Object) -> Option<D
         Object::Namespace(n) => content(state, id, n),
         Object::Disque(d) => copied_to(state, &d.name),
         Object::Config(c) => config_users(state, c),
+        Object::Secret(s) => opens(state, s),
         _ => None,
     }
 }

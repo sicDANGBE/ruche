@@ -504,7 +504,10 @@ fn mener(canal: &UnixStream) -> Result<(), Echec> {
     let monte = matches!(m.disque.distant, Some(Distant::Nfs(_)));
     if let Some(Distant::Nfs(c)) = &m.disque.distant {
         m.disque.dossier = nfs::monter(&m.disque.nom, c)?;
-        let question = matches!(m.usage, Usage::Sonder | Usage::Voir | Usage::Marquer(_));
+        let question = matches!(
+            m.usage,
+            Usage::Sonder | Usage::Voir | Usage::Marquer(_) | Usage::Chercher(_)
+        );
         if question {
             filtrer().map_err(interne)?;
         }
@@ -542,6 +545,7 @@ fn mener(canal: &UnixStream) -> Result<(), Echec> {
     let place = Place {
         usage: m.usage,
         nom: m.disque.nom.clone(),
+        distant: m.disque.distant.is_some(),
         depot: DEPOT.into(),
         volumes: noms
             .map(|(n, _)| (n.clone(), Path::new(VOLUMES).join(n)))
@@ -702,6 +706,26 @@ impl Disque {
         Ok(())
     }
 
+    /// Avant de créer un dépôt sur un disque du réseau où ce serveur n'a jamais copié :
+    /// refuse si un dépôt de sa machine y est déjà. Il est d'un autre Ruche, et leurs
+    /// copies se mêleraient.
+    pub(super) fn sans_voisin(&self, autre: Option<&u64>) -> Result<(), Echec> {
+        let (Some(n), Some(machine)) = (autre, self.machine()) else {
+            return Ok(());
+        };
+        if self.precedent.is_some() || self.accepte {
+            return Ok(());
+        }
+        Err(Echec::new(
+            "R1744",
+            format!(
+                "disque « {0} » : `{1}` y est déjà, et ce serveur n'y a jamais copié ; si ces copies sont bien les siennes : `ruche disque accepter {0}`",
+                self.nom,
+                nom_depot(machine, *n)
+            ),
+        ))
+    }
+
     /// Vérifie que c'est le bon disque et ouvre le dossier du dépôt, créé au
     /// besoin. N'écrit rien avant d'en être sûr. `donnees` : ce qu'on copie, qui
     /// ne doit pas être sur le même disque sans accord.
@@ -716,6 +740,10 @@ impl Disque {
             Some(p) => disque_present(&racine, p).map_err(injoignable)?,
             None => false,
         };
+        if !self.connu && self.distant.is_some() {
+            let autres = presents(&racine, self.machine().unwrap_or_default());
+            self.sans_voisin(autres.map_err(injoignable)?.first())?;
+        }
         if self.connu || (self.precedent.is_some() && !precedent) {
             return Err(self.mauvais());
         }
@@ -799,6 +827,8 @@ pub struct Place {
     pub usage: Usage,
     /// Nom du disque, pour les messages.
     pub nom: String,
+    /// Il se joint par le réseau.
+    pub distant: bool,
     /// Dossier du dépôt.
     pub depot: PathBuf,
     /// Volumes.
@@ -898,6 +928,15 @@ pub(super) fn ouvrir_depot(
     };
     let mut depot = match ouvert {
         Ok(d) => d,
+        Err(CoffreError::MotDePasse) if place.distant => {
+            return Err(Echec::new(
+                "R1744",
+                format!(
+                    "disque « {} » : les copies qui y sont ne s'ouvrent pas avec la clé de ce serveur, un autre Ruche y copie sans doute déjà",
+                    place.nom
+                ),
+            ));
+        }
         Err(CoffreError::Absent | CoffreError::MotDePasse) => {
             return Err(mauvais_disque(&place.nom));
         }

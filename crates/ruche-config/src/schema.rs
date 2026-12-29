@@ -1365,7 +1365,7 @@ pub(crate) const DISQUE: &[Field] = &[
         ),
         (
             "\"nfs\"",
-            "un export d'un serveur NFS 4.2, que Ruche monte lui-même, le temps de copier",
+            "un export d'un serveur NFS 4.2 ou 4.1, que Ruche monte lui-même, le temps de copier",
         ),
     ]),
     field(

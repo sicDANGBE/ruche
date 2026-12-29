@@ -7,9 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use ruche_api::{Live, Porteur, Restauration};
+use ruche_api::{Live, Porteur, Restauration, Sealer};
 use ruche_coffre::Instantane;
-use ruche_config::{DisqueSpec, Kind, Lieu, Object, ServiceSpec, UsageDisque};
+use ruche_config::{
+    DisqueSpec, Kind, Lieu, Object, ObjectKey, SecretSpec, ServiceSpec, Usage, UsageDisque,
+};
 use ruche_core::Name;
 use ruche_debug::trame::Trame;
 use ruche_runtime::volume::volume_dir;
@@ -25,6 +27,7 @@ use super::super::machine::MACHINE;
 use super::super::processus::{Illisibles, Marque};
 use super::super::reprise::cle;
 use super::super::restaurer::{Coupure, Depuis, Ou, Poste, coupee, douteuses, jusque};
+use super::super::s3::CleS3;
 use super::super::service::{
     Coffre, disques, est_une_base, interne, nom_depot, nom_machine, refusee,
 };
@@ -44,6 +47,10 @@ const NON_REMIS: &str = "relancé à la main avant d'avoir ses volumes : ils n'o
 pub struct Demande {
     /// Où est le disque maintenant ; sinon, là où il était.
     pub dossier: Option<Endroit>,
+    /// Clé d'accès à ce disque, si c'est un stockage S3. Elle remplace celle que l'état
+    /// remonté porte : après un piratage, on l'a changée.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cle_s3: Option<CleS3>,
     /// Commencer, dans un cluster qui a gardé son état. Sinon, continuer.
     pub volumes: Option<Volumes>,
 }
@@ -179,6 +186,9 @@ impl Coffre {
         }
         let mut a = self.commencer(demande.volumes).await?;
         self.situer(&mut a, demande.dossier).await?;
+        if let Some(cle) = &demande.cle_s3 {
+            self.remplacer_cle(&a, cle, poste).await?;
+        }
         self.marquer_loin(&a, poste).await?;
         self.completer_images(&mut a, poste, &mut coupure).await?;
 
@@ -355,6 +365,60 @@ impl Coffre {
             let c = Command::Put(Box::new(Object::Disque(d)));
             self.state.write(c).await.map_err(rate)?;
         }
+        Ok(())
+    }
+
+    /// Pose cette clé dans le secret du stockage d'où viennent les copies, si elle en diffère.
+    async fn remplacer_cle(&self, a: &Avancement, cle: &CleS3, poste: &Poste) -> Result<(), Echec> {
+        let d = disque_de(&self.state.read(), &a.source);
+        // Sans disque déclaré, la suite dira lequel créer.
+        let Some(d) = d else { return Ok(()) };
+        let Lieu::S3 { secret, .. } = d.lieu else {
+            return Err(rate(format!(
+                "une clé S3 est donnée, et {} n'est pas un stockage S3",
+                a.source.dossier
+            )));
+        };
+        if self.cle_s3(&d.name, &secret).is_ok_and(|k| k == *cle) {
+            return Ok(());
+        }
+        let key = ObjectKey {
+            kind: Kind::Secret,
+            namespace: "plateforme".parse().map_err(interne)?,
+            name: secret,
+        };
+        let verrouille = |_| Echec::new("R1400", "Ruche est verrouillé");
+        let ns = self.keyring.ensure_ns_key(&key.namespace).await;
+        ns.map_err(verrouille)?;
+        let source = self.keyring.seal(&key, cle.texte().as_bytes());
+        let source = source.map_err(verrouille)?;
+        let garde = self.state.read().get(&key).map(|v| v.value.clone());
+        let modified = Some(SystemTime::now());
+        let s = match garde {
+            Some(Object::Secret(s)) => SecretSpec {
+                source,
+                generated: None,
+                modified,
+                ..s
+            },
+            _ => SecretSpec {
+                name: key.name.clone(),
+                namespace: key.namespace,
+                source,
+                usage: Usage::default(),
+                replaces: None,
+                generated: None,
+                modified,
+            },
+        };
+        let nom = key.name;
+        let c = Command::Put(Box::new(Object::Secret(s)));
+        self.state.write(c).await.map_err(rate)?;
+        poste
+            .avis(format!(
+                "la clé d'accès donnée remplace celle du secret `{nom}`"
+            ))
+            .await;
         Ok(())
     }
 

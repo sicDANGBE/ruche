@@ -138,7 +138,9 @@ impl Hote {
             .map_err(|_| muet())?
             .map_err(|e| coupure(&format!("nom introuvable ({e})")))?;
         let adresses: Vec<SocketAddr> = adresses.collect();
-        let permises = adresses.iter().filter(|a| joignable(a.ip()));
+        let permises = adresses
+            .iter()
+            .filter(|a| joignable(a.ip()) && !lien_local(a.ip()));
         let permises: Vec<_> = permises
             .filter(|a| !self.en_clair || locale(a.ip()))
             .collect();
@@ -328,8 +330,17 @@ impl Serveur {
 /// Vrai pour cette machine et son réseau : les seules adresses où parler en clair.
 fn locale(ip: IpAddr) -> bool {
     match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+    }
+}
+
+/// Une adresse du seul câble. Chez un hébergeur, 169.254.169.254 donne les droits de la
+/// machine à qui la joint : aucun stockage n'est là.
+fn lien_local(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
     }
 }
 
@@ -578,8 +589,22 @@ mod tests {
             "2001:db8::1",
             "::ffff:8.8.8.8",
             "172.32.0.1",
+            "169.254.169.254",
+            "fe80::1",
         ] {
             assert!(!locale(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    /// Même en `https://`, et même si celui qui demande accepte tout.
+    #[tokio::test]
+    async fn link_local_is_never_joined() {
+        for h in ["169.254.169.254", "[fe80::1]", "[::ffff:169.254.169.254]"] {
+            for sorte in ["https", "http"] {
+                let hote = Hote::lire(&format!("{sorte}://{h}:9")).unwrap();
+                let e = hote.joindre(|_| true).await.unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{h} : {e}");
+            }
         }
     }
 }

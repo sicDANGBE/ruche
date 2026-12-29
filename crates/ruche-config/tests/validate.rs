@@ -903,6 +903,21 @@ fn s3_disk_is_read() {
     ] {
         refuse(&a("https://s3.exemple.org", faux, ""), "R1705", "`adresse`");
     }
+    for faux in [
+        "169.254.169.254",
+        "169.254.0.1:9000",
+        "[fe80::1]",
+        "[::ffff:169.254.1.1]:80",
+    ] {
+        for sorte in ["https", "http"] {
+            let ecrit = a(
+                "https://s3.exemple.org",
+                &format!("{sorte}://{faux}"),
+                "reseau_local = true\n",
+            );
+            refuse(&ecrit, "R1705", "169.254.0.0/16");
+        }
+    }
     refuse(&a("eu-west-3", "eu west", ""), "R1705", "`region`");
     refuse(&a("\"copies\"", "\"co/pies\"", ""), "R1705", "`seau`");
     for faux in ["/ruche", "a//b", "a/../b", "a b"] {
@@ -946,6 +961,18 @@ fn nfs_disk_is_read() {
         };
         assert_eq!(d.lieu, voulu);
         assert_eq!((d.lieu.sorte(), d.lieu.machine()), ("nfs", None));
+    }
+    for (serveur, dit) in [
+        ("203.0.114.9", true),
+        ("2a01::9", true),
+        ("192.168.1.9", false),
+        ("100.100.1.1", false),
+        ("fd00::9", false),
+        ("nas.maison", false),
+    ] {
+        let l = load_str(&ecrit(serveur, "/a", "")).unwrap();
+        let vus = codes(&l.warnings);
+        assert_eq!(vus.contains(&"W0250"), dit, "{serveur}");
     }
     for faux in ["", "nas:/copies", "nas maison", "a,b", "[fd00::9]"] {
         refuse(&ecrit(faux, "/a", ""), "R1705", "`serveur`");

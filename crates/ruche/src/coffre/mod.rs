@@ -93,7 +93,9 @@ impl Echec {
             "R1713" => {
                 "une restauration a déjà repris ces copies ailleurs : n'y écrivez plus depuis cette machine"
             }
-            "R1720" => "vérifiez que le disque est branché et monté, puis relancez",
+            "R1720" => {
+                "vérifiez que le disque est branché et monté, puis relancez ; un stockage S3 : son adresse, son seau, et sa clé, qui se change avec `ruche secret set <nom> -n plateforme` ; un NFS : son adresse, l'export et ses droits"
+            }
             "R1721" => {
                 "montez-y le disque ; si ce dossier est bien l'endroit voulu : `ruche disque accepter <nom>`"
             }
@@ -149,6 +151,9 @@ impl Echec {
             }
             "R1743" => {
                 "le secret doit être dans `plateforme` et tenir en une ligne, `identifiant:clé` : `ruche secret set <nom> -n plateforme`"
+            }
+            "R1744" => {
+                "rien n'y a été écrit ; un seul Ruche par endroit : donnez à ce disque un autre `prefixe` (S3) ou un autre export (NFS), puis `ruche apply`"
             }
             _ => "relancez : `ruche sauvegarde lancer`",
         }

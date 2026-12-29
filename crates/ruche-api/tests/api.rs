@@ -513,6 +513,34 @@ fn disque_toml(name: &str) -> String {
     )
 }
 
+/// Sans sa clé, un disque S3 ne sert à rien : c'est dit à la déclaration, et elle ne part
+/// pas avant lui.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_key_of_a_disk_is_asked_for_and_kept() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let disque = "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"loin\"\nnamespace = \"plateforme\"\ntype = \"s3\"\nadresse = \"https://s3.example.org\"\nregion = \"r\"\nseau = \"s\"\nsecret = \"cle\"\nusage = \"sauvegarde\"\n";
+    let secret = "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"cle\"\nnamespace = \"plateforme\"\nvaleur = \"a:b\"\n";
+    let (s, b) = apply(&c, "o.toml", disque).await;
+    assert_eq!(
+        (s, b["avertissements"][0]["code"].as_str()),
+        (200, Some("W0251"))
+    );
+    assert_eq!(apply(&c, "o.toml", secret).await.0, 200);
+    let (s, b) = apply(&c, "o.toml", disque).await;
+    assert_eq!((s, b.to_string().contains("W0251")), (200, false), "{b}");
+    let delete = async |path: &str| {
+        let path = format!("/v1/objects/{path}");
+        let r = c.request("DELETE", &path, None, &[]).await;
+        let (s, b) = r.unwrap();
+        (s, String::from_utf8(b.to_vec()).unwrap())
+    };
+    let (s, b) = delete("secret/plateforme/cle").await;
+    assert!(s == 409 && b.contains("R1708") && b.contains("loin"), "{b}");
+    assert_eq!(delete("disque/plateforme/loin").await.0, 200);
+    assert_eq!(delete("secret/plateforme/cle").await.0, 200);
+}
+
 /// Les copies du service s'arrêteraient sans bruit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disk_is_not_deleted_while_a_service_uses_it() {

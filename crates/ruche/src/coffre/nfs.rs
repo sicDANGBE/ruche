@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -45,21 +45,30 @@ impl std::fmt::Display for CheminNfs {
 }
 
 impl CheminNfs {
+    /// Vrai si c'est le même endroit. Une adresse et un nom du même serveur ne se
+    /// reconnaissent pas : l'écriture seule est comparée.
+    pub(super) fn meme(&self, autre: &CheminNfs) -> bool {
+        self.serveur.eq_ignore_ascii_case(&autre.serveur) && self.export == autre.export
+    }
+
     /// Comprend ce qui suit `nfs://`.
     pub(super) fn comprendre(reste: &str) -> Option<CheminNfs> {
         let (serveur, export) = reste.split_at(reste.find('/')?);
-        let serveur = match serveur.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            Some(ip) => ip.parse::<IpAddr>().ok()?.to_string(),
-            None => serveur.to_owned(),
+        let bon = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+        let (serveur, nomme) = match serveur.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            Some(ip) => (ip.parse::<std::net::Ipv6Addr>().ok()?.to_string(), true),
+            // Sans crochets, un `:` annoncerait un port : NFS 4 n'en a qu'un.
+            None => (
+                serveur.to_owned(),
+                !serveur.is_empty() && serveur.bytes().all(bon),
+            ),
         };
-        let bon = |b: u8| b.is_ascii_alphanumeric() || b"-_.:".contains(&b);
         let export = match export.trim_end_matches('/') {
             "" => "/",
             e => e,
         };
         let detour = export.split('/').skip(1).any(|p| matches!(p, "." | ".."));
-        let droit = !serveur.is_empty() && serveur.bytes().all(bon) && !detour;
-        (droit && !export.contains(char::is_control)).then(|| CheminNfs {
+        (nomme && !detour && !export.contains(char::is_control)).then(|| CheminNfs {
             serveur,
             export: export.to_owned(),
         })
@@ -130,7 +139,7 @@ fn pourquoi(e: &io::Error) -> String {
         Some(Errno::NOENT | Errno::NOTDIR) => "cet export n'existe pas",
         Some(Errno::ACCESS | Errno::PERM) => "le serveur refuse cette machine",
         Some(Errno::PROTONOSUPPORT | Errno::OPNOTSUPP | Errno::INVAL) => {
-            "le serveur ne sait pas NFS 4.2"
+            "le serveur ne sait ni NFS 4.2 ni NFS 4.1"
         }
         Some(Errno::CONNREFUSED) => "le serveur n'a pas de NFS en marche",
         Some(Errno::TIMEDOUT | Errno::HOSTUNREACH | Errno::NETUNREACH) => {
@@ -236,7 +245,15 @@ mod tests {
             let reste = montre.strip_prefix("nfs://").unwrap();
             assert_eq!(CheminNfs::comprendre(reste), Some(c));
         }
-        for faux in ["nas", "", "/a", "nas/a/../b", "moi@nas/a", "[nas]/a"] {
+        for faux in [
+            "nas",
+            "",
+            "/a",
+            "nas/a/../b",
+            "moi@nas/a",
+            "[nas]/a",
+            "nas:2049/a",
+        ] {
             assert_eq!(CheminNfs::comprendre(faux), None, "{faux}");
         }
     }

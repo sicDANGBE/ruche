@@ -120,3 +120,29 @@ async fn new_server_gets_everything_back() {
     rendre(&Lanceur::Fil, &ou, None, 1, 1).await.unwrap();
     e.copier("site").await.unwrap();
 }
+
+/// Le même export pour deux Ruche : le second n'écrit rien, et sait quoi faire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_ruche_is_told_to_take_its_own_export() {
+    let (un, deux) = (Essais::new().await, Essais::new().await);
+    nas(&un).await;
+    garni(&un, "bonjour").await;
+    let sien = deux.disque.path().display().to_string();
+    nas(&deux).await;
+    let export = |de: &str| {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"nas\"\nnamespace = \"plateforme\"\ntype = \"nfs\"\nserveur = \"nas\"\nexport = \"{de}\"\nusage = \"sauvegarde\"\ndefaut = true\n"
+        )
+    };
+    let autre = un.disque.path();
+    deux.poser(&export(&autre.display().to_string())).await;
+    let vers = "[sauvegarde]\nvers = [\"nas\"]\n";
+    deux.service("site", "exemple.org/site", vers).await;
+    let r = deux.copier("site").await.unwrap_err();
+    assert!(r.code == "R1744" && r.aide().contains("export"), "{r}");
+    deux.coffre.renouveler().await.unwrap();
+    assert_eq!(deux.copier("site").await.unwrap_err().code, "R1744");
+    assert_eq!(std::fs::read_dir(autre).unwrap().count(), 1);
+    deux.poser(&export(&sien)).await;
+    garni(&deux, "autre").await;
+}

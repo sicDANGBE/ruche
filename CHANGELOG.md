@@ -43,9 +43,10 @@ Rien de ceci n'est dans la 0.5.0. Quand elle sera sortie, cette partie prendra l
   gardée dans un `secret`. `ruche disque` signale un seau sans versions, ou une clé qui peut effacer les
   anciennes. Un cache sur la machine tient le coût : 20 requêtes au plus pour une copie sans rien de neuf.
   `ruche restaurer --machine --depuis https://…` remonte un serveur neuf sans rien y déclarer ; la clé est
-  tapée, ou lue dans un fichier (`--cle-s3`). Essayé avec MinIO, pas avec AWS.
+  tapée, ou lue dans un fichier (`--cle-s3`), et remplace celle de la copie. Deux Ruche sans lien ne
+  se mêlent pas au même endroit (`R1744`). Essayé avec MinIO, pas avec AWS.
   [Référence](docs/reference-sauvegarde.md#dans-un-stockage-s3).
-- **Copier sur un NAS en NFS 4.2** (`type = "nfs"`), sans rien monter ni installer : seul le processus qui copie
+- **Copier sur un NAS en NFS 4.2 ou 4.1** (`type = "nfs"`), sans rien monter ni installer : seul le processus qui copie
   voit le dossier, et le NAS ne reçoit que des données chiffrées. S'il ne répond plus, ni les services, ni
   les autres disques, ni l'arrêt de Ruche ne l'attendent. Il n'a pas d'effacement différé : un pirate qui tient la
   machine peut y détruire les copies. `ruche restaurer --machine --depuis nfs://serveur/export` remonte un

@@ -199,12 +199,19 @@ sudo ruche secret set cle-s3 -n plateforme     # tapée, jamais écrite dans la 
    (`NoncurrentVersionExpiration`). Sans elle, la place n'est jamais rendue. Ces jours s'ajoutent aux
    30 jours de la [corbeille](#la-corbeille).
 
-`ruche disque` signale un seau sans versions, et une clé qui peut effacer les anciennes. Il ne vérifie
-pas les trois autres droits du point 3, ni la règle du point 4.
+`ruche disque` signale un seau sans versions, et une clé qui peut effacer les anciennes. S'il n'a pas pu le
+vérifier, il le dit, avec la raison. Il ne vérifie pas les trois autres droits du point 3, ni la règle du
+point 4.
 
+- **Un `prefixe` par Ruche.** Les machines d'un même cluster le partagent. Un autre Ruche, sans lien avec
+  celui-ci, doit avoir le sien : au même endroit, il refuse de copier (`R1744`) et n'y écrit rien.
 - **Stockage chez vous** : `reseau_local = true`. Sans lui, une adresse privée est refusée, même si le nom
   en change plus tard. Il permet aussi `http://`, vers une adresse locale seulement : les copies restent chiffrées,
-  et la clé d'accès ne circule pas, mais rien ne prouve que c'est le bon serveur.
+  et la clé d'accès ne circule pas, mais rien ne prouve que c'est le bon serveur. Les adresses 169.254.0.0/16 et
+  fe80::/10 sont toujours refusées.
+- **Sur une autre machine que les données** : si un service de ce serveur-ci est le stockage, les copies
+  brûlent avec lui. Ruche ne le reconnaît pas. Il ne reconnaît pas non plus un seau déjà déclaré sous un
+  autre nom de serveur (`R1710` compare ce qui est écrit).
 - **Certificat de votre propre autorité** : ajoutez-la à celles du système
   (`/usr/local/share/ca-certificates/`, puis `update-ca-certificates`) de chaque machine.
 - Le stockage doit savoir refuser de remplacer un fichier (`If-None-Match`). Sinon, Ruche s'arrête avant
@@ -214,8 +221,8 @@ pas les trois autres droits du point 3, ni la règle du point 4.
 - **Coût** : une copie de service sans rien de neuf fait 20 requêtes au plus jusque vers 16 Go de copies,
   puis une de plus par 16 Go ; et une de plus juste après une copie qui a apporté du neuf. La mesure en fait
   une quinzaine par heure et par machine. Pour cela, Ruche garde ce que chaque copie relit, chiffré, dans
-  `/var/lib/ruche/cache-copies` : 1 Gio environ par stockage, rien s'il reste moins de 2 Gio. Effacer ce
-  dossier est sans danger.
+  `/var/lib/ruche/cache-copies` : 1 Gio environ par stockage. Il l'efface s'il reste moins de 2 Gio, et
+  dans l'heure quand le disque n'est plus déclaré. Effacer ce dossier est sans danger.
 - **Ce cache ne cache pas une panne** : la taille de chaque fichier est comparée à chaque copie, et trois fichiers,
   les plus anciennement relus, sont redemandés au stockage. Vérifier, restaurer et ranger ne s'en servent
   jamais.
@@ -228,7 +235,7 @@ pas les trois autres droits du point 3, ni la règle du point 4.
 
 ### Sur un serveur NFS
 
-Un NAS qui exporte un dossier en NFS 4.2 : toutes les machines le joignent.
+Un NAS qui exporte un dossier en NFS 4.2 ou 4.1 : toutes les machines le joignent.
 
 ```toml
 api = "ruche/v1"
@@ -242,19 +249,25 @@ usage = "sauvegarde"
 ```
 
 **Ne le montez pas vous-même** : Ruche le monte pour le seul processus qui copie, le temps de la copie.
-Rien d'autre sur la machine ne le voit, et il n'y a aucun paquet à installer. Il faut le NFS 4.2 dans le noyau
-de la machine (module `nfsv4`) et sur le serveur.
+Rien d'autre sur la machine ne le voit, et il n'y a aucun paquet à installer. Il faut le NFS 4 dans le noyau
+de la machine (module `nfsv4`). Ruche demande la version 4.2 au serveur, puis la 4.1 s'il ne sait pas
+mieux ; jamais la 4.0 ni la 3.
 
 **Pas d'effacement différé.** Un pirate qui tient une machine peut détruire ses copies, et celles des autres
 machines dans le même export. La [corbeille](#la-corbeille) ne l'arrête pas. `ruche disque` le rappelle.
 Faites sur le NAS des instantanés (« snapshots ») que ces machines ne peuvent pas effacer, ou copiez aussi
 [sur une autre machine](#sur-le-disque-dune-autre-machine) ou [dans un S3](#dans-un-stockage-s3).
 
+- **Un export par Ruche.** Les machines d'un même cluster le partagent. Un autre Ruche, sans lien avec
+  celui-ci, doit avoir le sien : au même endroit, il refuse de copier (`R1744`) et n'y écrit rien.
+- **Sur une autre machine que les données** : Ruche ne voit pas qu'un export est le sien, ni que deux noms, ou
+  un nom et une adresse, mènent au même serveur.
 - **Droits** : n'exportez ce dossier qu'à vos machines Ruche. La plupart des serveurs ramènent `root` à
   `nobody` (`root_squash`) : gardez ce réglage, et donnez le dossier à `nobody`, fermé aux autres
   (`chown nobody`, `chmod 700`).
 - **Ce que voit le serveur** : des fichiers chiffrés, leur taille et leur date. Le NFS lui-même n'est ni
-  chiffré ni protégé par un mot de passe : gardez-le sur votre réseau.
+  chiffré ni protégé par un mot de passe : gardez-le sur votre réseau. `ruche apply` prévient si `serveur` est une
+  adresse publique (`W0250`) ; il ne le sait pas si c'est un nom.
 - **Le serveur ne répond plus** : la copie en cours est abandonnée (`R1720`), en quelques minutes. Les services,
   les autres disques et l'arrêt de Ruche n'attendent pas. À son retour, il n'y a rien à réparer.
 - Avec `defaut = true`, il sert à toutes les machines : aucune autre ne peut alors avoir de disque par
@@ -669,6 +682,13 @@ commande. Stockage chez vous : ajoutez `--reseau-local`. `--abandonner` la deman
 
 Gardez cette clé **hors du serveur**, avec vos parts : elle est dans les copies, mais il la faut pour les lire.
 
+**Après un piratage, changez cette clé** avant de remonter. La nouvelle, tapée ou lue dans `--cle-s3`,
+remplace celle que portait la copie, et les copies suivantes s'en servent. Si la commande a été coupée,
+relancez-la avec `--cle-s3`. Sans ce fichier, une fois Ruche reparti : `ruche secret set <nom> -n plateforme`.
+
+La commande ne regarde pas les autres stockages ni les autres NFS que nommait l'ancien serveur : elle les
+liste. Si l'un d'eux a des copies plus récentes, partez de lui.
+
 ### Depuis un serveur NFS
 
 Rien à monter ni à déclarer non plus. Donnez le serveur et l'export :
@@ -694,7 +714,7 @@ coffre   vm    dsm01    6 ms (pire 9)   0,4 ms   410 Gio  sauvegarde  ✓
 `interne` est le disque où Ruche et vos services travaillent ; il est toujours là. « Écriture »
 est le temps d'écrire 4 Kio et que le disque le **confirme** : c'est ce qui compte pour une base.
 Chaque mesure en fait cinq. Ruche donne la médiane des 24 dernières heures, et la pire : la plus
-longue de toutes ces écritures, une par une. Un disque qui n'a pas répondu compte pour 5 s, et
+longue de toutes ces écritures, une par une. Un disque qui n'a pas répondu compte pour 5 s, ou 20 s par le réseau, et
 reste signalé 24 h. Ruche garde ces mesures en mémoire : après un redémarrage, ou pour un disque
 neuf, la sortie dit depuis quand elles durent.
 
@@ -708,7 +728,7 @@ Un `~` devant : au moins une lecture des 24 dernières heures n'a pas pu se fair
 de copie assez ancienne, pas de place, disque qui le refuse). La valeur vient peut-être de la
 mémoire, elle est alors bien trop belle.
 
-- Dès qu'un disque est déclaré, Ruche mesure toutes les 5 minutes. Sans disque, seulement quand
+- Dès qu'un disque est déclaré, Ruche mesure toutes les 5 minutes ; un S3 ou un NFS, toutes les heures. Sans disque, seulement quand
   vous consultez : rien ne tourne au repos.
 - `sudo ruche disque mesurer coffre` mesure tout de suite. Administrateur de la plateforme
   seulement, et inscrit dans l'audit. `--json` pour un script.
@@ -858,6 +878,8 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 |---|---|---|
 | `W0248` | `vers` nomme le disque d'une machine absente du cluster | l'y inscrire, ou citer un autre disque |
 | `W0249` | un volume à garder n'est pas dans les copies | voir [Un volume hors des copies](#un-volume-hors-des-copies) |
+| `W0250` | un serveur NFS à une adresse publique : rien n'est chiffré en route | son adresse sur votre réseau ou dans un VPN, ou un S3 en `https://` |
+| `W0251` | le secret d'un disque S3 n'existe pas encore | `ruche secret set <nom> -n plateforme` |
 | `R1401` | les parts ne vont pas | 2 parts différentes de l'ancien serveur ; après un `ruche rekey`, les nouvelles, mais **celles d'avant** si le disque n'a reçu aucune copie depuis |
 | `R1529` | ce service est sur une autre machine | lancer la même commande sur celle que nomme le message |
 | `R1503` | une machine qui a des sauvegardes veut rejoindre un cluster | voir [plus haut](#entrer-dans-un-cluster-en-sortir) |
@@ -875,7 +897,7 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1705` | objet `disque` impossible | suivre l'aide du message ; `ruche explain disque` |
 | `R1706` | `vers` nomme un disque qui n'existe pas | déclarer le disque d'abord |
 | `R1707` | cette machine a déjà un disque par défaut ; un stockage S3 ou un NFS compte pour toutes | retirer `defaut = true` de l'un des deux |
-| `R1708` | ce disque reçoit encore des copies | le retirer d'abord de `vers` |
+| `R1708` | ce disque reçoit encore des copies, ou ce secret ouvre un disque | le retirer d'abord de `vers` ; pour le secret, supprimer d'abord le disque |
 | `R1709` | changer `[sauvegarde]` demande d'administrer la plateforme | remettre la section, ou demander à un administrateur |
 | `R1710` | deux disques d'une machine ont le même dossier, ou l'un dans l'autre ; de même deux préfixes d'un seau, ou deux exports d'un serveur NFS | donner à chacun le sien |
 | `R1711` | ce serveur a déjà un service | remonter l'ancien sur un Ruche neuf, voir [Remonter un serveur entier](#remonter-un-serveur-entier) |
@@ -905,3 +927,4 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1741` | le ménage refuse : quelque chose ne se lit pas, ou la date a sauté | voir [Quand le ménage refuse](#quand-le-ménage-refuse) |
 | `R1742` | l'autre machine, qui a le disque ou qui copie sur celui d'ici, ne répond pas ou plus | `ruche node` ; relancer, ou attendre la copie suivante : ce qui est arrivé ne sera pas renvoyé |
 | `R1743` | la clé d'accès du stockage S3 manque ou ne se lit pas | `ruche secret set <nom> -n plateforme`, sur une ligne : `identifiant:clé` |
+| `R1744` | un autre Ruche copie déjà à cet endroit d'un S3 ou d'un NFS | donner à ce disque un autre `prefixe`, ou un autre export ; rien n'y a été écrit |

@@ -473,3 +473,26 @@ async fn the_90_percent_warning_is_the_one_of_doctor() {
         assert_eq!(dit.contains("plein à plus de 90 %"), prevenu, "{v}");
     }
 }
+
+/// Un NAS doit être joint puis monté : il a plus de temps, et le silence dit ce temps.
+#[test]
+fn a_network_disk_gets_more_time() {
+    let pire = |sorte| {
+        let l = Ligne {
+            nom: "nas".into(),
+            sorte,
+            machine: String::new(),
+            travail: false,
+            ici: true,
+            cible: None,
+        };
+        let mut s = l.suivi();
+        s.ratee(SystemTime::now(), Rate::Muet);
+        s.resume().pire
+    };
+    assert_eq!(pire("vm"), Some(ABANDON));
+    assert_eq!(
+        (pire("nfs"), pire("s3")),
+        (Some(ABANDON_LOIN), Some(ABANDON_LOIN))
+    );
+}

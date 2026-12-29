@@ -771,6 +771,7 @@ impl Contenu {
     pub fn a_savoir(&self) -> Vec<String> {
         let etat = magasin(self.relue.etat());
         let mut dits = absents(&etat, &self.source);
+        dits.extend(pas_regardes(&etat, &self.source));
         for d in ses_depots(&etat, &self.source).iter().chain(&self.loin) {
             let quoi = match d.generation() {
                 Ok(Lue::Illisible) => "illisible, il sera refait".to_owned(),
@@ -781,6 +782,21 @@ impl Contenu {
         }
         dits
     }
+}
+
+/// Les autres disques du réseau : cette commande n'a que la clé du sien.
+fn pas_regardes(etat: &Store, source: &Source) -> Vec<String> {
+    let porte = lointain::disque_de(etat, source).map(|d| d.name);
+    let autres = disques(etat).filter(|d| d.lieu.machine().is_none());
+    let autres = autres.filter(|d| Some(&d.name) != porte.as_ref());
+    let dits = autres.map(|d| {
+        format!(
+            "disque « {} », {} : pas regardé ici ; s'il a une copie de l'état plus récente, relancez avec `--depuis` et cette adresse",
+            d.name,
+            Endroit::de(d)
+        )
+    });
+    dits.collect()
 }
 
 /// Disques de cette machine où l'état ne connaît aucune copie, et qui n'en montrent pas.

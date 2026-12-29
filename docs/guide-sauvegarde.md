@@ -67,7 +67,8 @@ Un disque branché au serveur ne protège ni du feu, ni du vol, ni d'un pirate d
 deux, et gardez-en toujours un ailleurs. Avec une seconde machine reliée, copiez aussi
 [sur son disque](reference-sauvegarde.md#sur-le-disque-dune-autre-machine) : la première, même piratée,
 ne peut pas y détruire ses anciennes copies. Sans seconde machine, [un stockage S3](reference-sauvegarde.md#dans-un-stockage-s3)
-fait le même travail. [Un NAS en NFS](reference-sauvegarde.md#sur-un-serveur-nfs) convient aussi, mais un pirate peut y
+fait le même travail, **si le seau garde les anciennes versions et si la clé ne peut pas les effacer** : c'est à
+vous de le régler. [Un NAS en NFS](reference-sauvegarde.md#sur-un-serveur-nfs) convient aussi, mais un pirate peut y
 détruire les copies.
 
 ## 2. Dire quoi copier

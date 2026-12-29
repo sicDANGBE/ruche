@@ -28,7 +28,7 @@ use ruche_reconcile::SecretError;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::rustls::ClientConfig;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::loin::{Porte, Porteur};
 use super::mesure::{BLOC, Garanties, Mesure, milieu};
@@ -87,11 +87,22 @@ impl CheminS3 {
         Some((chemin, secret))
     }
 
-    /// Vrai si c'est le même endroit, quelle que soit la façon d'y aller.
+    /// Vrai si c'est le même endroit, quelle que soit la façon d'y aller. Deux noms d'un
+    /// même serveur ne se reconnaissent pas.
     pub(super) fn meme(&self, autre: &CheminS3) -> bool {
-        let lieu = |c: &CheminS3| (c.adresse.clone(), c.seau.clone(), c.prefixe.clone());
+        let lieu = |c: &CheminS3| (adresse_nue(&c.adresse), c.seau.clone(), c.prefixe.clone());
         lieu(self) == lieu(autre)
     }
+}
+
+/// Une adresse sans ce qui ne change rien : la casse, et le port d'usage.
+pub(crate) fn adresse_nue(adresse: &str) -> String {
+    let a = adresse.to_ascii_lowercase();
+    let port = match a.starts_with("https://") {
+        true => ":443",
+        false => ":80",
+    };
+    a.strip_suffix(port).unwrap_or(&a).to_owned()
 }
 
 impl std::fmt::Display for CheminS3 {
@@ -105,7 +116,7 @@ impl std::fmt::Display for CheminS3 {
 }
 
 /// Clé d'accès à un stockage S3. Effacée de la mémoire après usage.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleS3 {
     id: String,
     secret: String,
@@ -124,6 +135,11 @@ impl std::fmt::Debug for CleS3 {
 }
 
 impl CleS3 {
+    /// Telle qu'un secret la garde.
+    pub(super) fn texte(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!("{}:{}", self.id, self.secret))
+    }
+
     /// Lit `identifiant:clé`, sur une ligne. L'erreur ne la répète pas.
     pub fn comprendre(texte: &[u8]) -> Result<CleS3, String> {
         let texte = std::str::from_utf8(texte).unwrap_or_default().trim();
@@ -158,6 +174,26 @@ impl Coffre {
         CleS3::comprendre(&lu).map_err(|e| non(&format!("secret `{secret}` illisible : {e}")))
     }
 
+    /// Efface les caches des disques S3 qui ne sont plus déclarés.
+    pub fn balayer_caches(&self) {
+        let racine = self.ici.data.join("cache-copies");
+        // Lus avant les noms : un dossier créé entre-temps est d'un disque que l'état connaît.
+        let Ok(la) = dossiers(&racine) else {
+            return;
+        };
+        let connus: BTreeSet<String> = {
+            let state = self.state.read();
+            let s3 = super::service::disques(&state).filter(|d| CheminS3::de(&d.lieu).is_some());
+            s3.map(|d| d.name.to_string()).collect()
+        };
+        // Le verrou est rendu : effacer peut durer.
+        for nom in la.iter().filter(|n| !connus.contains(*n)) {
+            if let Err(e) = std::fs::remove_dir_all(racine.join(nom)) {
+                ruche_journal::warn!("cache de « {nom} » pas effacé : {e}");
+            }
+        }
+    }
+
     /// Dossier où garder ce que chaque copie vers ce dépôt relit. Rien si ce n'est pas un
     /// stockage S3, ou si la place manque :
     /// les copies marchent sans lui.
@@ -169,19 +205,22 @@ impl Coffre {
         let creer = || {
             let mut b = std::fs::DirBuilder::new();
             b.recursive(true).mode(0o700).create(&dossier)?;
-            // Dépôts d'avant un changement de clé, et disques qui ne sont plus déclarés.
-            garder_seul(&siens, |n| n == depot)?;
-            let state = self.state.read();
-            let connus: Vec<&str> = super::service::disques(&state)
-                .map(|d| d.name.as_str())
-                .collect();
-            garder_seul(&racine, |n| connus.contains(&n))?;
+            // Dépôts d'avant un changement de clé.
+            for ancien in dossiers(&siens)?.iter().filter(|n| *n != depot) {
+                std::fs::remove_dir_all(siens.join(ancien))?;
+            }
+            self.balayer_caches();
             let place = rustix::fs::statvfs(&dossier)?;
-            Ok(place.f_bavail * place.f_frsize)
+            let assez = assez(place.f_bavail * place.f_frsize);
+            if !assez {
+                // Il rend sa place à ce qui en manque.
+                std::fs::remove_dir_all(&siens)?;
+            }
+            Ok(assez)
         };
         match creer() {
-            Ok(libre) if libre >= ASSEZ => Some(dossier),
-            Ok(_) => None,
+            Ok(true) => Some(dossier),
+            Ok(false) => None,
             Err(e) => {
                 let e: io::Error = e;
                 ruche_journal::warn!("« {} » : copies sans cache : {e}", d.name);
@@ -191,15 +230,21 @@ impl Coffre {
     }
 }
 
-/// Efface les dossiers de `racine` que `garder` ne retient pas.
-fn garder_seul(racine: &Path, garder: impl Fn(&str) -> bool) -> io::Result<()> {
+/// Vrai si un cache peut rester avec cette place libre.
+fn assez(libre: u64) -> bool {
+    libre >= ASSEZ
+}
+
+/// Noms des dossiers de `racine`.
+fn dossiers(racine: &Path) -> io::Result<Vec<String>> {
+    let mut noms = Vec::new();
     for e in std::fs::read_dir(racine)? {
         let e = e?;
-        if e.file_type()?.is_dir() && !e.file_name().to_str().is_some_and(&garder) {
-            std::fs::remove_dir_all(e.path())?;
+        if e.file_type()?.is_dir() {
+            noms.extend(e.file_name().into_string());
         }
     }
-    Ok(())
+    Ok(noms)
 }
 
 /// Ouvre les connexions que le processus demande, tant qu'on garde le porteur. Rien
@@ -421,14 +466,15 @@ impl Racine<'_> {
         }
     }
 
-    /// Voir [`Disque::a_nous`].
-    fn a_nous(&self) -> Result<(), Echec> {
+    /// Voir [`Disque::a_nous`]. Rend les numéros des dépôts de cette machine.
+    fn a_nous(&self) -> Result<Vec<u64>, Echec> {
         let Some(machine) = self.disque.machine() else {
-            return Ok(());
+            return Ok(vec![]);
         };
         let noms = self.s3.dossiers(&format!("machine-{machine}-"));
         let noms = noms.map_err(|e| self.rate(&e))?;
-        for n in super::processus::numeros(noms.iter().map(String::as_str), machine) {
+        let siens = super::processus::numeros(noms.iter().map(String::as_str), machine);
+        for n in siens.iter().copied() {
             let nom = nom_depot(machine, n);
             if nom != self.disque.depot
                 && let generation::Lue::Numero(n) = self.generation(&nom)?
@@ -437,17 +483,18 @@ impl Racine<'_> {
                 return Err(self.disque.remplacee(n));
             }
         }
-        Ok(())
+        Ok(siens)
     }
 
     /// Avant une copie : le dépôt peut manquer, si rien ne dit qu'il devrait être là.
     fn accueillir(&self) -> Result<(), Echec> {
-        self.a_nous()?;
+        let siens = self.a_nous()?;
         let d = self.disque;
         // Connu, l'ouvrir dira s'il manque : une requête de moins à chaque copie.
         if d.connu || self.present(&d.depot)? {
             return Ok(());
         }
+        d.sans_voisin(siens.first())?;
         let precedent = match &d.precedent {
             Some(p) => self.present(p)?,
             None => true,
@@ -546,7 +593,7 @@ impl Racine<'_> {
                     Versions::Absentes => Some(false),
                     Versions::Inconnues => None,
                 },
-                efface: depot.efface_les_versions().ok(),
+                efface: depot.efface_les_versions().map_err(|e| e.to_string()),
             }),
             a: SystemTime::now(),
         })
