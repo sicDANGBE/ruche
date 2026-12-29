@@ -24,7 +24,21 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ## [Non publié]
 
+## [0.6.0] - 2026-12-29
+
+En bref :
+
+- **Les sauvegardes se font seules**, à l'heure dite, sur un disque, une autre machine du cluster, un
+  stockage S3 ou un NAS. Une copie ratée se réessaie, et votre téléphone le dit.
+- **Plusieurs équipes se partagent une machine** : un quota fixe la part de chacune.
+- **Le dépôt Git fait foi** : ce qui est changé à la main revient au dernier commit.
+- **Moins de coupures** : la nouvelle image arrive avant l'arrêt d'un service à volume.
+
+Lisez **À faire en mettant à jour**, plus bas, avant d'installer.
+
 ### Ajouté
+
+#### Sauvegarder et restaurer
 
 - **Copies à heure fixe** : `heure = "03:00"` et `fuseau = "Europe/Paris"`, ou `toutes_les = "6h"`, dans un
   `disque` pour tout ce qui y va, ou dans `[sauvegarde]` pour un seul service. Machine éteinte ou Ruche
@@ -74,14 +88,23 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   même si ses données sont abîmées. Une horloge qui saute ne vide pas la corbeille. `ruche status` dit
   quand le ménage n'y arrive plus. Au premier ménage, les copies déjà accumulées suivent la même règle.
   [Référence](docs/reference-sauvegarde.md#le-ménage-des-vieilles-copies).
+
+#### Partager la machine entre équipes
+
 - **Un quota par équipe** : `[quota]` dans un `namespace` limite la mémoire et le nombre de projets
   d'une équipe. Son responsable y fait ce qu'il veut ; ce qui prendrait la part des voisins est
   refusé à l'envoi, avec le compte exact. `ruche quota` montre où chacun en est.
   [Guide](docs/guide-demarrage.md#8-partager-la-machine-entre-équipes).
+
+#### Suivre un dépôt Git
+
 - **Le dépôt Git fait foi** : un objet qu'il déclare, changé ou supprimé à la main, est remis comme
   dans le dernier commit en quelques secondes. `ruche depot` montre ce qui l'a été, et ce que le dépôt
   n'a plus. `ruche depot pause <nom>` suspend le suivi pendant un incident, `ruche depot reprendre
   <nom>` le reprend. [Guide](docs/guide-depot-git.md#changer-quelque-chose-à-la-main).
+
+#### Le reste
+
 - `ruche image empreinte <image:étiquette>` donne la ligne à recopier dans un service, sans télécharger
   l'image.
 
@@ -89,6 +112,13 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 - `ports_tcp` d'une équipe vaut pour l'équipe et ses projets réunis, et non plus pour chacun. Les
   ports déjà ouverts restent ; seul un port de plus est refusé.
+- Une mise à jour, demandée ou ordonnée par le maître, laisse finir la copie ou la restauration en cours
+  au lieu de la couper. L'attente est bornée, et dite.
+- `ruche apply` ne prévient plus (`W0248`) quand `vers` nomme le disque d'une autre machine du cluster :
+  la copie y va. Il prévient encore si cette machine n'est pas dans le cluster, et (`W0252`) quand un service
+  commence à se copier chez une autre machine, qui doit d'abord l'accepter.
+- `ruche --sur <machine> disque accepter` est refusé : lancez `sudo ruche disque accepter <nom>` sur la machine
+  qui a le disque. Elle ouvre un de ses dossiers aux autres, un compte à distance ne suffit plus.
 
 ### Corrigé
 
@@ -98,19 +128,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - `ruche restart` ou `ruche tache lancer`, juste après `ruche apply`, pouvait être refusé (`R1531`) par
   l'autre machine du cluster, qui n'avait pas encore reçu la déclaration. Elle l'attend maintenant.
 
-### Changé
-
-- Une mise à jour, demandée ou ordonnée par le maître, laisse finir la copie ou la restauration en cours
-  au lieu de la couper. L'attente est bornée, et dite.
-- `ruche apply` ne prévient plus (`W0248`) quand `vers` nomme le disque d'une autre machine du cluster :
-  la copie y va. Il prévient encore si cette machine n'est pas dans le cluster, et (`W0252`) quand un service
-  commence à se copier chez une autre machine, qui doit d'abord l'accepter.
-- `ruche --sur <machine> disque accepter` est refusé : lancez `sudo ruche disque accepter <nom>` sur la machine
-  qui a le disque. Elle ouvre un de ses dossiers aux autres, un compte à distance ne suffit plus.
-
 ### À faire en mettant à jour
 
-- Dès le premier `disque` de type `s3` ou `nfs`, le premier `heure`, `toutes_les`, `debit_max` ou `part_max` d'un `disque`, ou le premier horaire
+- Lancez `sudo ruche update` sur le **maître** : les autres machines en 0.5.0 suivent, 10 min après.
+  Aucune part n'est demandée si Ruche est déverrouillé.
+- Dès le premier `[quota]`, le premier `disque` de type `s3` ou `nfs`, le premier `heure`, `toutes_les`, `debit_max` ou `part_max` d'un `disque`, ou le premier horaire
   ou `demarrer_apres` dans `[sauvegarde]`, l'état ne se relit plus avec une 0.5 : **y revenir devient impossible**, même après les
   avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas en 0.6.0.
 - Tant que rien de cette liste n'a servi, revenir à la 0.5.0 : `sudo systemctl stop ruche ruche-entree`, puis son
@@ -120,8 +142,6 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Un service nommait déjà dans `vers` le disque d'une autre machine du cluster ? Sur celle-ci, lancez
   `sudo ruche disque accepter <nom>` : rien n'y part avant.
 - Une 0.3 ou une 0.4 passe d'abord par la 0.5.
-- Dès le premier `[quota]`, l'état ne se relit plus avec la 0.5.0 : revenir en arrière devient
-  impossible. Dans un cluster, Ruche le refuse (`R1523`) tant qu'une machine n'est pas à jour.
 
 ## [0.5.0] - 2026-12-28
 
@@ -591,7 +611,8 @@ Première version publiée, pour x86_64 et ARM 64 bits, sur une seule machine.
 - **Débogage** : `ruche debug` ouvre des outils à côté d'un service, sans y toucher.
 - **Depuis Kubernetes** : un guide et un inventaire pour recréer ses services.
 
-[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.5.0...main
+[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.6.0...main
+[0.6.0]: https://github.com/sicDANGBE/ruche/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sicDANGBE/ruche/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sicDANGBE/ruche/compare/v0.2.0...v0.3.0
