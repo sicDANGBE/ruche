@@ -294,8 +294,8 @@ fn debuter(
 ) -> Result<Nouvelle, Echec> {
     let mut tout = Revenu::default();
     let uid = |id: u32| o.base_uid.saturating_add(id);
-    for nom in &o.volumes {
-        let (vers, atelier) = ouvrir_deux(racine, o, nom)?;
+    for (nom, inode) in &o.volumes {
+        let (vers, atelier) = ouvrir_deux(racine, o, nom, *inode)?;
         let tot = siens(&o.tot, nom);
         let deja = tout.octets;
         let r = depot.rendre_debut(&o.id, (nom, &tot), (vers, atelier), &uid, &mut |f, t| {
@@ -326,8 +326,10 @@ fn suivre(
 ) -> Result<Nouvelle, Echec> {
     let mut tout = Progres::default();
     let uid = |id: u32| o.base_uid.saturating_add(id);
-    for nom in &o.volumes {
-        let ou = ouvrir_deux(racine, o, nom)?;
+    #[cfg(test)]
+    super::tests::attendre_la_source(&racine.join(TOUT));
+    for (nom, inode) in &o.volumes {
+        let ou = ouvrir_deux(racine, o, nom, *inode)?;
         let tot = siens(&o.tot, nom);
         let (fichiers, octets) = (tout.fichiers, tout.octets);
         let r = depot.rendre_suite(&o.id, (nom, &tot), ou, &uid, &mut |f, t| {
@@ -337,6 +339,8 @@ fn suivre(
         tout.fichiers += r.fichiers;
         tout.octets += r.octets;
         tout.laisses += r.laisses;
+        tout.disparus.extend(r.disparus);
+        tout.disparus_total += r.disparus_total;
         tout.manquants_total += r.manquants_total;
         tout.manquants.extend(r.manquants);
         tout.manquants.truncate(NOMS);
@@ -351,9 +355,21 @@ fn siens(tot: &[String], volume: &str) -> Vec<String> {
     siens.cloned().collect()
 }
 
-fn ouvrir_deux(racine: &Path, o: &EnDeux, nom: &str) -> Result<(OwnedFd, OwnedFd), Echec> {
+fn ouvrir_deux(
+    racine: &Path,
+    o: &EnDeux,
+    nom: &str,
+    inode: Option<u64>,
+) -> Result<(OwnedFd, OwnedFd), Echec> {
     let atelier = racine.join(&o.ateliers).join(nom);
-    Ok((ouvrir_volume(&racine.join(nom))?, ouvrir_volume(&atelier)?))
+    let volume = ouvrir_volume(&racine.join(nom))?;
+    // Sur ce qui est ouvert, et non sur le chemin : il ne changera plus.
+    let vu = rustix::fs::fstat(&volume).map_err(interne)?.st_ino;
+    if inode.is_some_and(|i| i != vu) {
+        let texte = format!("le volume `{nom}` a été remplacé : rien n'y est écrit");
+        return Err(Echec::new("R1728", texte));
+    }
+    Ok((volume, ouvrir_volume(&atelier)?))
 }
 
 fn ouvrir_volume(chemin: &Path) -> Result<OwnedFd, Echec> {
@@ -366,6 +382,28 @@ fn ouvrir_volume(chemin: &Path) -> Result<OwnedFd, Echec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un autre volume a pris la place pendant qu'on ouvrait la copie.
+    #[test]
+    fn replaced_volume_is_never_filled() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        for nom in ["v", "ateliers/v"] {
+            std::fs::create_dir_all(d.path().join(nom)).unwrap();
+        }
+        let ino = std::fs::metadata(d.path().join("v")).unwrap().ino();
+        let o = EnDeux {
+            id: "ab".into(),
+            base_uid: 0,
+            tot: vec![],
+            volumes: vec![],
+            ateliers: "ateliers".into(),
+            suite: true,
+        };
+        assert!(ouvrir_deux(d.path(), &o, "v", Some(ino)).is_ok());
+        let e = ouvrir_deux(d.path(), &o, "v", Some(ino + 1)).unwrap_err();
+        assert!(e.texte.contains("remplacé"), "{e}");
+    }
 
     /// Le disque plein et le quota du volume demandent de la place, pas une autre
     /// copie.

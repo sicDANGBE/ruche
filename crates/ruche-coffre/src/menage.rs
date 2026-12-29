@@ -51,6 +51,8 @@ pub struct Regle {
     pub acceptes: BTreeMap<String, SystemTime>,
     /// Blocs abîmés auxquels on renonce, par service : [`Abime`].
     pub renonces: BTreeSet<(String, Empreinte)>,
+    /// Copies à ne pas retirer, par leur numéro : une restauration y revient.
+    pub proteges: BTreeSet<String>,
 }
 
 impl Regle {
@@ -63,6 +65,7 @@ impl Regle {
             mois: 6,
             acceptes: BTreeMap::new(),
             renonces: BTreeSet::new(),
+            proteges: BTreeSet::new(),
         }
     }
 }
@@ -272,7 +275,9 @@ fn trier(vues: &[Vue], regle: Regle, maintenant: SystemTime) -> Result<Tri, Coff
             continue;
         }
         let garder = gardees(&copies, &regle)?;
-        let partent = copies.iter().filter(|v| !garder.contains(&v.id));
+        let protege = |v: &Vue| regle.proteges.contains(&v.id.to_string());
+        let partent = copies.iter();
+        let partent = partent.filter(|v| !garder.contains(&v.id) && !protege(v));
         retires.extend(partent.map(|v| Retire {
             id: v.id,
             service: service.to_owned(),

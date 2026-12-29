@@ -2,9 +2,11 @@
 //!
 //! La première partie d'une restauration a rempli des volumes neufs, avec tous leurs
 //! dossiers et les fichiers voulus tôt, puis les a échangés comme d'ordinaire
-//! ([`super::reprise`]). Un [`Reste`] dit ce qui manque encore, à quels volumes. Tant que
-//! ces volumes sont en place, une tâche par service relance `ruche __coffre`, qui finit de
-//! les remplir ; ailleurs (`--annuler`, une autre restauration), le reste dort.
+//! ([`super::reprise`]). Un [`Reste`] dit ce qui manque encore à un volume. Tant que ce
+//! volume est en place, une tâche par service relance `ruche __coffre`, qui finit de le
+//! remplir ; ailleurs (`--annuler`, une autre restauration), son reste dort, et le ménage
+//! garde la copie d'où il vient. Ce qui n'a pas pu arriver devient une [`Perte`] : dite, et
+//! comptée dans chaque copie du service, jusqu'à `--renoncer`.
 //!
 //! ```text
 //! volumes/_gardes/<projet_service>/<n>/.suite/<volume>    atelier, juste après l'échange
@@ -14,13 +16,13 @@
 //! L'atelier dit lui-même où en est la suite (`Depot::rendre_suite`) : rien d'ici ne
 //! s'écrit pour chaque fichier, et une coupure n'importe où ne perd rien.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use ruche_cli::jour;
-use ruche_coffre::Progres;
+use ruche_coffre::{NonCopie, Progres};
 use ruche_config::ServiceSpec;
 use ruche_core::human;
 use serde::{Deserialize, Serialize};
@@ -30,26 +32,35 @@ use tokio::sync::watch;
 use super::Echec;
 use super::hote::Atelier;
 use super::processus::{EnDeux, Nouvelle, Ordre, TOUT, Usage};
-use super::reprise::{self, ATELIERS, Echange, Lieux, Reprise, cle, nom};
+use super::reprise::{ATELIERS, Echange, Lieux, Perte, Reprise, cle, nom};
 use super::restaurer::{Coupure, Depuis, Place, Poste};
-use super::service::{Coffre, cle_objet, duree, interne, refus};
+use super::service::{Coffre, Enfant, cle_objet, duree, interne, refus};
 
 /// Où une suite en était, dans l'état local : à montrer si le disque n'est plus là.
 const PREFIXE: &str = "coffre/reste/";
 /// Entre deux écritures de cet endroit.
 const NOTER: std::time::Duration = std::time::Duration::from_secs(60);
+/// Un dossier que le service a ôté avant l'arrivée de ses fichiers.
+const DISPARU: &str =
+    "dossier effacé, déplacé ou remplacé par le service avant l'arrivée de ses fichiers";
+/// Titres d'alerte.
+const EN_COURS: &str = "restauration pas finie, aucune copie du service pendant ce temps";
+const PERDUS: &str = "des fichiers d'une restauration ne sont pas revenus";
+/// Fichiers perdus nommés, au plus.
+const NOMS: usize = 100;
 /// Attente la plus longue entre deux essais, en nombre de la plus courte.
 const PLUS_TARD: u32 = 20;
 /// Ce qu'il faut de temps pour qu'un débit veuille dire quelque chose.
 const MESURE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Ce qui doit encore arriver dans des volumes restaurés.
+/// Ce qui doit encore arriver dans un volume restauré.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reste {
     /// Garde de l'échange qui les a mis en place : elle nomme aussi l'atelier.
     pub numero: u64,
-    /// Volumes à finir, et leur inode : il les suit partout.
-    pub volumes: Vec<(String, u64)>,
+    /// Volume à finir, et son inode : il le suit partout.
+    pub volume: String,
+    pub inode: u64,
     /// Dépôt d'où vient la copie.
     pub depuis: Depuis,
     /// Numéro de la copie.
@@ -68,6 +79,7 @@ pub struct Reste {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Vue {
     numero: u64,
+    volume: String,
     fichiers: u64,
     octets: u64,
     /// Octets par seconde, depuis le dernier départ.
@@ -82,7 +94,9 @@ struct Vue {
 #[derive(Debug, Default)]
 pub(super) struct Restes {
     travaux: Mutex<BTreeMap<String, Travail>>,
-    vues: Mutex<BTreeMap<String, Vue>>,
+    vues: Mutex<BTreeMap<String, Vec<Vue>>>,
+    /// Échanges et renoncements qui attendent, ou tiennent : aucune suite ne part.
+    suspendus: Mutex<BTreeMap<String, usize>>,
 }
 
 /// Tâche en cours.
@@ -120,30 +134,36 @@ pub(super) struct Suspendue<'a> {
 
 impl Drop for Suspendue<'_> {
     fn drop(&mut self) {
+        {
+            let mut suspendus = tenir(&self.coffre.restes.suspendus);
+            if let Some(n) = suspendus.get_mut(&self.service) {
+                *n -= 1;
+                if *n == 0 {
+                    suspendus.remove(&self.service);
+                }
+            }
+        }
         self.coffre.lancer_reste(&self.service);
     }
 }
 
 impl Reste {
-    /// Le même, pour les volumes que cet échange met en place.
+    /// Le même, pour le volume que cet échange met en place.
     pub(super) fn poser(&self, e: &Echange) -> Reste {
-        let inode = |v: &str| {
-            let m = e.mouvements.iter().find(|m| m.volume == v);
-            m.and_then(|m| m.neuf).unwrap_or_default()
-        };
-        let volumes = self.volumes.iter().map(|(v, _)| (v.clone(), inode(v)));
+        let m = e.mouvements.iter().find(|m| m.volume == self.volume);
         Reste {
             numero: e.garde,
-            volumes: volumes.collect(),
+            inode: m.and_then(|m| m.neuf).unwrap_or_default(),
             ..self.clone()
         }
     }
 
-    /// Phrase pour `ruche status`, `ruche restaurer` et une copie refusée.
+    /// Phrase pour `ruche status`, `ruche restaurer` et une copie refusée. Ce qui précède
+    /// « ; » nomme l'alerte : rien n'y change en route.
     fn dire(&self, vue: &Vue) -> String {
         let octets = self.octets.saturating_sub(vue.octets);
         let mut dit = format!(
-            "restauration de la copie du {} pas finie : il manque encore {} sur {} ({} fichier(s))",
+            "{EN_COURS} ; de celle du {}, il manque encore {} sur {} ({} fichier(s))",
             jour(self.date),
             human(octets),
             human(self.octets),
@@ -187,40 +207,83 @@ impl Coffre {
         Lieux::new(&self.hote.racine(), service)
     }
 
-    /// La suite des volumes en place, et où elle en est.
+    /// Ce qui arrive encore dans chaque volume en place, et où cela en est.
+    fn restes_de(&self, service: &str) -> Vec<(Reste, Vue)> {
+        let Ok(note) = self.notes.lire(service) else {
+            return vec![];
+        };
+        let lieux = self.lieux(service);
+        let actifs = note.actifs(&lieux).into_iter();
+        actifs.map(|r| (r.clone(), self.vue(service, r))).collect()
+    }
+
+    /// Le tout, additionné.
     fn reste_de(&self, service: &str) -> Option<(Reste, Vue)> {
-        let note = self.notes.lire(service).ok()?;
-        let reste = note.actif(&self.lieux(service))?.clone();
-        let vue = self.vue(service, &reste);
-        Some((reste, vue))
+        self.restes_de(service).into_iter().reduce(|a, b| {
+            let ((mut r, mut v), (r2, v2)) = (a, b);
+            r.fichiers += r2.fichiers;
+            r.octets = r.octets.saturating_add(r2.octets);
+            r.date = r.date.min(r2.date);
+            v.fichiers += v2.fichiers;
+            v.octets = v.octets.saturating_add(v2.octets);
+            v.debit = v.debit.or(v2.debit);
+            v.erreur = v.erreur.or(v2.erreur);
+            (r, v)
+        })
     }
 
     fn vue(&self, service: &str, r: &Reste) -> Vue {
+        let sienne = |v: &&Vue| v.numero == r.numero && v.volume == r.volume;
         let mut vues = tenir(&self.restes.vues);
-        if let Some(v) = vues.get(service).filter(|v| v.numero == r.numero) {
+        let ici = vues.entry(service.to_owned()).or_default();
+        if let Some(v) = ici.iter().find(sienne) {
             return v.clone();
         }
-        let lue = self.ici.local.lire(&format!("{PREFIXE}{service}"));
-        let lue = lue.ok().flatten();
-        let lue = lue.and_then(|b| serde_json::from_slice::<Vue>(&b).ok());
-        let v = lue.filter(|v| v.numero == r.numero).unwrap_or(Vue {
+        let lues = self.ici.local.lire(&format!("{PREFIXE}{service}"));
+        let lues = lues.ok().flatten().unwrap_or_default();
+        let lues: Vec<Vue> = serde_json::from_slice(&lues).unwrap_or_default();
+        let v = lues.iter().find(sienne).cloned().unwrap_or_else(|| Vue {
             numero: r.numero,
+            volume: r.volume.clone(),
             ..Vue::default()
         });
-        vues.insert(service.to_owned(), v.clone());
+        ici.push(v.clone());
         v
     }
 
-    fn voir(&self, service: &str, f: impl FnOnce(&mut Vue)) {
-        if let Some(v) = tenir(&self.restes.vues).get_mut(service) {
+    fn voir(&self, service: &str, r: &Reste, f: impl FnOnce(&mut Vue)) {
+        let mut vues = tenir(&self.restes.vues);
+        let vues = vues.get_mut(service).into_iter().flatten();
+        let mut siennes = vues.filter(|v| v.numero == r.numero && v.volume == r.volume);
+        if let Some(v) = siennes.next() {
             f(v);
+        }
+    }
+
+    fn oublier_vue(&self, service: &str, r: &Reste) {
+        if let Some(vues) = tenir(&self.restes.vues).get_mut(service) {
+            vues.retain(|v| v.numero != r.numero || v.volume != r.volume);
+        }
+    }
+
+    /// Montre pourquoi la suite attend, et le dit une fois au journal, pas à chaque essai.
+    fn attendre_dit(&self, service: &str, r: &Reste, pourquoi: &Echec) {
+        let mut connue = false;
+        self.voir(service, r, |v| {
+            connue = v.erreur.as_ref().is_some_and(|e| e.texte == pourquoi.texte);
+            v.debit = None;
+            v.erreur = Some(pourquoi.sans_detail());
+        });
+        if !connue {
+            ruche_journal::warn!("{service} : suite de la restauration en attente : {pourquoi}");
         }
     }
 
     /// Pour la suite d'après un redémarrage. Manquée, l'atelier le dira.
     fn noter_vue(&self, service: &str) {
-        let vue = tenir(&self.restes.vues).get(service).cloned();
-        let octets = vue.and_then(|v| serde_json::to_vec(&v).ok());
+        let vues = tenir(&self.restes.vues).get(service).cloned();
+        let vues = vues.filter(|v| !v.is_empty());
+        let octets = vues.and_then(|v| serde_json::to_vec(&v).ok());
         let octets = octets.unwrap_or_default();
         if let Err(e) = (self.ici.local).ecrire(&format!("{PREFIXE}{service}"), &octets) {
             ruche_journal::warn!("{service} : suite d'une restauration non notée : {e}");
@@ -235,8 +298,11 @@ impl Coffre {
         if self.reste_de(service).is_none() || tokio::runtime::Handle::try_current().is_err() {
             return;
         }
+        // Avant `travaux` : qui suspend compte d'abord, puis regarde les travaux.
+        let suspendus = tenir(&self.restes.suspendus);
         let mut travaux = tenir(&self.restes.travaux);
-        if travaux.contains_key(service) || *self.arret.borrow() {
+        let occupe = suspendus.contains_key(service) || travaux.contains_key(service);
+        if occupe || *self.arret.borrow() {
             return;
         }
         let (arret, vu) = watch::channel(false);
@@ -251,56 +317,78 @@ impl Coffre {
         });
     }
 
-    /// Arrête la suite d'un service, et attend que plus rien ne touche à ses volumes.
-    /// À appeler sous le tour du service.
-    pub(super) async fn suspendre_reste(&self, service: &str) -> Suspendue<'_> {
+    /// Arrête la suite d'un service, et attend que plus rien ne touche à ses volumes. Un
+    /// processus pris dans un disque figé n'est pas sorti : rien ne doit bouger, et c'est
+    /// l'erreur. À appeler sous le tour du service.
+    pub(super) async fn suspendre_reste(&self, service: &str) -> Result<Suspendue<'_>, Echec> {
+        *tenir(&self.restes.suspendus)
+            .entry(service.to_owned())
+            .or_default() += 1;
+        let suspendue = Suspendue {
+            coffre: self,
+            service: service.to_owned(),
+        };
         let fin = tenir(&self.restes.travaux).get(service).map(|t| {
             t.arret.send_replace(true);
             t.fin.clone()
         });
-        if let Some(mut fin) = fin {
-            while fin.changed().await.is_ok() {}
+        let Some(mut fin) = fin else {
+            return Ok(suspendue);
+        };
+        let sortie = async { while fin.changed().await.is_ok() {} };
+        if tokio::time::timeout(self.delais.suite_fin, sortie)
+            .await
+            .is_ok()
+        {
+            return Ok(suspendue);
         }
-        Suspendue {
-            coffre: self,
-            service: service.to_owned(),
+        // Quand il sortira enfin, elle reprendra.
+        if let Some(moi) = self.moi.upgrade() {
+            let service = service.to_owned();
+            tokio::spawn(async move {
+                while fin.changed().await.is_ok() {}
+                moi.lancer_reste(&service);
+            });
         }
+        Err(Echec::new(
+            "R1720",
+            format!(
+                "la suite de la restauration précédente ne s'arrête pas : un disque ne répond plus depuis {} ; rien n'a bougé",
+                duree(self.delais.suite_fin)
+            ),
+        ))
     }
 
     async fn tourner_reste(&self, service: &str, suspendu: watch::Receiver<bool>) {
         let ferme = self.arret.subscribe();
         let mut arret = Arret { suspendu, ferme };
         let mut attente = self.delais.suite;
-        loop {
-            let avant = self.reste_de(service).map(|(_, v)| v.fichiers);
-            let pourquoi = match self.passer_reste(service, &mut arret).await {
+        for tour in 0.. {
+            // Chacun son tour : un volume qui attend n'arrête pas les autres.
+            let restes = self.restes_de(service);
+            let Some((reste, vue)) = restes.get(tour % restes.len().max(1)) else {
+                return;
+            };
+            let pourquoi = match self.passer_reste(service, reste, &mut arret).await {
                 Ok(None) => return,
-                Ok(Some((reste, fait))) => {
+                Ok(Some(fait)) => {
                     let fini = tokio::select! {
-                        r = self.finir_reste(service, &reste, &fait) => r,
+                        r = self.finir_reste(service, reste, &fait) => r,
                         () = arret.attendre() => return,
                     };
                     match fini {
-                        Ok(()) => return,
+                        Ok(()) => {
+                            attente = self.delais.suite;
+                            continue;
+                        }
                         Err(e) => e,
                     }
                 }
                 Err(e) => e,
             };
-            // Dit une fois au journal, et non à chaque essai.
-            let mut connue = false;
-            self.voir(service, |v| {
-                connue = v.erreur.as_ref() == Some(&pourquoi);
-                v.debit = None;
-                v.erreur = Some(pourquoi.sans_detail());
-            });
-            if !connue {
-                ruche_journal::warn!(
-                    "{service} : suite de la restauration en attente : {pourquoi}"
-                );
-            }
+            self.attendre_dit(service, reste, &pourquoi);
             // Des fichiers sont passés : le disque répond, l'attente repart de zéro.
-            attente = match self.reste_de(service).map(|(_, v)| v.fichiers) > avant {
+            attente = match self.vue(service, reste).fichiers > vue.fichiers {
                 true => self.delais.suite,
                 false => (attente * 2).min(self.delais.suite * PLUS_TARD),
             };
@@ -311,65 +399,78 @@ impl Coffre {
         }
     }
 
-    /// Un passage de la suite, jusqu'au bout si rien ne l'arrête. Rien : il n'y en a plus,
-    /// ou on l'arrête.
+    /// Un passage de la suite d'un volume, jusqu'au bout si rien ne l'arrête. Rien : on
+    /// l'arrête, ou son service n'est plus là. Le processus est toujours sorti au retour :
+    /// deux n'écrivent jamais dans un même atelier.
     async fn passer_reste(
         &self,
         service: &str,
+        reste: &Reste,
         arret: &mut Arret,
-    ) -> Result<Option<(Reste, Progres)>, Echec> {
+    ) -> Result<Option<Progres>, Echec> {
         let _en_cours = self.entrer().await?;
-        let note = self.notes.lire(service)?;
         let lieux = self.lieux(service);
-        let (Some(k), Some(reste)) = (cle(service), note.actif(&lieux).cloned()) else {
-            return Ok(None);
-        };
         // Effacé, ou parti sur une autre machine : la suite l'attend.
-        let Ok(s) = self.service(&k) else {
+        let Some(Ok(s)) = cle(service).map(|k| self.service(&k)) else {
             return Ok(None);
         };
-        let _ = self.vue(service, &reste);
+        let (n, v) = (reste.numero, &reste.volume);
+        // Hors du choix qui suit : abandonné, il bougerait encore après nous.
+        let l = lieux.clone();
+        let range = tokio::task::spawn_blocking(move || l.ranger_atelier(n));
+        range.await.map_err(interne)??;
         let ouvrir = async {
-            let (l, n) = (lieux.clone(), reste.numero);
-            let range = tokio::task::spawn_blocking(move || l.ranger_atelier(n));
-            range.await.map_err(interne)??;
-            let ateliers = reste.volumes.iter().map(|(v, _)| Atelier {
+            let atelier = Atelier {
                 volume: lieux.en_place(v),
                 atelier: lieux.atelier(n).join(v),
-            });
-            let base_uid = self.hote.ateliers(&s, ateliers.collect()).await?;
+            };
+            let base_uid = self.hote.ateliers(&s, vec![atelier]).await?;
             let tout = vec![(TOUT.to_owned(), lieux.en_place(""))];
-            let mut e = (self.relire(&reste.depuis, Usage::Suivre, tout, None)).await?;
-            let ordre = Ordre::RendreEnDeux(EnDeux {
-                id: reste.copie.clone(),
-                base_uid,
-                tot: reste.tot.clone(),
-                volumes: reste.volumes.iter().map(|(v, _)| v.clone()).collect(),
-                ateliers: PathBuf::from(ATELIERS).join(n.to_string()),
-                suite: true,
-            });
-            e.dire(&ordre).await?;
-            Ok(e)
+            let e = self.relire(&reste.depuis, Usage::Suivre, tout, None);
+            Ok((e.await?, base_uid))
         };
-        let mut e = tokio::select! {
+        // Rien n'est encore demandé au processus : l'abandonner suffit.
+        let (mut e, base_uid) = tokio::select! {
             r = ouvrir => r?,
             () = arret.attendre() => return Ok(None),
         };
+        let ordre = Ordre::RendreEnDeux(EnDeux {
+            id: reste.copie.clone(),
+            base_uid,
+            tot: reste.tot.clone(),
+            volumes: vec![(v.clone(), Some(reste.inode))],
+            ateliers: PathBuf::from(ATELIERS).join(n.to_string()),
+            suite: true,
+        });
+        let fait = match e.dire(&ordre).await {
+            Ok(()) => tokio::select! {
+                r = self.ecouter(service, reste, &mut e) => r.map(Some),
+                () = arret.attendre() => Ok(None),
+            },
+            Err(x) => Err(x),
+        };
+        if let Err(x) = &fait {
+            self.attendre_dit(service, reste, x);
+        }
+        e.arreter().await;
+        fait
+    }
+
+    /// Suit ce que le processus dit, jusqu'à la fin.
+    async fn ecouter(
+        &self,
+        service: &str,
+        reste: &Reste,
+        e: &mut Enfant,
+    ) -> Result<Progres, Echec> {
         let mut depart: Option<(Instant, u64)> = None;
         let mut notee = Instant::now();
         loop {
-            let lu = tokio::select! {
-                r = e.lire() => r,
-                () = arret.attendre() => {
-                    e.sortir().await;
-                    return Ok(None);
-                }
-            };
-            match lu {
+            match e.lire().await {
                 Ok(Nouvelle::Passes(fichiers, octets)) => {
                     let (debut, premiers) = *depart.get_or_insert((Instant::now(), octets));
                     let temps = debut.elapsed();
-                    self.voir(service, |v| {
+                    self.voir(service, reste, |v| {
                         (v.fichiers, v.octets, v.erreur) = (fichiers, octets, None);
                         v.debit = (temps >= MESURE).then(|| {
                             let passes = octets.saturating_sub(premiers) as u128;
@@ -381,10 +482,7 @@ impl Coffre {
                         self.noter_vue(service);
                     }
                 }
-                Ok(Nouvelle::Suivie(fait)) => {
-                    e.sortir().await;
-                    return Ok(Some((reste, fait)));
-                }
+                Ok(Nouvelle::Suivie(fait)) if fait.fini => return Ok(fait),
                 r => return Err(refus(r)),
             }
         }
@@ -394,27 +492,45 @@ impl Coffre {
     async fn finir_reste(&self, service: &str, r: &Reste, fait: &Progres) -> Result<(), Echec> {
         let _tour = self.file(&format!("service {service}")).lock_owned().await;
         let mut note = self.notes.lire(service)?;
-        note.restes.retain(|x| x.numero != r.numero);
-        if fait.manquants_total > 0
-            && let Some(g) = note.gardes.iter_mut().find(|g| g.numero == r.numero)
-        {
-            g.manques = Some(reprise::Manques {
-                copie: r.date,
-                total: fait.manquants_total,
-                fichiers: fait.manquants.clone(),
+        note.restes.retain(|x| x != r);
+        let total = fait.manquants_total + fait.disparus_total;
+        if total > 0 {
+            let disparus = fait.disparus.iter().map(|d| NonCopie {
+                chemin: d.clone(),
+                raison: DISPARU.into(),
+            });
+            let fichiers = disparus.chain(fait.manquants.iter().cloned());
+            note.pertes.push(Perte {
+                volume: r.volume.clone(),
+                inode: r.inode,
+                copie: r.copie.clone(),
+                date: r.date,
+                total,
+                fichiers: fichiers.take(NOMS).collect(),
             });
         }
+        // D'abord la note : sans elle, l'atelier dit encore où l'on en est.
         self.notes.ecrire(service, &note)?;
-        self.lieux(service).jeter_atelier(r.numero);
-        tenir(&self.restes.vues).remove(service);
+        self.jeter_atelier(service, &note, r);
         ruche_journal::info!(
-            "{service} : restauration finie, {} fichier(s) arrivés après le démarrage, {} laissés comme le service les a voulus, {} manquants",
-            fait.fichiers
-                .saturating_sub(fait.laisses + fait.manquants_total),
+            "{service} : volume `{}` {}, {} fichier(s) arrivés après le démarrage, {} laissés comme le service les a écrits, {total} manquants",
+            r.volume,
+            match total {
+                0 => "rendu en entier",
+                _ => "pas rendu en entier",
+            },
+            fait.fichiers.saturating_sub(fait.laisses + total),
             fait.laisses,
-            fait.manquants_total
         );
         Ok(())
+    }
+
+    /// L'atelier de ce volume ne sert plus. Les autres du même échange, peut-être.
+    fn jeter_atelier(&self, service: &str, note: &Reprise, r: &Reste) {
+        let partage = note.restes.iter().any(|x| x.numero == r.numero);
+        let sien = partage.then_some(r.volume.as_str());
+        self.lieux(service).jeter_atelier(r.numero, sien);
+        self.oublier_vue(service, r);
     }
 
     /// `--renoncer` : garde les volumes tels qu'ils sont, sans attendre le reste.
@@ -432,24 +548,43 @@ impl Coffre {
                 format!("rien à quoi renoncer : aucun fichier de `{service}` n'est attendu"),
             )
         };
-        let (reste, vue) = self.reste_de(&service).ok_or_else(rien)?;
-        let mut v = reste.json(&vue);
+        let lieux = self.lieux(&service);
+        // Ce qui a été montré, et rien d'autre.
+        let voulus = |note: &Reprise| -> (Vec<Reste>, Vec<Perte>) {
+            let restes = note.actifs(&lieux).into_iter().cloned();
+            let pertes = note.pertes(&lieux).into_iter().cloned();
+            (restes.collect(), pertes.collect())
+        };
+        let montres = voulus(&self.notes.lire(&service)?);
+        let premiere = montres.1.first();
+        let mut v = match (self.reste_de(&service), premiere) {
+            (Some((reste, vue)), _) => reste.json(&vue),
+            (None, Some(p)) => json!({ "copie": p.copie, "date": p.date }),
+            (None, None) => return Err(rien()),
+        };
         v["proposition"] = json!("renoncer");
         v["service"] = json!(service);
+        v["manquants_total"] = json!(montres.1.iter().map(|p| p.total).sum::<u64>());
         self.demander(&v, poste, coupure, place).await?;
         let arret = coupure.arret.clone();
         let _tour = self.tour(&service, poste, arret).await?;
-        let _suite = self.suspendre_reste(&service).await;
+        let _suite = self.suspendre_reste(&service).await?;
         let mut note: Reprise = self.notes.lire(&service)?;
-        if note.actif(&self.lieux(&service)).map(|r| r.numero) != Some(reste.numero) {
-            return Err(rien());
+        // Entre-temps, la suite a pu finir : ce qui a manqué alors n'a pas été montré.
+        if voulus(&note) != montres {
+            return Err(Echec::new(
+                "R1736",
+                "la restauration a avancé pendant la question : regardez `ruche sauvegarde`, puis relancez",
+            ));
         }
-        note.restes.retain(|r| r.numero != reste.numero);
+        note.restes.retain(|r| !montres.0.contains(r));
+        note.pertes.retain(|p| !montres.1.contains(p));
         self.notes.ecrire(&service, &note)?;
-        self.lieux(&service).jeter_atelier(reste.numero);
-        tenir(&self.restes.vues).remove(&service);
+        for r in &montres.0 {
+            self.jeter_atelier(&service, &note, r);
+        }
         Ok(json!({
-            "fait": "le reste de la restauration n'arrivera pas ; les copies reprennent, sans ces fichiers"
+            "fait": "ces fichiers n'arriveront pas ; les copies reprennent, sans eux"
         }))
     }
 
@@ -461,16 +596,62 @@ impl Coffre {
         }
     }
 
-    /// Ce qui arrive encore à ce service, en une phrase.
-    pub(super) fn reste_dit(&self, service: &str) -> Option<String> {
-        self.reste_de(service).map(|(r, v)| r.dire(&v))
+    /// Ce qui arrive encore à chaque volume de ce service, en une phrase.
+    pub(super) fn restes_dits(&self, service: &str) -> Vec<(String, String)> {
+        let restes = self.restes_de(service).into_iter();
+        restes
+            .map(|(r, v)| (r.volume.clone(), r.dire(&v)))
+            .collect()
     }
 
-    /// Vrai si une suite lit une copie de ce disque : le ménage pourrait la retirer.
-    pub(super) fn reste_sur(&self, disque: &str) -> bool {
-        let tous = self.restes_ici();
-        tous.iter()
-            .any(|(_, r, _)| r.depuis.disque.name.as_str() == disque)
+    /// Vrai si une suite lit une copie de ce disque.
+    pub(super) fn reste_sur(&self, disque: &str) -> Result<bool, Echec> {
+        for s in self.notes.services()? {
+            let (note, lieux) = (self.notes.lire(&s)?, self.lieux(&s));
+            let mut actifs = note.actifs(&lieux).into_iter();
+            if actifs.any(|r| r.depuis.disque.name.as_str() == disque) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Copies dont une suite a besoin, même en sommeil : `--annuler` peut y revenir.
+    pub(super) fn proteges(&self) -> Result<BTreeSet<String>, Echec> {
+        let mut copies = BTreeSet::new();
+        for s in self.notes.services()? {
+            copies.extend(self.notes.lire(&s)?.restes.into_iter().map(|r| r.copie));
+        }
+        Ok(copies)
+    }
+
+    /// Ce qu'une copie de ce service n'aura pas, faute d'être revenu : les premiers, et
+    /// leur nombre.
+    pub(super) fn manquants_de(&self, service: &str) -> Result<(Vec<NonCopie>, u64), Echec> {
+        let note = self.notes.lire(service)?;
+        let (mut noms, mut total) = (vec![], 0);
+        for p in note.pertes(&self.lieux(service)) {
+            total += p.total;
+            noms.extend(p.fichiers.iter().map(|f| NonCopie {
+                chemin: f.chemin.clone(),
+                raison: format!("pas revenu de la copie du {} : {}", jour(p.date), f.raison),
+            }));
+        }
+        Ok((noms, total))
+    }
+
+    /// Ce qui n'est pas revenu, en une phrase.
+    pub(super) fn perte_dite(&self, service: &str) -> Option<String> {
+        let (ns, nom) = service.rsplit_once('/')?;
+        let note = self.notes.lire(service).ok()?;
+        let lieux = self.lieux(service);
+        let pertes = note.pertes(&lieux);
+        let premiere = pertes.first()?;
+        let total: u64 = pertes.iter().map(|p| p.total).sum();
+        Some(format!(
+            "{PERDUS} ; {total} fichier(s) de la copie du {} : `ruche sauvegarde` les nomme, et les copies se disent incomplètes jusqu'à `ruche restaurer {nom} -n {ns} --renoncer`",
+            jour(premiere.date)
+        ))
     }
 
     /// Octets que les suites vont encore écrire.
@@ -493,29 +674,25 @@ impl Coffre {
     pub(super) fn reste_json(&self, service: &str) -> [Value; 2] {
         let reste = self.reste_de(service).map(|(r, v)| r.json(&v));
         let note = self.notes.lire(service).unwrap_or_default();
-        [json!(reste), json!(note.manques())]
+        let lieux = self.lieux(service);
+        let pertes = note.pertes(&lieux);
+        let manques = pertes.first().map(|p| {
+            json!({
+                "copie": p.date,
+                "total": pertes.iter().map(|p| p.total).sum::<u64>(),
+                "fichiers": pertes.iter().flat_map(|p| &p.fichiers).take(NOMS).collect::<Vec<_>>(),
+            })
+        });
+        [json!(reste), json!(manques)]
     }
 
     /// Pour `ruche status`, par service.
     pub(super) fn alertes_restes(&self) -> Vec<(String, String)> {
-        let mut dites: Vec<_> = self
-            .restes_ici()
-            .into_iter()
-            .map(|(s, r, v)| {
-                let dit = format!("{} ; aucune copie du service pendant ce temps", r.dire(&v));
-                (s, dit)
-            })
-            .collect();
+        let mut dites = vec![];
         for s in self.notes.services().unwrap_or_default() {
-            let note = self.notes.lire(&s).unwrap_or_default();
-            if let Some(m) = note.manques() {
-                let dit = format!(
-                    "{} fichier(s) de la copie du {} n'ont pas pu revenir : `ruche sauvegarde` les nomme",
-                    m.total,
-                    jour(m.copie)
-                );
-                dites.push((s, dit));
-            }
+            let reste = self.reste_de(&s).map(|(r, v)| r.dire(&v));
+            let siennes = reste.into_iter().chain(self.perte_dite(&s));
+            dites.extend(siennes.map(|d| (s.clone(), d)));
         }
         dites
     }
@@ -529,7 +706,8 @@ mod tests {
     fn what_is_left_is_told_with_its_time() {
         let r = Reste {
             numero: 1,
-            volumes: vec![],
+            volume: "v".into(),
+            inode: 0,
             depuis: Depuis::d_essai(),
             copie: "ab".into(),
             date: 0,
@@ -539,6 +717,7 @@ mod tests {
         };
         let mut v = Vue {
             numero: 1,
+            volume: "v".into(),
             fichiers: 4,
             octets: 80 << 30,
             debit: Some(100 << 20),

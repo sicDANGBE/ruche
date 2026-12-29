@@ -745,7 +745,7 @@ impl Restauration<'_> {
             let relatif = &chemin[self.prefixe..];
             let relatif = relatif.strip_prefix(b"/").unwrap_or(relatif);
             if let Some(partage) = &self.partage {
-                partage.retenir(&self.racine, relatif, &lien);
+                separe = partage.retenir(&self.racine, relatif, &lien);
             }
             if !self.liens.noter(lien, relatif, remarque.as_deref()) {
                 separe = Some("rendu, mais à part de ses autres noms : ils sont trop".into());

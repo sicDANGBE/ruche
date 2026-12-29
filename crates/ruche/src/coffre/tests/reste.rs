@@ -104,6 +104,11 @@ impl Essais {
         panic!("rien n'arrive : {}", self.reste());
     }
 
+    async fn relancer_presse(&mut self) {
+        self.coffre.arreter().await;
+        self.coffre = self.presse();
+    }
+
     /// Tout est là, et rien ne traîne.
     async fn tout(&self) {
         self.arrivee().await;
@@ -367,8 +372,10 @@ async fn unreadable_files_are_named_at_the_end() {
     let l = ligne(&e.coffre);
     assert_eq!(l["manques"]["total"], VIDEOS, "{l}");
     let dit = e.coffre.alertes()["m/site"].join(" | ");
-    assert!(dit.contains("n'ont pas pu revenir"), "{dit}");
+    assert!(dit.contains("ne sont pas revenus ; 12"), "{dit}");
     assert_eq!(e.videos(), 0);
+    let raison = l["manques"]["fichiers"][0].to_string();
+    assert!(raison.contains("v/videos/"), "{l}");
     // Revenu en arrière, cela ne concerne plus le volume en place.
     assert_eq!(e.dire_oui(annuler()).await.1, 0);
     assert!(ligne(&e.coffre)["manques"].is_null());
@@ -393,6 +400,225 @@ async fn unreadable_list_waits_until_someone_gives_up() {
     assert!(!dit.contains("retenue"), "{dit}");
     assert_eq!(e.dire_oui(renoncer()).await.1, 0);
     assert!(e.reste().is_null());
+}
+
+/// Une restauration d'un seul des deux volumes : ce qui manque à l'autre arrive quand même,
+/// et l'accord ne dit pas le contraire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_one_volume_does_not_forget_the_other() {
+    let e = Essais::new().await;
+    let w = "[volumes.w]\npath = \"/w\"\n";
+    e.fichiers("site", &format!("dossiers = [\"v\"]\n{w}"))
+        .await;
+    e.mettre("config/production", "vieille");
+    e.mettre("../w/photos/une", "une photo");
+    let seule = e.copier("site").await.unwrap();
+    let tot = "demarrer_apres = \"v/config\"\n";
+    e.fichiers("site", &format!("{tot}{w}")).await;
+    e.mettre("config/production", "bonne");
+    e.mettre("videos/0", &video(0));
+    e.copier("site").await.unwrap();
+    let mut l = e.coffre.clone().restaurer(demande("site"));
+    suite(&mut l).await;
+    e.hote.retenue.store(true, SeqCst);
+    assert_eq!(accepter(&mut l).await.1, 0);
+    assert_eq!(e.reste()["fichiers"], 2);
+
+    e.hote.retenue.store(false, SeqCst);
+    let copie = Some(seule.id.to_string());
+    let mut l = e.coffre.clone().restaurer(Restauration {
+        copie,
+        ..demande("site")
+    });
+    // Gelée avant même de commencer : elle est encore entière à l'échange.
+    let (p, _) = suite(&mut l).await;
+    let dit = p["avertissements"].to_string();
+    e.hote.retenue.store(true, SeqCst);
+    let deja = e.texte("../w/photos/une").is_some();
+    assert!(deja || dit.contains("`w`"), "{p}");
+    assert_eq!(accepter(&mut l).await.1, 0);
+    assert_eq!(e.texte("config/production").as_deref(), Some("vieille"));
+    if !deja {
+        let c = e.coffre.copier(&cle_de("site")).await;
+        assert!(c.is_err() || c.unwrap()[0].resultat.is_err(), "incomplet");
+    }
+    e.hote.retenue.store(false, SeqCst);
+    e.coffre.balayer_gardes(GARDE).await;
+    e.arrivee().await;
+    assert_eq!(e.texte("../w/photos/une").as_deref(), Some("une photo"));
+    assert!(e.copier("site").await.unwrap().complet);
+}
+
+/// La copie d'une suite en sommeil reste dans le dépôt : un second `--annuler` y revient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_keeps_the_copy_of_a_sleeping_restore() {
+    let mut e = Essais::avec_menage().await;
+    e.repartir().await;
+    assert_eq!(e.dire_oui(annuler()).await.1, 0);
+    e.vieilles("site", &DIX).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Aussi grosse que l'autre : rien ne retient le ménage.
+    e.mettre("gros", &"x".repeat(20_000));
+    // Demain : la copie du jour prend la place de celle dont la suite vient.
+    e.local.ecrire("coffre/menage", b"{}").unwrap();
+    e.relancer_presse().await;
+    e.copier("site").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(e.combien().await, 3);
+    assert_eq!(e.dire_oui(annuler()).await.1, 0);
+    e.hote.retenue.store(false, SeqCst);
+    e.tout().await;
+}
+
+/// Un dossier vide que l'application efface avant l'arrivée de ses fichiers : ils
+/// n'arriveront pas, et c'est dit tant que personne n'y a renoncé.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_of_a_removed_folder_are_told_until_given_up() {
+    let e = Essais::new().await;
+    e.repartir().await;
+    std::fs::rename(e.dans("videos"), e.dans("web-videos")).unwrap();
+    e.hote.retenue.store(false, SeqCst);
+    e.arrivee().await;
+    let dit = || e.coffre.alertes().get("m/site").map(|a| a.join(" | "));
+    let alerte = dit().expect("une alerte");
+    assert!(alerte.contains("12 fichier(s)"), "{alerte}");
+    let l = ligne(&e.coffre);
+    assert_eq!(l["manques"]["total"], VIDEOS, "{l}");
+    assert!(l["manques"].to_string().contains("v/videos"), "{l}");
+    // Une copie du volume n'aurait pas tout : elle ne se dit pas complète, et la bonne
+    // reste gardée.
+    let c = e.copier("site").await.unwrap();
+    assert!(!c.complet && c.non_copies_total == 12, "{c:?}");
+    // L'alerte ne part pas avec l'ancien volume.
+    for _ in 0..3 {
+        e.coffre.balayer_gardes(GARDE).await;
+    }
+    assert!(dit().is_some());
+    // Une autre restauration le rappelle avant l'accord.
+    let mut l = e.coffre.clone().restaurer(demande("site"));
+    let (p, _) = suite(&mut l).await;
+    let avertis = p["avertissements"].to_string();
+    assert!(avertis.contains("12 fichier(s)"), "{p}");
+    drop(l);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (v, code) = e.dire_oui(renoncer()).await;
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(dit(), None);
+    assert!(e.copier("site").await.unwrap().complet);
+}
+
+/// Un disque figé tient encore le processus : rien ne bouge sous lui, ni échange ni oubli.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_moves_while_a_frozen_restore_still_holds() {
+    let e = Essais::new().await;
+    e.repartir().await;
+    let gel = e.hote.volumes.join("m_site/gel");
+    std::fs::write(&gel, "").unwrap();
+    e.hote.retenue.store(false, SeqCst);
+    // Il a commencé : son atelier est rangé.
+    let atelier = e.hote.volumes.join("m_site/.suite");
+    attendre(|| atelier.exists()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for r in [renoncer(), annuler()] {
+        let (v, code) = e.dire_oui(r).await;
+        assert_eq!((code, v["code"].as_str()), (1, Some("R1720")), "{v}");
+        assert_eq!(e.texte("config/production").as_deref(), Some("bonne"));
+        assert!(atelier.exists());
+        let note = Notes::new(e.local.clone()).lire("m/site").unwrap();
+        assert_eq!(note.restes.len(), 1);
+    }
+    assert_eq!(e.hote.arrets.lock().unwrap().len(), 2, "jamais arrêté");
+    std::fs::remove_file(&gel).unwrap();
+    for _ in 0..100 {
+        e.coffre.balayer_gardes(Duration::ZERO).await;
+        if e.reste().is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    e.tout().await;
+}
+
+/// La fin ne s'écrit pas : l'atelier reste, et la suite réessaie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_that_cannot_be_written_is_tried_again() {
+    for renonce in [false, true] {
+        let e = Essais::new().await;
+        e.repartir().await;
+        let rate = || *e.coffre.notes.pannes.lock().unwrap() = vec![Some(false)].into();
+        if renonce {
+            let mut l = e.coffre.clone().restaurer(renoncer());
+            suite(&mut l).await;
+            rate();
+            let (v, code) = accepter(&mut l).await;
+            assert_eq!(code, 1, "{v}");
+        } else {
+            rate();
+        }
+        e.hote.retenue.store(false, SeqCst);
+        e.tout().await;
+    }
+}
+
+/// La fin attend son tour : elle n'écrit pas la note sous une copie ou un échange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_waits_for_the_service() {
+    let e = Essais::new().await;
+    e.repartir().await;
+    let file = e.coffre.file("service m/site");
+    let tour = file.lock().await;
+    e.hote.retenue.store(false, SeqCst);
+    attendre(|| e.videos() == VIDEOS).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!e.reste().is_null());
+    drop(tour);
+    e.tout().await;
+}
+
+/// La clé des copies change en route : le reste vient du dépôt d'avant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewed_key_does_not_cut_the_rest() {
+    let e = Essais::new().await;
+    e.repartir().await;
+    e.coffre.renouveler().await.unwrap();
+    // La première copie sous la nouvelle clé ouvre un autre dépôt, qui devient celui d'ici.
+    e.fichiers("autre", "").await;
+    e.copier("autre").await.unwrap();
+    e.hote.retenue.store(false, SeqCst);
+    e.tout().await;
+}
+
+/// Ce qui doit encore arriver prend déjà sa place : une autre restauration n'y compte pas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn space_still_to_be_filled_is_not_free() {
+    let e = Essais::new().await;
+    e.fichiers("autre", "").await;
+    e.copier("autre").await.unwrap();
+    e.repartir().await;
+    // Assez pour l'autre seul (sa marge, et un bloc), pas pour les vidéos en plus.
+    e.hote.libre.store((64 << 20) + 6000, SeqCst);
+    let essai = async || {
+        let mut l = e.coffre.clone().restaurer(demande("autre"));
+        suite(&mut l).await.0
+    };
+    let v = essai().await;
+    assert_eq!(v["code"], "R1727", "{v}");
+    e.hote.retenue.store(false, SeqCst);
+    e.tout().await;
+    let v = essai().await;
+    assert_eq!(v["proposition"], "restaurer", "{v}");
+}
+
+/// `ruche alerte` nomme une alerte par ce qui précède « ; » : rien n'y change en route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alert_keeps_its_title_while_files_arrive() {
+    let e = Essais::new().await;
+    e.repartir().await;
+    let dit = e.coffre.alertes()["m/site"].join(" | ");
+    let (titre, suite) = dit.split_once(" ; ").unwrap();
+    assert!(!titre.contains(|c: char| c.is_ascii_digit()), "{titre}");
+    assert!(suite.contains("12 fichier(s)"), "{suite}");
+    assert!(titre.contains("aucune copie"), "{titre}");
 }
 
 /// Le ménage pourrait retirer la copie dont la suite a besoin : il passe après elle.
