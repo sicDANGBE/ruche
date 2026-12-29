@@ -248,6 +248,110 @@ async fn quota_applies_to_the_new_volume() {
     e.propre();
 }
 
+/// Le service repart avec `demarrer_apres` ; ses vidéos arrivent pendant qu'il tourne,
+/// malgré un disque absent et un démon tué, dans un volume chiffré et borné.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt, quota_v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn service_starts_before_its_videos_are_back() {
+    use std::os::unix::fs::MetadataExt;
+    const MIB: u64 = 1 << 20;
+    const VIDEOS: usize = 300;
+    let reg = TestRegistry::start().await;
+    let donnees = ext4();
+    donnees.add_quotas();
+    let mut e = Essai::avec(&reg, donnees).await;
+    let tot =
+        "size = \"64Mi\"\n[sauvegarde]\nvers = [\"coffre\"]\ndemarrer_apres = \"data/config\"\n";
+    e.service(tot);
+    for d in ["config", "videos"] {
+        std::fs::create_dir(e.volume().join(d)).unwrap();
+        e.donner(&e.volume().join(d));
+    }
+    e.ecrire("config/production", "bonne");
+    // Rien ne s'y compresse, et chacune est différente.
+    let video = |i: usize| -> String {
+        let mut n = i as u64 + 1;
+        let suite = std::iter::repeat_with(|| {
+            n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            char::from(b' ' + (n >> 57) as u8 % 90)
+        });
+        suite.take(100 << 10).collect()
+    };
+    for i in 0..VIDEOS {
+        e.ecrire(&format!("videos/{i}"), &video(i));
+    }
+    let droits = std::fs::metadata(e.volume().join("videos/7")).unwrap();
+    e.copier();
+    e.ecrire("config/production", "abimee");
+    std::fs::remove_dir_all(e.volume().join("videos")).unwrap();
+
+    // Son début est lu ; le disque s'en va avant l'accord.
+    let depot = e.disque.mnt.path().join("machine-1-1");
+    let ailleurs = e.disque.mnt.path().join("ailleurs");
+    let mut c = lancer(&e, "web", &[]);
+    let mut lignes = BufReader::new(c.stderr.take().unwrap()).lines();
+    let mut dit = String::new();
+    while !dit.contains("l'emporte sur la copie") {
+        dit += &lignes.next().unwrap_or_else(|| panic!("{dit}")).unwrap();
+    }
+    assert!(dit.contains("Arrivera pendant qu'il tourne"), "{dit}");
+    std::fs::rename(&depot, &ailleurs).unwrap();
+    writeln!(c.stdin.take().unwrap(), "restaurer").unwrap();
+    let o = c.wait_with_output().unwrap();
+    let dit = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{dit}\n{}", log_of(&e.data()));
+    let (_, addr) = e.prete();
+    assert_eq!(e.lu("config/production").as_deref(), Some("bonne"));
+    let la = |e: &Essai| {
+        let d = std::fs::read_dir(e.volume().join("videos")).unwrap();
+        d.count()
+    };
+    assert_eq!(la(&e), 0);
+    // Il écrit dans le dossier restauré : sa vidéo l'emporte.
+    assert_eq!(get(addr, "/write/data/videos/3").unwrap().0, 200);
+    let (bien, dit) = e.lancer();
+    assert!(!bien && dit.contains("R1750"), "{dit}");
+    let (_, dit) = e.ruche(&["status"]);
+    assert!(dit.contains("il manque encore"), "{dit}");
+
+    // Le disque revient, et le démon est tué, puis tué encore au milieu.
+    std::fs::rename(&ailleurs, &depot).unwrap();
+    let tuer = |e: &mut Essai| {
+        let pid = e.demon.as_ref().unwrap().pid().to_string();
+        ok(Command::new("kill").args(["-KILL", &pid]));
+        e.demon = None;
+        e.demarrer();
+    };
+    tuer(&mut e);
+    attendre("premières vidéos", || la(&e) > 1);
+    eprintln!("démon tué avec {} vidéos sur {VIDEOS}", la(&e));
+    tuer(&mut e);
+    let suite = e.data().join("volumes/maison_site_web/.suite");
+    attendre("toutes les vidéos", || la(&e) == VIDEOS && !suite.exists());
+
+    assert_eq!(e.lu("videos/3").as_deref(), Some("x"), "celle du service");
+    for i in (0..VIDEOS).filter(|i| *i != 3) {
+        let bonne = e.lu(&format!("videos/{i}")) == Some(video(i));
+        assert!(bonne, "videos/{i}");
+    }
+    let m = std::fs::metadata(e.volume().join("videos/7")).unwrap();
+    assert_eq!(
+        (m.uid(), m.gid(), m.mode(), m.mtime(), m.nlink()),
+        (droits.uid(), droits.gid(), droits.mode(), droits.mtime(), 1)
+    );
+    // Comptées dans la taille du volume.
+    let u = ruche_runtime::quota::usage(&e.volume()).unwrap().unwrap();
+    assert_eq!(u.limit, Some(64 * MIB));
+    assert!((28 * MIB..34 * MIB).contains(&u.used), "{u:?}");
+    e.prete();
+    e.propre();
+    let (bien, dit) = e.lancer();
+    assert!(bien, "{dit}");
+    let (bien, dit) = restaurer(&e, &["--annuler"], "annuler");
+    assert!(bien, "{dit}\n{}", log_of(&e.data()));
+    assert_eq!(e.lu("config/production").as_deref(), Some("abimee"));
+}
+
 /// Image PostgreSQL officielle, sous l'utilisateur que `ruche harden` lui donne.
 fn image_postgres(reg: &TestRegistry) -> String {
     use common::image::{CONFIG, MANIFEST};

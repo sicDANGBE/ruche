@@ -26,17 +26,20 @@ use ruche_coffre::{Instantane, NonCopie};
 use ruche_config::{DisqueSpec, Genre, Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, human};
 use ruche_debug::trame::Trame;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 
 use super::etat::{Compte, Essai, Suivi, interrompue, secondes};
 use super::horaire::Prevue;
+use super::hote::Atelier;
 use super::machine::MACHINE;
 use super::processus::{
-    But, Disque, Illisibles, Mission, Nouvelle, Ordre, Ouvrir, Revenu, Tenir, Usage,
+    But, Disque, EnDeux, Illisibles, Mission, Nouvelle, Ordre, Ouvrir, Revenu, TOUT, Tenir, Usage,
 };
-use super::reprise::{self, Echange, Garde, Gardee, Issue, Lieux, Neufs, Reprise, nom};
+use super::reprise::{self, ATELIERS, Echange, Garde, Gardee, Issue, Lieux, Neufs, Reprise, nom};
+use super::reste::Reste;
 use super::serveur::Endroit;
 use super::serveur::Source;
 use super::service::{
@@ -283,8 +286,8 @@ impl Coupure {
 }
 
 /// Un dépôt où chercher une copie.
-#[derive(Debug, Clone)]
-pub(super) struct Depuis {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Depuis {
     /// Son disque.
     pub(super) disque: DisqueSpec,
     pub(super) depot: Ou,
@@ -293,14 +296,39 @@ pub(super) struct Depuis {
 }
 
 /// Quel dépôt de ce disque.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Ou {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ou {
     /// Celui où cette machine copie.
     Ici,
     /// Un d'avant `ruche sauvegarde cle --renouveler`, par son numéro.
     Ancien(u64),
     /// Celui d'où un serveur entier revient.
     Serveur(Source),
+}
+
+#[cfg(test)]
+impl Depuis {
+    /// Un dépôt qui n'existe pas.
+    pub(super) fn d_essai() -> Self {
+        let disque = json!({ "name": "coffre", "namespace": "plateforme" });
+        Depuis {
+            disque: DisqueSpec {
+                name: serde_json::from_value(disque["name"].clone()).unwrap(),
+                namespace: serde_json::from_value(disque["namespace"].clone()).unwrap(),
+                usage: ruche_config::UsageDisque::Sauvegarde,
+                lieu: ruche_config::Lieu::Vm {
+                    machine: "ici".parse().unwrap(),
+                    dossier: "/mnt".into(),
+                },
+                defaut: true,
+                quand: None,
+                debit_max: None,
+                part_max: None,
+            },
+            depot: Ou::Ici,
+            avant: None,
+        }
+    }
 }
 
 impl Ou {
@@ -336,6 +364,10 @@ pub(super) struct Prete {
     neufs: Neufs,
     /// Volumes à échanger.
     volumes: Vec<String>,
+    /// Ce qui viendra une fois le service reparti : numéro et inodes à remplir.
+    reste: Option<Reste>,
+    /// Temps que prendra cette suite, au rythme du début.
+    secondes: Option<u64>,
     /// Ce que cette copie rend de moins, ou de plus vieux, qu'il ne faudrait.
     pertes: Vec<String>,
     pub(super) alertes: Vec<String>,
@@ -367,6 +399,16 @@ impl Prete {
                 self.pertes.push(dit);
             }
         }
+    }
+
+    /// Ce qui viendra une fois le service reparti.
+    pub(super) fn arrive(&self) -> Option<String> {
+        let r = self.reste.as_ref()?;
+        Some(format!(
+            "il repart sans attendre le reste, {} en {} fichier(s), qui arrive pendant qu'il tourne : `ruche status` dit où il en est",
+            human(r.octets),
+            r.fichiers
+        ))
     }
 
     /// Date de la copie.
@@ -683,6 +725,9 @@ impl Coffre {
         if r.annuler {
             return self.revenir(&s, poste, &mut coupure, &place).await;
         }
+        if r.renoncer {
+            return self.renoncer(&s, poste, &mut coupure, &place).await;
+        }
         let (candidats, pannes) = self.candidats(&s, r, poste, &mut coupure).await?;
         let prete = self.preparer(&s, r, candidats, r.avant, poste, &mut coupure);
         let mut prete = prete.await?;
@@ -829,6 +874,16 @@ impl Coffre {
         }
     }
 
+    /// Ce dépôt, nommé pour de bon : « celui d'ici » en change avec `cle --renouveler`.
+    fn figer(&self, d: &Depuis) -> Result<Depuis, Echec> {
+        let mut fige = d.clone();
+        if d.depot == Ou::Ici {
+            let source = self.depot_d_ici(&d.disque, self.ici_id()?)?;
+            fige.depot = Ou::Ancien(source.numero);
+        }
+        Ok(fige)
+    }
+
     /// Les autres dépôts où chercher sur ce disque, du plus récent au plus ancien : ceux
     /// dont l'état a la clé, et ceux que le disque porte vraiment. Un état remonté peut
     /// être d'avant sa fiche. L'échec : sans fiche, le disque n'a pas pu être regardé.
@@ -899,7 +954,7 @@ impl Coffre {
     }
 
     /// Ouvre un dépôt pour le relire, sans attendre la fin d'une copie.
-    async fn relire(
+    pub(super) async fn relire(
         &self,
         depuis: &Depuis,
         usage: Usage,
@@ -919,7 +974,12 @@ impl Coffre {
             },
         };
         let appel = self.menages.ecarter(d.name.as_str()).await;
-        let tour = self.file(&format!("lecture {}", d.name)).lock_owned().await;
+        // Une suite dure des heures : elle n'attend qu'une autre suite.
+        let quoi = match usage {
+            Usage::Suivre => "suite",
+            _ => "lecture",
+        };
+        let tour = self.file(&format!("{quoi} {}", d.name)).lock_owned().await;
         let but = depuis.avant.map_or(But::Lire, But::Avant);
         let porte = match (&depuis.depot, &source.dossier) {
             // Son dossier est sur cette machine.
@@ -1353,6 +1413,7 @@ impl Coffre {
             .assez_de_place(s, &choisie.copie, export, &volumes, &mut alertes)
             .await?;
         let neufs = Lieux::new(&racine, &service).neufs();
+        let debut = Instant::now();
         let revenu = match export {
             true => {
                 let sans_verrou = self
@@ -1376,6 +1437,33 @@ impl Coffre {
             }
         };
         drop(reserve);
+        let tot = s.sauvegarde.as_ref().map(|r| &r.demarrer_apres[..]);
+        let reste = match (&revenu.restes[..], tot) {
+            ([], _) | (_, None) => {
+                reprise::jeter_un(&neufs, ATELIERS);
+                None
+            }
+            (restes, Some(tot)) => Some(Reste {
+                numero: 0,
+                volumes: restes.iter().map(|r| (r.volume.clone(), 0)).collect(),
+                depuis: self.figer(&choisie.depuis)?,
+                copie: choisie.copie.id.to_string(),
+                date: secondes(choisie.copie.date),
+                tot: tot.to_vec(),
+                fichiers: restes.iter().map(|r| r.fichiers).sum(),
+                octets: restes.iter().map(|r| r.octets).sum(),
+            }),
+        };
+        // Trop peu d'octets ne disent rien du débit.
+        let mesure = revenu.octets >= MARGE && debut.elapsed() >= Duration::from_secs(2);
+        let secondes = reste.as_ref().filter(|_| mesure).map(|r| {
+            let (reste, fait) = (u128::from(r.octets), u128::from(revenu.octets));
+            (reste * debut.elapsed().as_secs_f64() as u128 / fait.max(1)) as u64
+        });
+        let entiers = revenu.entiers.iter();
+        alertes.extend(entiers.map(|e| {
+            format!("`demarrer_apres` laissé de côté, tout est rendu avant de repartir : {e}")
+        }));
         if revenu.sans_verrou {
             alertes.push(format!(
                 "disque « {} » : {SANS_VERROU}",
@@ -1392,6 +1480,8 @@ impl Coffre {
             revenu,
             neufs,
             volumes,
+            reste,
+            secondes,
             pertes,
             alertes,
         })
@@ -1441,7 +1531,7 @@ impl Coffre {
         }
         let voulu = taille.saturating_add(taille / 20).saturating_add(MARGE);
         let service = format!("{}/{}", s.namespace, s.name);
-        let libre = || self.hote.libre();
+        let libre = || Ok(self.hote.libre()?.saturating_sub(self.a_venir()));
         let (libre, reserve) = self.reprises.reserver(&service, voulu, libre)?;
         if reserve.is_none() {
             trop(format!(
@@ -1465,12 +1555,30 @@ impl Coffre {
         let neufs = self.hote.neufs(s, volumes.to_vec(), &vers.dossier);
         let neufs = coupure.sous(neufs).await?;
         let base_uid = neufs.base_uid;
-        let ouvert = self.relire(&c.depuis, Usage::Rendre, neufs.dossiers, None);
-        let mut e = coupure.sous(ouvert).await?;
-        let ordre = Ordre::Rendre {
-            id: c.copie.id.to_string(),
-            base_uid,
+        let id = c.copie.id.to_string();
+        let tot = s.sauvegarde.as_ref().map(|r| r.demarrer_apres.clone());
+        let (dossiers, ordre) = match tot.filter(|t| !t.is_empty()) {
+            None => (neufs.dossiers, Ordre::Rendre { id, base_uid }),
+            Some(tot) => {
+                let ateliers = volumes.iter().map(|v| Atelier {
+                    volume: vers.dossier.join(v),
+                    atelier: vers.dossier.join(ATELIERS).join(v),
+                });
+                let ateliers = self.hote.ateliers(s, ateliers.collect());
+                coupure.sous(ateliers).await?;
+                let ordre = Ordre::RendreEnDeux(EnDeux {
+                    id,
+                    base_uid,
+                    tot,
+                    volumes: volumes.to_vec(),
+                    ateliers: ATELIERS.into(),
+                    suite: false,
+                });
+                (vec![(TOUT.to_owned(), vers.dossier.clone())], ordre)
+            }
         };
+        let ouvert = self.relire(&c.depuis, Usage::Rendre, dossiers, None);
+        let mut e = coupure.sous(ouvert).await?;
         e.dire(&ordre).await?;
         let suivi = self.suivre(&mut e, "restauration", reserve, poste, coupure);
         let n = suivi.await?;
@@ -1609,6 +1717,9 @@ impl Coffre {
             Ok(note) => plus_anciennes(&lieux, &note, None),
             Err(_) => vec![],
         };
+        let en_cours = self
+            .reste_dit(&place.service)
+            .map(|r| format!("{r} ; celle-ci la remplace, et `--annuler` y reviendra"));
         let avant = p.volumes.iter().any(|v| lieux.en_place(v).exists());
         let mut max = NOMS;
         let v = loop {
@@ -1620,9 +1731,16 @@ impl Coffre {
             v["disque"] = json!(p.choisie.depuis.disque.name);
             v["complet"] = json!(copie.complet && !abimee(&p.revenu));
             v["fichiers"] = json!(p.revenu.fichiers);
+            v["reste"] = json!(p.reste.as_ref().map(|r| json!({
+                "fichiers": r.fichiers,
+                "octets": r.octets,
+                "tot": quelques(&r.tot),
+                "secondes": p.secondes,
+            })));
             v["manquants_total"] = json!(p.revenu.manquants_total);
             v["manquants"] = json!(borner(manquants(&p.revenu.manquants), max));
-            let tout = [&p.pertes[..], &p.alertes].concat();
+            let mut tout = [&p.pertes[..], &p.alertes].concat();
+            tout.extend(en_cours.clone());
             v["avertissements"] = json!(dites(&tout, max));
             if let Some(c) = &p.choisie.complete {
                 v["derniere_complete"] =
@@ -1650,7 +1768,7 @@ impl Coffre {
         poste: &Poste,
         coupure: &mut Coupure,
     ) -> Result<Echangee, Echec> {
-        let remise = Remise::Neufs(&p.volumes, &p.neufs);
+        let remise = Remise::Neufs(&p.volumes, &p.neufs, p.reste.as_ref());
         self.echanger(s, remise, poste, coupure).await
     }
 
@@ -1663,11 +1781,11 @@ impl Coffre {
         poste: &Poste,
         coupure: &mut Coupure,
     ) -> Result<Echangee, Echec> {
-        let remise = Remise::Attendus(&p.volumes, &p.neufs);
+        let remise = Remise::Attendus(&p.volumes, &p.neufs, p.reste.as_ref());
         self.echanger(s, remise, poste, coupure).await
     }
 
-    async fn demander(
+    pub(super) async fn demander(
         &self,
         v: &Value,
         poste: &Poste,
@@ -1723,11 +1841,14 @@ impl Coffre {
                 v.volume
             )
         });
+        let en_cours = self
+            .reste_dit(&place.service)
+            .map(|r| format!("{r} ; elle s'arrête là, et reprendrait avec un second `--annuler`"));
         let v = json!({
             "proposition": "annuler",
             "service": place.service,
             "date": g.date,
-            "avertissements": dites(&sans.collect::<Vec<_>>(), NOMS),
+            "avertissements": dites(&sans.chain(en_cours).collect::<Vec<_>>(), NOMS),
             "plus_anciennes": anciennes,
         });
         self.demander(&v, poste, coupure, place).await?;
@@ -1736,7 +1857,7 @@ impl Coffre {
     }
 
     /// Attend que ni copie ni autre échange n'ait ce service.
-    async fn tour(
+    pub(super) async fn tour(
         &self,
         service: &str,
         poste: &Poste,
@@ -1791,7 +1912,7 @@ impl Coffre {
         let service = nom(&cle_objet(s));
         let mut note = self.notes.lire(&service)?;
         let Some(e) = &note.echange else {
-            return Ok(());
+            return self.sans_reste(&service);
         };
         let lieux = Lieux::new(&self.hote.racine(), &service);
         if !matches!(lieux.a_defaire(e), Ok(false)) {
@@ -1801,7 +1922,8 @@ impl Coffre {
             ));
         }
         note.regler(&lieux)?;
-        self.notes.ecrire(&service, &note)
+        self.notes.ecrire(&service, &note)?;
+        self.sans_reste(&service)
     }
 
     /// L'accord vaut pour le service montré : même image, mêmes volumes, mêmes
@@ -1829,12 +1951,14 @@ impl Coffre {
         let service = nom(&cle_objet(s));
         let arret = coupure.arret.clone();
         let _tour = self.tour(&service, poste, arret).await?;
+        // Repart à la fin, sur les volumes alors en place.
+        let _suite = self.suspendre_reste(&service).await;
         let lieux = Lieux::new(&self.hote.racine(), &service);
         self.inchange(s)?;
         let mut note = self.notes.lire(&service)?;
         self.solder(s, &lieux, &mut note, poste).await?;
         let (volumes, de, garde) = match &remise {
-            Remise::Neufs(v, neufs) | Remise::Attendus(v, neufs) => {
+            Remise::Neufs(v, neufs, _) | Remise::Attendus(v, neufs, _) => {
                 let v = v.iter().map(|v| Garde {
                     volume: v.clone(),
                     existait: true,
@@ -1865,6 +1989,12 @@ impl Coffre {
         let e = lieux.prevoir(&volumes, &de, garde)?;
         let ancien = e.mouvements.iter().any(|m| m.ancien.is_some());
         note.echange = Some(e.clone());
+        let reste = match &remise {
+            Remise::Neufs(.., r) | Remise::Attendus(.., r) => *r,
+            Remise::Garde(_) => None,
+        };
+        // Noté avec l'échange : défait, il suit ses volumes dans la garde.
+        note.restes.extend(reste.map(|r| r.poser(&e)));
         // Un volume qui n'existait pas ne peut pas revenir : le service repart sans.
         let dire = |mut x: Echec| {
             x.texte.push_str(&lieux.vides(&e));
@@ -1932,6 +2062,7 @@ impl Coffre {
             arrete,
             ancien,
             conclu,
+            reste: reste.map(|r| (r.fichiers, r.octets)),
         })
     }
 
@@ -2035,6 +2166,8 @@ impl Coffre {
                 if let Some(k) = reprise::cle(&service) {
                     self.hote.bloquer(&k, None);
                 }
+                // Après un démarrage, ou un service revenu.
+                self.lancer_reste(&service);
             }
         }
         dits
@@ -2106,6 +2239,7 @@ impl Coffre {
             l["sur"] = json!(porteur.nom.filter(|_| !porteur.ici));
             l["perdue"] = json!(porteur.perdue);
             l["restaurable"] = json!(self.annulable(&nom));
+            [l["reste"], l["manques"]] = self.reste_json(&nom);
             lignes.push(l);
         }
         self.ajouter_menage(&mut lignes);
@@ -2116,6 +2250,9 @@ impl Coffre {
     pub fn alertes(&self) -> BTreeMap<String, Vec<String>> {
         let mut alertes = self.perdus();
         for (service, dite) in self.menages.alertes(&self.noms_ici()) {
+            alertes.entry(service).or_default().push(dite);
+        }
+        for (service, dite) in self.alertes_restes() {
             alertes.entry(service).or_default().push(dite);
         }
         alertes
@@ -2155,6 +2292,7 @@ impl Coffre {
             copie: None,
             depuis: None,
             annuler: false,
+            renoncer: false,
             avant: None,
         };
         let disques = self.service(k).and_then(|s| self.ou_chercher(&s, &r));
@@ -2215,9 +2353,9 @@ pub(super) fn jusque(mut copies: Vec<Instantane>, avant: Option<u64>) -> Vec<Ins
 /// Ce qui prend la place des volumes du service.
 pub(super) enum Remise<'a> {
     /// Une copie restaurée : ses volumes, et où ils sont.
-    Neufs(&'a [String], &'a Neufs),
+    Neufs(&'a [String], &'a Neufs, Option<&'a Reste>),
     /// De même, pour un service qui doit être arrêté.
-    Attendus(&'a [String], &'a Neufs),
+    Attendus(&'a [String], &'a Neufs, Option<&'a Reste>),
     /// Ce qu'une restauration avait remplacé.
     Garde(Gardee),
 }
@@ -2230,6 +2368,8 @@ pub(super) struct Echangee {
     ancien: bool,
     /// Faux si Ruche s'est arrêté avant de savoir si le service repart.
     conclu: bool,
+    /// Fichiers et octets qui arrivent encore.
+    reste: Option<(u64, u64)>,
 }
 
 impl Echangee {
@@ -2245,6 +2385,7 @@ impl Echangee {
             "arrete": self.arrete,
             "garde_jours": reprise::GARDE.as_secs() / 86_400,
             "avant": self.ancien,
+            "reste": self.reste.map(|(f, o)| json!({ "fichiers": f, "octets": o })),
         })
     }
 }

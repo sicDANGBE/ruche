@@ -838,6 +838,48 @@ fn dossier_must_start_with_a_volume_name() {
 }
 
 #[test]
+fn early_start_takes_one_folder_or_several() {
+    let lu = |reste: &str| {
+        let s = spec(&sauve(&format!("vers = [\"coffre\"]\n{reste}")));
+        s.sauvegarde.unwrap().demarrer_apres
+    };
+    assert_eq!(lu("demarrer_apres = \"data/config\"\n"), ["data/config"]);
+    let deux = "dossiers = [\"data/a\", \"data/b\"]\nexclure = [\"data/a/tmp\"]\ndemarrer_apres = [\"data/a/x\", \"data/b\"]\n";
+    assert_eq!(lu(deux), ["data/a/x", "data/b"]);
+    assert!(lu("").is_empty());
+}
+
+#[test]
+fn early_start_must_name_what_is_copied() {
+    let refuse = |reste: &str, dit: &str| {
+        let src = sauve(&format!(
+            "vers = [\"coffre\"]\n{reste}demarrer_apres = \"data/a\"\n"
+        ));
+        crate::refuse(&src, "R1702", dit);
+    };
+    refuse(
+        "export = [\"/e\"]\n",
+        "`demarrer_apres` ne va pas avec `export`",
+    );
+    refuse("dossiers = [\"data/ab\"]\n", "`dossiers`");
+    refuse("dossiers = [\"data/a/b\"]\n", "`dossiers`");
+    refuse("exclure = [\"data/a\"]\n", "`exclure`");
+    for faux in ["autre/x", "cache/x", "data/../x", ""] {
+        let src = sauve(&format!(
+            "vers = [\"coffre\"]\ndemarrer_apres = [\"{faux}\"]\n"
+        ));
+        crate::refuse(&src, "R1702", &format!("`{faux}`"));
+    }
+    // Rien n'est gardé, donc rien n'est copié.
+    let src = a_donnees(
+        "",
+        "ephemere = true\n[sauvegarde]\nvers = [\"coffre\"]\ndemarrer_apres = \"data/a\"\n",
+    );
+    let d = load_str(&src).unwrap_err();
+    assert!(codes(&d).contains(&"R1702"), "{d:#?}");
+}
+
+#[test]
 fn working_disks_are_not_available_yet() {
     refuse(&a_donnees("", "disque = \"nas\"\n"), "R1704", "pas encore");
     let travail = disque("").replace("\"sauvegarde\"", "\"travail\"");

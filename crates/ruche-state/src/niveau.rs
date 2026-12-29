@@ -226,7 +226,7 @@ mod tests {
                 "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"a\"\ndossier = \"/mnt/d\"\nusage = \"sauvegarde\"\ndefaut = true\ntoutes_les = \"6h\"\ndebit_max = \"5Mi\"\npart_max = 20\n",
             ),
             objet(&format!(
-                "kind = \"service\"\nnamespace = \"a/x\"\ntype = \"stateful\"\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.data]\npath = \"/data\"\n[volumes.cache]\npath = \"/cache\"\nephemere = true\n[sauvegarde]\nvers = [\"web\"]\ndossiers = [\"data\"]\nheure = \"03:00\"\nfuseau = \"UTC\"\n",
+                "kind = \"service\"\nnamespace = \"a/x\"\ntype = \"stateful\"\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.data]\npath = \"/data\"\n[volumes.cache]\npath = \"/cache\"\nephemere = true\n[sauvegarde]\nvers = [\"web\"]\ndossiers = [\"data\"]\ndemarrer_apres = \"data/a\"\nheure = \"03:00\"\nfuseau = \"UTC\"\n",
                 "0".repeat(64)
             )),
             objet("kind = \"personne\"\nnamespace = \"plateforme\"\nnode = \"b\"\nuid = 1001\n"),

@@ -18,12 +18,12 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
-use ruche_coffre::{CoffreError, Depot};
+use ruche_coffre::{CoffreError, Depot, Progres, Rendu};
 
 use super::etat::secondes;
 use super::processus::{
-    EXPORT, Illisibles, Nouvelle, Ordre, Ouvrir, Place, Revenu, Voix, coupure, interne, lire,
-    lire_petit, mauvais_disque, rate,
+    EXPORT, EnDeux, Illisibles, Nouvelle, Ordre, Ouvrir, Place, Restant, Revenu, TOUT, Voix,
+    coupure, interne, lire, lire_petit, mauvais_disque, rate,
 };
 use super::veille::{Battement, Surveille};
 use super::{Echec, cle};
@@ -95,6 +95,14 @@ pub(super) fn servir(
             Ordre::Rendre { id, base_uid } => {
                 let r = rendre(&depot, &id, base_uid, &place.volumes, &mut avance)?;
                 Nouvelle::Rendue(Box::new(r))
+            }
+            Ordre::RendreEnDeux(o) => {
+                let racine = place.volumes.iter().find(|(n, _)| n == TOUT);
+                let racine = racine.ok_or_else(|| interne("dossier des volumes absent"))?;
+                match o.suite {
+                    false => debuter(&depot, &o, &racine.1, &mut avance)?,
+                    true => suivre(&depot, &o, &racine.1, &mut avance)?,
+                }
             }
             _ => return Err(interne("ordre inattendu")),
         };
@@ -168,12 +176,16 @@ struct Annonce<'a> {
 
 impl Annonce<'_> {
     fn passe(&mut self, fait: u64, total: u64) -> ControlFlow<()> {
+        self.annoncer(|| Nouvelle::Avancement(fait, total))
+    }
+
+    fn annoncer(&mut self, quoi: impl FnOnce() -> Nouvelle) -> ControlFlow<()> {
         if self.arret.load(SeqCst) {
             return ControlFlow::Break(());
         }
         if self.dite.elapsed() >= RYTHME {
             self.dite = Instant::now();
-            if self.voix.dire(&Nouvelle::Avancement(fait, total)).is_err() {
+            if self.voix.dire(&quoi()).is_err() {
                 return ControlFlow::Break(());
             }
         }
@@ -259,21 +271,96 @@ fn rendre(
             avance.passe(deja + fait, deja + total)
         });
         let r = r.map_err(|e| echec(&e))?;
+        ajouter(&mut tout, r);
+    }
+    Ok(tout)
+}
+
+fn ajouter(tout: &mut Revenu, r: Rendu) {
+    tout.fichiers += r.fichiers;
+    tout.octets += r.octets;
+    tout.manquants_total += r.manquants_total;
+    tout.manquants.extend(r.manquants);
+    tout.manquants.truncate(NOMS);
+    tout.sans_verrou |= r.sans_verrou;
+}
+
+/// De chaque volume, seulement ce dont le service a besoin pour repartir.
+fn debuter(
+    depot: &Depot,
+    o: &EnDeux,
+    racine: &Path,
+    avance: &mut Annonce<'_>,
+) -> Result<Nouvelle, Echec> {
+    let mut tout = Revenu::default();
+    let uid = |id: u32| o.base_uid.saturating_add(id);
+    for nom in &o.volumes {
+        let (vers, atelier) = ouvrir_deux(racine, o, nom)?;
+        let tot = siens(&o.tot, nom);
+        let deja = tout.octets;
+        let r = depot.rendre_debut(&o.id, (nom, &tot), (vers, atelier), &uid, &mut |f, t| {
+            avance.passe(deja + f, deja + t)
+        });
+        let r = r.map_err(|e| echec(&e))?;
+        ajouter(&mut tout, r.rendu);
+        if let Some(raison) = r.entier {
+            tout.entiers.push(format!("volume `{nom}` : {raison}"));
+        }
+        if r.reste_fichiers > 0 {
+            tout.restes.push(Restant {
+                volume: nom.clone(),
+                fichiers: r.reste_fichiers,
+                octets: r.reste_octets,
+            });
+        }
+    }
+    Ok(Nouvelle::Rendue(Box::new(tout)))
+}
+
+/// Le reste de chaque volume, pendant que le service y écrit.
+fn suivre(
+    depot: &Depot,
+    o: &EnDeux,
+    racine: &Path,
+    avance: &mut Annonce<'_>,
+) -> Result<Nouvelle, Echec> {
+    let mut tout = Progres::default();
+    let uid = |id: u32| o.base_uid.saturating_add(id);
+    for nom in &o.volumes {
+        let ou = ouvrir_deux(racine, o, nom)?;
+        let tot = siens(&o.tot, nom);
+        let (fichiers, octets) = (tout.fichiers, tout.octets);
+        let r = depot.rendre_suite(&o.id, (nom, &tot), ou, &uid, &mut |f, t| {
+            avance.annoncer(|| Nouvelle::Passes(fichiers + f, octets + t))
+        });
+        let r = r.map_err(|e| echec(&e))?;
         tout.fichiers += r.fichiers;
         tout.octets += r.octets;
+        tout.laisses += r.laisses;
         tout.manquants_total += r.manquants_total;
         tout.manquants.extend(r.manquants);
         tout.manquants.truncate(NOMS);
-        tout.sans_verrou |= r.sans_verrou;
     }
-    Ok(tout)
+    tout.fini = true;
+    Ok(Nouvelle::Suivie(tout))
+}
+
+/// Dossiers de ce volume parmi ceux-là.
+fn siens(tot: &[String], volume: &str) -> Vec<String> {
+    let siens = tot.iter().filter(|d| ruche_config::est_dans(d, volume));
+    siens.cloned().collect()
+}
+
+fn ouvrir_deux(racine: &Path, o: &EnDeux, nom: &str) -> Result<(OwnedFd, OwnedFd), Echec> {
+    let atelier = racine.join(&o.ateliers).join(nom);
+    Ok((ouvrir_volume(&racine.join(nom))?, ouvrir_volume(&atelier)?))
 }
 
 fn ouvrir_volume(chemin: &Path) -> Result<OwnedFd, Echec> {
     let ouvert = File::open(chemin);
     ouvert
         .map(OwnedFd::from)
-        .map_err(|e| Echec::new("R1728", format!("volume neuf : {e}")))
+        .map_err(|e| Echec::new("R1728", format!("volume à remplir : {e}")))
 }
 
 #[cfg(test)]

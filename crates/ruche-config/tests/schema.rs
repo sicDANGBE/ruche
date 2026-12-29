@@ -87,6 +87,7 @@ vers = ["j"]
 dossiers = ["x/k", "data"]
 exclure = ["x/k/l"]
 arret = true
+demarrer_apres = ["data/config"]
 heure = "03:00"
 fuseau = "UTC"
 jours = ["lundi"]

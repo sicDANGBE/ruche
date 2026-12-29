@@ -246,6 +246,8 @@ pub struct Restauration {
     /// Revenir au volume d'avant la dernière restauration, ou arrêter celle en
     /// cours.
     pub annuler: bool,
+    /// Ne plus attendre les fichiers qui arrivent encore (`demarrer_apres`).
+    pub renoncer: bool,
     /// La dernière copie d'avant cette heure, en secondes Unix. Sur le disque d'une autre
     /// machine, tout ce qui y est arrivé depuis est ignoré, et ce qui en a été jeté revient.
     pub avant: Option<u64>,

@@ -25,14 +25,17 @@ pub(crate) struct Demande<'a> {
     pub(crate) copie: Option<&'a str>,
     pub(crate) depuis: Option<&'a ruche_core::Name>,
     pub(crate) annuler: bool,
+    pub(crate) renoncer: bool,
     /// Secondes Unix.
     pub(crate) avant: Option<u64>,
 }
 
 pub(crate) async fn run(api: &ApiClient, d: &Demande<'_>) -> ExitCode {
     let (nom, ns) = (d.service, d.namespace);
-    let corps =
-        json!({ "copie": d.copie, "depuis": d.depuis, "annuler": d.annuler, "avant": d.avant });
+    let corps = json!({
+        "copie": d.copie, "depuis": d.depuis, "annuler": d.annuler, "renoncer": d.renoncer,
+        "avant": d.avant,
+    });
     let chemin = format!("/v1/restaurer/{ns}/{nom}");
     let io = match api.session(&chemin, &corps).await {
         Ok(Ok(io)) => io,
@@ -203,6 +206,18 @@ fn proposition(v: &Value, annuler: &str, now: &Zoned) -> (String, &'static str) 
         }
         return (t, "annuler");
     }
+    if v["proposition"] == "renoncer" {
+        let t = format!(
+            "\nN'attend plus le reste de la restauration de {service} (copie du {}).\n\
+             N'arriveront pas : {}.\n\
+             Le service garde ce qu'il a, et ne s'arrête pas. Ses copies reprennent, sans ces\n\
+             fichiers ; celle d'où ils venaient reste sur le disque « {} » jusqu'à son ménage.\n",
+            jour(date),
+            attendus(v),
+            printable(text(&v["disque"])),
+        );
+        return (t, "renoncer");
+    }
     let taille = human(v["octets"].as_u64().unwrap_or_default());
     let mut t = format!(
         "\nCopie de {service} du {}, {taille}\n  disque « {} », numéro {}\n\n\
@@ -223,6 +238,15 @@ fn proposition(v: &Value, annuler: &str, now: &Zoned) -> (String, &'static str) 
         },
     );
     t.push_str(&plus_anciennes(v));
+    if v["reste"].is_object() {
+        t.push_str(&format!(
+            "\nLe service repart dès maintenant avec {} (`demarrer_apres`).\n\
+             Arrivera pendant qu'il tourne : {}.\n\
+             Ce qu'il écrit ou efface d'ici là l'emporte sur la copie.\n",
+            printable(text(&v["reste"]["tot"])),
+            attendus(&v["reste"])
+        ));
+    }
     let liste = |n: &str| v[n].as_array().cloned().unwrap_or_default();
     let mut manque = |titre: &str, n: &str| {
         let total = v[format!("{n}_total")].as_u64().unwrap_or_default();
@@ -262,6 +286,24 @@ fn proposition(v: &Value, annuler: &str, now: &Zoned) -> (String, &'static str) 
     (t, mot)
 }
 
+/// Ce qui arrive encore : « 200 Gio en 1200 fichier(s), environ 3 h ».
+pub(crate) fn attendus(r: &Value) -> String {
+    let n = |c: &str| r[c].as_u64().unwrap_or_default();
+    let mut t = format!("{} en {} fichier(s)", human(n("octets")), n("fichiers"));
+    if let Some(s) = r["secondes"].as_u64() {
+        t.push_str(&format!(", environ {}", duree(s)));
+    }
+    t
+}
+
+fn duree(s: u64) -> String {
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min", s / 60),
+        _ => format!("{} h {:02}", s / 3600, s % 3600 / 60),
+    }
+}
+
 /// Les volumes gardés que `--annuler` n'atteint pas, et où ils sont.
 fn plus_anciennes(v: &Value) -> String {
     let gardes = v["plus_anciennes"].as_array().into_iter().flatten();
@@ -287,6 +329,12 @@ fn fait(v: &Value, annuler: &str) -> String {
     let mut t = format!("✓ {}\n", printable(text(&v["fait"])));
     if v["arrete"] == true {
         t.push_str("  le service est arrêté : `ruche start` le relance\n");
+    }
+    if v["reste"].is_object() {
+        t.push_str(&format!(
+            "  il manque encore {} : ils arrivent pendant que le service tourne ; `ruche status` dit où cela en est\n",
+            attendus(&v["reste"])
+        ));
     }
     if v["avant"] == true {
         let jours = v["garde_jours"].as_u64().unwrap_or_default();
@@ -377,6 +425,34 @@ mod tests {
             t.contains("remplacé le 2026-12-27 à 12:00, dans /v/_gardes/m_s/3"),
             "{t}"
         );
+    }
+
+    #[test]
+    fn early_start_says_what_will_come_later() {
+        let mut v = copie(true);
+        v["reste"] = json!({ "fichiers": 1200, "octets": 200_u64 << 30, "tot": "data/config",
+            "secondes": 11_100 });
+        let (t, mot) = proposition(&v, ANNULER, &midi());
+        assert!(
+            t.contains("repart dès maintenant avec data/config")
+                && t.contains("200 Gio en 1200 fichier(s), environ 3 h 05."),
+            "{t}"
+        );
+        assert_eq!(mot, "restaurer");
+        let fini = fait(&v, ANNULER);
+        assert!(fini.contains("il manque encore 200 Gio"), "{fini}");
+    }
+
+    #[test]
+    fn giving_up_names_what_will_not_come() {
+        let v = json!({ "proposition": "renoncer", "service": "maison/site", "disque": "usb",
+            "date": 0, "fichiers": 3, "octets": 2 << 20, "secondes": null });
+        let (t, mot) = proposition(&v, ANNULER, &midi());
+        assert!(
+            t.contains("N'arriveront pas : 2 Mio en 3 fichier(s).") && t.contains("« usb »"),
+            "{t}"
+        );
+        assert_eq!(mot, "renoncer");
     }
 
     #[test]

@@ -233,6 +233,7 @@ Pour remettre un service comme il était : `ruche restaurer`.")]
   sudo ruche restaurer base -n maison/site --depuis usb     d'un disque précis
   sudo ruche restaurer base -n maison/site --avant 2026-12-20  comme il était ce jour-là
   sudo ruche restaurer base -n maison/site --annuler        revient au volume d'avant
+  sudo ruche restaurer video -n maison/site --renoncer      n'attend plus le reste des fichiers
   sudo ruche restaurer --machine --depuis /mnt/coffre       remonte un serveur entier
   sudo ruche restaurer --machine --depuis https://s3.example.org/copies/ruche --region eu-west-3
                                                             depuis un stockage S3
@@ -249,7 +250,7 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
         /// Remonte le serveur entier.
-        #[arg(long, conflicts_with_all = ["service", "namespace", "annuler"])]
+        #[arg(long, conflicts_with_all = ["service", "namespace", "annuler", "renoncer"])]
         machine: bool,
         /// Numéro d'une copie, ou son début ; sans lui, la dernière. Avec `--machine` :
         /// une copie de l'état, et les services reviennent à la même époque.
@@ -279,6 +280,10 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
         /// attend l'accord.
         #[arg(long, conflicts_with_all = ["copie", "depuis", "avant"])]
         annuler: bool,
+        /// N'attend plus les fichiers qui arrivent encore après `demarrer_apres` : le
+        /// service reste comme il est, et ses copies reprennent.
+        #[arg(long, conflicts_with_all = ["copie", "depuis", "avant", "annuler"])]
+        renoncer: bool,
         /// Avec `--machine` : toutes les machines de l'ancien cluster sont perdues,
         /// celle-ci repart seule.
         #[arg(long, requires = "machine")]
@@ -1473,6 +1478,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             copie,
             depuis,
             annuler,
+            renoncer,
             avant,
             ..
         } => {
@@ -1487,6 +1493,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
                 copie: copie.as_deref(),
                 depuis: depuis.as_ref(),
                 annuler: *annuler,
+                renoncer: *renoncer,
                 avant: *avant,
             };
             restaurer::run(&api, &d).await

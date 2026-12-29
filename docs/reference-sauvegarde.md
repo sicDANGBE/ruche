@@ -585,6 +585,7 @@ gardés a disparu.
 | `--copie 1f3a9c2e` | une copie plus ancienne ; les numéros : `ruche sauvegarde lister` |
 | `--depuis usb` | ce disque, et lui seul |
 | `--avant 2026-12-20` | rien de plus récent ; sur [le disque d'une autre machine](#sur-le-disque-dune-autre-machine), même ce qui a été effacé depuis |
+| `--renoncer` | n'attend plus les fichiers qui arrivent encore ([repartir avant la fin](#repartir-avant-la-fin)) |
 
 - **Copie incomplète** : la commande liste ce qui manque, donne la dernière copie complète s'il y en
   a une, et demande de taper « restaurer quand même ».
@@ -609,6 +610,44 @@ gardés a disparu.
   avec `--copie`, sans les anciennes parts. N'effacez pas l'ancien dépôt trop tôt.
 - Le service doit encore être déclaré, avec les mêmes volumes. L'état de Ruche (`ruche/machine`)
   revient avec [le serveur entier](#remonter-un-serveur-entier).
+
+### Repartir avant la fin
+
+`demarrer_apres`, dans `[sauvegarde]`, nomme les dossiers qui suffisent au service pour démarrer
+([exemple](guide-sauvegarde.md#repartir-avant-la-fin)). La restauration a alors deux temps :
+
+1. Le volume neuf reçoit **tous** les dossiers, avec leurs droits, et les fichiers de ceux de
+   `demarrer_apres`. Puis l'accord, l'échange et l'attente du service, comme d'ordinaire : s'il ne repart
+   pas, l'ancien volume revient.
+2. Pendant qu'il tourne, `ruche __coffre`, enfermé, relit et vérifie le reste. Il prépare chaque fichier
+   hors du volume, dans `volumes/<projet_service>/.suite`, puis l'y met d'un seul renommage. Cet atelier est
+   chiffré comme le volume, et compte dans sa `size`.
+
+| L'application a… | Alors |
+|---|---|
+| créé ou modifié le fichier | le sien reste |
+| effacé un fichier déjà arrivé | il ne revient pas |
+| effacé un dossier, même refait du même nom | rien de ce qu'il contenait n'y revient |
+| remplacé un dossier par un lien | rien n'est écrit à travers |
+| créé puis effacé un fichier **pas encore arrivé** | celui de la copie arrive : Ruche ne peut pas le savoir |
+
+- **Coupures** : Ruche, la machine ou le disque peuvent s'arrêter n'importe quand. Au retour, seul un petit lot
+  est à refaire ; un très gros fichier coupé en route reprend à son début.
+- **Service arrêté ou mis à jour** : le reste arrive quand même. **Service supprimé** : le reste attend qu'il soit
+  déclaré à nouveau.
+- **`--annuler`** remet l'ancien volume. L'incomplet est gardé 7 jours avec ce qui lui manque : un second
+  `--annuler` y revient, et la suite continue, si le ménage n'a pas retiré sa copie entre-temps. L'ancien
+  volume ne vieillit pas tant que tout n'est pas arrivé.
+- **Copies** : refusées pour ce service jusqu'à la fin (`R1750`), à la main comme à l'heure fixe. Le ménage du
+  disque d'où viennent les fichiers attend aussi.
+- **Fichier illisible dans la copie** : les autres arrivent, et `ruche sauvegarde` nomme ceux qui manquent. Si
+  c'est la liste des dossiers qui ne se lit pas, la suite attend : `--renoncer` y met fin.
+- **Le disque ne répond pas** : elle réessaie seule, toutes les 10 minutes au plus. Elle ne passe pas à la
+  copie d'un autre disque.
+- La date d'un dossier change quand un fichier y arrive. Jusqu'à la fin, un fichier qui a plusieurs noms (lien dur)
+  en montre un de plus.
+- Un dossier de `demarrer_apres` absent de la copie : tout est rendu avant de repartir, et c'est dit avant
+  l'accord.
 
 ### Recharger une base
 
@@ -995,3 +1034,4 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1743` | la clé d'accès du stockage S3 manque ou ne se lit pas | `ruche secret set <nom> -n plateforme`, sur une ligne : `identifiant:clé` |
 | `R1744` | un autre Ruche copie déjà à cet endroit d'un S3 ou d'un NFS | donner à ce disque un autre `prefixe`, ou un autre export ; rien n'y a été écrit |
 | `R1745` | personne n'a confirmé ce disque, ou son nouveau dossier ou sa nouvelle part, sur la machine qui l'a | y lancer [`sudo ruche disque accepter <nom>`](#sur-le-disque-dune-autre-machine) |
+| `R1750` | pas de copie : une restauration n'a pas fini de rendre les fichiers de ce service | attendre, `ruche status` dit combien ; ou `ruche restaurer <service> --renoncer` ([détails](#repartir-avant-la-fin)) |

@@ -14,7 +14,7 @@ const JOUR: Duration = Duration::from_secs(24 * 3600);
 
 impl Essais {
     /// Comme `new`, avec un ménage qui n'attend presque pas.
-    async fn avec_menage() -> Essais {
+    pub(super) async fn avec_menage() -> Essais {
         let mut e = Essais::new().await;
         e.coffre = e.presse();
         e
@@ -40,7 +40,7 @@ impl Essais {
     }
 
     /// Copies d'il y a tant de jours, de cette taille, faites sans le démon.
-    async fn vieilles(&self, service: &str, copies: &[(u32, usize)]) {
+    pub(super) async fn vieilles(&self, service: &str, copies: &[(u32, usize)]) {
         let mut depot = self.ouvrir().await;
         let machine = depot.instantanes().unwrap().instantanes[0].machine.clone();
         let d = tempfile::tempdir().unwrap();
@@ -63,11 +63,11 @@ impl Essais {
         }
     }
 
-    async fn combien(&self) -> usize {
+    pub(super) async fn combien(&self) -> usize {
         self.ouvrir().await.instantanes().unwrap().instantanes.len()
     }
 
-    async fn attendre_combien(&self, voulu: usize) {
+    pub(super) async fn attendre_combien(&self, voulu: usize) {
         for _ in 0..200 {
             if self.combien().await == voulu {
                 return;
@@ -86,7 +86,7 @@ impl Essais {
 }
 
 /// Dix copies du même jour, il y a trois jours : la dernière seule compte.
-const DIX: [(u32, usize); 10] = [(3, 10); 10];
+pub(super) const DIX: [(u32, usize); 10] = [(3, 10); 10];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn old_copies_leave_after_a_good_one() {

@@ -703,6 +703,7 @@ impl Coffre {
             copie: None,
             depuis: None,
             annuler: false,
+            renoncer: false,
             avant: None,
         };
         let prete = self.preparer(s, &r, candidats, a.limite, poste, coupure);
@@ -711,7 +712,9 @@ impl Coffre {
         place.lancer()?;
         *date = Some(p.date());
         let manque = p.manque();
-        let dit: Vec<String> = manque.iter().chain(&p.alertes).cloned().collect();
+        let arrive = p.arrive();
+        let dit = manque.iter().chain(&p.alertes).chain(&arrive);
+        let dit: Vec<String> = dit.cloned().collect();
         let dit = (!dit.is_empty()).then(|| dit.join(" ; "));
         match self.mettre_arrete(s, &p, poste, coupure).await {
             Ok(_) => Ok(match (manque, dit) {

@@ -154,6 +154,7 @@ async fn service_is_copied_and_restored() {
         copie: None,
         depuis: Some("loin".parse().unwrap()),
         annuler: false,
+        renoncer: false,
         avant: None,
     };
     let mut s = l.e.coffre.clone().restaurer(r);
@@ -400,6 +401,7 @@ async fn real_server() {
         copie: None,
         depuis: Some("loin".parse().unwrap()),
         annuler: false,
+        renoncer: false,
         avant: None,
     };
     let mut s = l.e.coffre.clone().restaurer(r);
