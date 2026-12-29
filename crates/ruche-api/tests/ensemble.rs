@@ -463,3 +463,53 @@ async fn a_folder_warns_about_data_without_a_copy() {
     let (s, v) = envoyer(&c, "maison", &[oubli, disque("coffre")], &[]).await;
     assert_eq!((s, dits(&v)), (200, vec!["W0249 \"1.toml\"".into()]), "{v}");
 }
+
+/// Un autre dossier, ou une autre part, arrête les copies des autres machines : c'est dit
+/// avant, par `apply` comme par un dossier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_backup_disk_says_it_must_be_confirmed_again() {
+    use ruche_lien::{ClePublique, Role};
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let dits = |v: &Value| -> Vec<String> {
+        let l = v["avertissements"].as_array().cloned().unwrap_or_default();
+        let codes = l.iter().map(|w| w["code"].as_str().unwrap().to_owned());
+        codes.collect()
+    };
+    let part = |n: u8| format!("{}part_max = {n}\n", disque("coffre"));
+    assert_eq!(apply(&c, "d.toml", &disque("coffre")).await.0, 200);
+    // Seule, la machine n'ouvre rien à personne.
+    let (s, v) = apply(&c, "d.toml", &part(40)).await;
+    assert_eq!((s, dits(&v)), (200, vec![]), "{v}");
+
+    let k = |n: u8| ClePublique::depuis([n; 32]);
+    let mut r = ruche_state::Registre::nouveau("dsm01".parse().unwrap(), k(1), vec![]);
+    r.ajouter("pc".parse().unwrap(), k(2), Role::Confiance, vec![]);
+    env.state.write(r.ecriture()).await.unwrap();
+    // La même, puis 50, qui est la part d'un disque qui n'en dit pas.
+    for (toml, attendu) in [
+        (part(40), vec![]),
+        (part(50), vec!["W0250"]),
+        (disque("coffre"), vec![]),
+        (disque("coffre").replace("/mnt/", "/srv/"), vec!["W0250"]),
+        (part(60).replace("/mnt/", "/srv/"), vec!["W0250"]),
+        (
+            part(60).replace("/mnt/", "/srv/") + "defaut = true\n",
+            vec![],
+        ),
+    ] {
+        let (s, v) = apply(&c, "d.toml", &toml).await;
+        assert_eq!(
+            (s, dits(&v)),
+            (200, attendu.iter().map(ToString::to_string).collect()),
+            "{toml}{v}"
+        );
+    }
+    let (s, v) = envoyer(&c, "maison", &[disque("coffre")], &["prendre", "essai"]).await;
+    assert_eq!((s, dits(&v)), (200, vec!["W0250".to_owned()]), "{v}");
+    let dit = v["avertissements"][0].to_string();
+    assert!(
+        dit.contains("sudo ruche disque accepter coffre") && dit.contains("dsm01"),
+        "{dit}"
+    );
+}

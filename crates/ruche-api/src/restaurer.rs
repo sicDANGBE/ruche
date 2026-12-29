@@ -14,10 +14,10 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ruche_audit::Outcome;
 use ruche_authz::{Identity, Verb};
-use ruche_config::{Diagnostic, Kind, ObjectKey, ServiceSpec};
+use ruche_config::{Diagnostic, Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_debug::trame::{Decodeur, Trame, encode};
-use ruche_state::Store;
+use ruche_state::{Registre, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -341,6 +341,27 @@ pub(crate) async fn relay(
             input = None;
         }
     }
+}
+
+/// Prévient quand le disque `o` change de place ou de part : sa machine n'en ouvre plus
+/// rien aux autres tant que personne ne l'y a confirmé. `state` : avant ce changement.
+pub(crate) fn a_confirmer(state: &Store, o: &Object) -> Option<Diagnostic> {
+    let ancien = state.get(&o.key()).map(|v| &v.value);
+    let (Object::Disque(d), Some(Object::Disque(avant))) = (o, ancien) else {
+        return None;
+    };
+    let machine = d.lieu.machine()?;
+    let meme = d.lieu == avant.lieu && d.part() == avant.part();
+    let seule = Registre::lire(state).is_none_or(|r| r.machines.len() < 2);
+    if meme || seule {
+        return None;
+    }
+    let nom = &d.name;
+    let texte = format!(
+        "disque « {nom} » : les autres machines n'y copient plus tant que personne n'a confirmé sur « {machine} » son dossier et sa part"
+    );
+    let aide = format!("sur « {machine} » : `sudo ruche disque accepter {nom}`");
+    Some(Diagnostic::warning("W0250", texte).help(aide))
 }
 
 /// Prévient pour un service dont les données n'ont aucun disque où aller, ou pas

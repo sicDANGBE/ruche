@@ -1202,6 +1202,7 @@ pub(crate) async fn declare(
             warnings.extend(crate::restaurer::unsaved(ctx, &etat, s));
         }
     }
+    warnings.extend(crate::restaurer::a_confirmer(&ctx.state.read(), &object));
     // Un objet du dépôt Git lui reste : il ne change ici que le temps d'une pause.
     let suivi = |n: &Name| crate::depot::tient(&ctx.state.read(), n, &key);
     if owner.as_ref().is_some_and(|n| !suivi(n)) {

@@ -1087,6 +1087,13 @@ pub struct DisqueSpec {
     pub part_max: Option<u8>,
 }
 
+impl DisqueSpec {
+    /// Part laissée à chaque autre machine, en centièmes.
+    pub fn part(&self) -> u8 {
+        self.part_max.unwrap_or(50)
+    }
+}
+
 /// Dépôt Git dont Ruche applique le contenu.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

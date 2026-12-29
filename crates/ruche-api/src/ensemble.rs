@@ -417,6 +417,7 @@ async fn planifier(
         if proprietaire.as_ref() != Some(&d.nom) {
             blobs.push(ensemble::donner(&cle, &d.nom));
         }
+        avertis.extend(crate::restaurer::a_confirmer(avant, &o).map(|w| l.montrer(w)));
         // Même inchangé : le disque où il se copiait peut partir avec ce dossier.
         if let Object::Service(s) = &o {
             let w = crate::restaurer::unsaved(ctx, &apres, s);
