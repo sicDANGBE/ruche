@@ -127,6 +127,7 @@ impl Coffre {
         let heure = i64::try_from(maintenant).unwrap_or(i64::MAX);
         let verrouille = self.keyring.is_locked();
         let essais = self.essais.soucis(&bases, verrouille, heure);
+        let abimes = self.abimes(&noms, maintenant);
         let machine = self.ici_id().ok();
         let seule = !self.state.en_cluster();
         let state = self.state.read();
@@ -333,6 +334,13 @@ impl Coffre {
                 dit: false,
             });
         }
+        tous.extend(abimes.into_iter().map(|s| Probleme {
+            code: s.code,
+            titre: s.titre,
+            detail: s.detail,
+            remede: s.remede.into(),
+            dit: false,
+        }));
         tous
     }
 }

@@ -98,6 +98,10 @@ pub struct Delais {
     pub suite_fin: Duration,
     /// Passé ce temps, un ménage ne récrit plus rien ; au triple, il s'arrête.
     pub menage_temps: Duration,
+    /// Octets par seconde lus la nuit sur un disque, au plus.
+    pub relecture_debit: u64,
+    /// Temps passé d'affilée sur un dépôt, avant de regarder les autres.
+    pub relecture_temps: Duration,
 }
 
 impl Default for Delais {
@@ -116,6 +120,8 @@ impl Default for Delais {
             menage: Duration::from_secs(20 * 3600),
             menage_apres: Duration::from_secs(30),
             menage_temps: Duration::from_secs(30 * 60),
+            relecture_debit: 32 << 20,
+            relecture_temps: Duration::from_secs(3 * 3600),
             oisive: Duration::from_secs(30 * 60),
             suite: Duration::from_secs(30),
             suite_fin: Duration::from_secs(60),
@@ -271,6 +277,8 @@ pub struct Coffre {
     pub(super) menages: super::menage::Menages,
     /// Essais de restauration.
     pub(super) essais: super::essai::Essais,
+    /// Relecture de nuit.
+    pub(super) relectures: super::relecture::Relectures,
     /// Processus lancés, pour reconnaître les verrous des morts.
     pub(super) jetons: Arc<Jetons>,
     /// Ce coffre, pour ce qui continue après la réponse.
@@ -308,6 +316,7 @@ impl Coffre {
             notes: super::reprise::Notes::new(ici.local.clone()),
             menages: super::menage::Menages::ouvrir(ici.local.clone()),
             essais: super::essai::Essais::ouvrir(ici.local.clone()),
+            relectures: super::relecture::Relectures::ouvrir(ici.local.clone()),
             jetons: Jetons::ouvrir(&ici.local),
             moi: moi.clone(),
             ici: Arc::new(ici),
@@ -1608,7 +1617,8 @@ impl Lanceur {
         let lecteur = lecteur(m.usage);
         let nom = match m.usage {
             // L'un après l'autre : le même.
-            Usage::Copier | Usage::Menage => m.disque.nom.clone(),
+            Usage::Copier | Usage::Menage | Usage::Soigner => m.disque.nom.clone(),
+            Usage::Relire => format!("relecture.{}", m.disque.nom),
             Usage::Lire | Usage::Rendre => format!("lecture.{}", m.disque.nom),
             // Des heures peut-être : à part, pour ne gêner aucune autre lecture.
             Usage::Suivre => format!("suite.{}", m.disque.nom),

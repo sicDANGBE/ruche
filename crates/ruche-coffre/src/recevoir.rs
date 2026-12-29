@@ -31,7 +31,7 @@ use crate::depot::{CLES, CONFIG, INSTANTANES};
 use crate::distant::{MAX_FICHIER, MORCEAU, Reponse, Requete, entete, faux, lire_entete};
 use crate::fichier::MAX_PETIT;
 use crate::support::{ATTENTE, Avance, Dossier};
-use crate::{Empreinte, Support, index, verrou};
+use crate::{Empreinte, Support, index, relecture, verrou};
 
 /// Ce qui s'écrit entre deux passages au disque.
 const TRANCHE: usize = 4 << 20;
@@ -176,7 +176,7 @@ impl Nom {
 }
 
 /// Dossiers que la source peut lister.
-const LISTES: [&str; 7] = [
+const LISTES: [&str; 8] = [
     CLES,
     "data",
     index::DOSSIER,
@@ -184,6 +184,7 @@ const LISTES: [&str; 7] = [
     verrou::DOSSIER,
     "corbeille/.verrous",
     ABIMES,
+    relecture::NOTES,
 ];
 
 fn non(quoi: &str) -> io::Error {

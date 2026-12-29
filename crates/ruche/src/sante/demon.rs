@@ -390,6 +390,8 @@ pub fn copies(statut: &Value, b: &mut Bilan) {
             "R1687" => "R1687",
             "W1688" => "W1688",
             "W1689" => "W1689",
+            "W1690" => "W1690",
+            "W1691" => "W1691",
             // D'un Ruche plus récent que cette commande : `ruche sauvegarde` le dit aussi.
             _ => continue,
         };

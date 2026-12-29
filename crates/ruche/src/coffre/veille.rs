@@ -109,6 +109,13 @@ impl Support for Surveille {
     fn lire_tout(&self, nom: &str, max: usize) -> io::Result<Vec<u8>> {
         self.faire(|d| d.lire_tout(nom, max))
     }
+    fn derouler(
+        &self,
+        nom: &str,
+        vu: &mut dyn FnMut(&[u8]) -> std::ops::ControlFlow<()>,
+    ) -> io::Result<()> {
+        self.faire(|d| d.derouler(nom, vu))
+    }
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>> {
         self.faire(|d| d.lister(dossier))
     }

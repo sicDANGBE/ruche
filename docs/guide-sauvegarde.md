@@ -383,7 +383,9 @@ n'abîme pas celles d'avant.
 
 **Le format**
 
-- Un morceau abîmé ne se voit qu'en le lisant : à la restauration, ou avec `restic check --read-data`.
+- Un morceau abîmé ne se voit qu'en le lisant. Ruche relit tout en 30 jours, et répare depuis un second
+  disque s'il y en a un : [détails](reference-sauvegarde.md#la-vérification-des-copies). Dans un S3, il n'en
+  relit qu'une petite part chaque nuit.
 - Si le disque revient en entier à un état ancien, rien ne le montre, sauf la date de la dernière copie.
 - La même clé écrit et lit : ce qui peut copier peut lire toutes les copies. Après un vol de parts :
   [quoi faire](reference-sauvegarde.md#des-parts-ont-été-volées).

@@ -19,7 +19,9 @@
 //! resté arrêté comme prévu. Dès Disque, des Avance disent que le disque de
 //! destination répond ([`super::veille`]).
 //!
-//! Pour le ménage, Menage remplace Copier, et la réponse aussi.
+//! Pour le ménage, Menage remplace Copier, et la réponse aussi. De même Soigner, pendant
+//! lequel le processus demande ce qui lui manque (Cherche). Relire, lui, suit Disque : il
+//! n'a pas de clé.
 //!
 //! Pour relire une copie ([`Usage`]), après Disque : Cle donne `ruche.cle`, puis,
 //! après Pret, viennent les ordres de [`super::lecture`].
@@ -59,7 +61,7 @@ use super::nfs::{self, Distant};
 use super::s3::{Attente, Ouvert};
 use super::service::nom_depot;
 use super::veille::{Battement, Surveille};
-use super::{Echec, cle, lecture, menage, mesure, recevoir};
+use super::{Echec, cle, lecture, menage, mesure, recevoir, relecture};
 
 /// Numéro de génération, à la racine du dépôt.
 pub const GENERATION: &str = "ruche.generation";
@@ -81,6 +83,10 @@ pub enum Usage {
     Copier,
     /// Retirer les vieilles copies d'un dépôt déjà écrit.
     Menage,
+    /// Remettre dans un dépôt déjà écrit ce qui ne s'y lit plus.
+    Soigner,
+    /// Comparer les fichiers d'un dépôt à leur nom, sans sa clé.
+    Relire,
     /// Relire un dépôt, sans rien y changer.
     Lire,
     /// Relire un dépôt, et rendre une copie dans des volumes neufs.
@@ -240,7 +246,7 @@ impl Mission {
                 self.disque.a_nous()?;
                 self.disque.ouvrir(&self.a_part())
             }
-            Usage::Menage => {
+            Usage::Menage | Usage::Soigner => {
                 self.disque.a_nous()?;
                 self.disque.relire()
             }
@@ -248,6 +254,7 @@ impl Mission {
             // Celui où elle va dit encore, une fois ouvert, s'il a été repris ailleurs.
             Usage::Recevoir(But::Copier) => self.disque.ouvrir(&self.a_part()),
             Usage::Lire
+            | Usage::Relire
             | Usage::Rendre
             | Usage::Suivre
             | Usage::Chercher(_)
@@ -290,6 +297,18 @@ pub enum Ordre {
     Copier(Copier),
     /// Retirer les vieilles copies.
     Menage(menage::Menager),
+    /// Relire ce qui est dû, sans clé.
+    Relire(relecture::ARelire),
+    /// Chercher ce qui ne se lit plus, et le remettre.
+    Soigner(relecture::ASoigner),
+    /// Réponse à [`Nouvelle::Cherche`], par tranches ; vrai : la dernière.
+    Morceau(Vec<u8>, bool),
+    /// Aucune autre copie ne l'a.
+    Introuvable,
+    /// Chercher dans ce dépôt un morceau qui manque à un autre.
+    Trouver(Box<ruche_coffre::Manque>),
+    /// Récupérer une part des fichiers d'une copie, et la comparer.
+    Prelever(relecture::APrelever),
     /// L'export est fini, ou les volumes sont lus ; l'erreur dit pourquoi cela ne
     /// vaut rien.
     Verdict(Result<(), String>),
@@ -417,6 +436,20 @@ pub enum Nouvelle {
     Recu(ruche_coffre::Recu),
     /// Le ménage est fait.
     Menage(Box<menage::Range>),
+    /// Où en est la relecture.
+    Relit(Box<ruche_coffre::Relu>),
+    /// Elle s'arrête là.
+    Relu(Box<ruche_coffre::Relu>),
+    /// Ce morceau manque : une autre copie l'a peut-être.
+    Cherche(Box<ruche_coffre::Manque>),
+    /// Il est ici : une tranche ; vrai : la dernière.
+    Morceau(Vec<u8>, bool),
+    /// Il n'y est pas.
+    Introuvable,
+    /// Le dépôt est soigné.
+    Soin(Box<ruche_coffre::Soin>),
+    /// Ce que donne [`Ordre::Prelever`].
+    Preleve(Box<ruche_coffre::Preleve>),
     /// Contenu de `ruche.cle`, vide s'il est absent ou trop long.
     Cle(Vec<u8>),
     /// Une copie de la liste.
@@ -946,6 +979,8 @@ pub fn servir(canal: &UnixStream, mut place: Place) -> Result<(), Echec> {
     match place.usage {
         Usage::Copier => servir_copie(canal, place, &voix, &battement),
         Usage::Menage => menage::servir(canal, place, &voix, &battement),
+        Usage::Relire => relecture::relire(canal, &place, &voix, &battement),
+        Usage::Soigner => relecture::soigner(canal, &place, &voix, &battement),
         Usage::Recevoir(_) => recevoir::servir(canal, place, &voix, &battement),
         _ => lecture::servir(canal, place, &voix, &battement),
     }

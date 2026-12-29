@@ -268,7 +268,7 @@ impl Coffre {
     }
 
     /// Ce disque, si quelqu'un a confirmé ici sa place telle que l'état la dit.
-    fn confirme(&self, nom: &Name) -> Result<(DisqueSpec, Confirmee), Echec> {
+    pub(super) fn confirme(&self, nom: &Name) -> Result<(DisqueSpec, Confirmee), Echec> {
         let d = self.a_moi(nom)?;
         let Lieu::Vm { dossier, machine } = &d.lieu else {
             return Err(super::processus::mauvais_disque(nom.as_str()));

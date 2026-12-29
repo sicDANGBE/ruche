@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -9,6 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use ring::rand::{SecureRandom, SystemRandom};
+use rustix::fs::{Advice, fadvise};
+
+use crate::distant::MAX_FICHIER;
 
 /// Ouvrir un lien est une erreur, ouvrir un tube n'attend pas. Ces nombres
 /// viennent du noyau et changent avec le processeur.
@@ -29,6 +33,8 @@ const OUBLIE: Duration = Duration::from_secs(24 * 3600);
 /// Ce qui passe d'un coup entre deux signes que le disque avance : assez peu pour
 /// qu'un disque lent en donne, assez pour ne pas ralentir les autres.
 const TRANCHE: usize = 4 << 20;
+/// Tranche d'un fichier déroulé.
+const DEROULE: usize = 1 << 20;
 
 /// Rangement d'un dépôt : un dossier, et plus tard une autre machine ou S3.
 /// Les noms sont relatifs au dépôt, comme `data/ab/abcd…`.
@@ -45,6 +51,12 @@ pub trait Support: Send + Sync {
     /// Lit tout le fichier s'il fait `max` octets au plus, sinon rend
     /// `FileTooLarge` sans le lire.
     fn lire_tout(&self, nom: &str, max: usize) -> io::Result<Vec<u8>>;
+    /// Donne à `vu` tout un fichier, tranche par tranche, relu si possible sur le disque
+    /// et non dans la mémoire de la machine. `Break` arrête, sans erreur.
+    fn derouler(&self, nom: &str, vu: &mut dyn FnMut(&[u8]) -> ControlFlow<()>) -> io::Result<()> {
+        let _ = vu(&self.lire_tout(nom, MAX_FICHIER as usize)?);
+        Ok(())
+    }
     /// Fichiers sous `dossier`, sous-dossiers compris : nom relatif à
     /// `dossier`, et taille. Un dossier absent est vide.
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>>;
@@ -378,6 +390,26 @@ impl Support for Dossier {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         Ok(octets)
+    }
+
+    fn derouler(&self, nom: &str, vu: &mut dyn FnMut(&[u8]) -> ControlFlow<()>) -> io::Result<()> {
+        let (mut f, _) = self.ouvrir_fichier(nom)?;
+        // Encore en mémoire, il cacherait ce que le disque a fait ; et l'y laisser en
+        // chasserait ce qui sert aux services. Un refus ne change rien d'autre.
+        let oublier = |f: &File| {
+            let _ = fadvise(f, 0, None, Advice::DontNeed);
+        };
+        oublier(&f);
+        let mut tranche = vec![0; DEROULE];
+        loop {
+            let n = f.read(&mut tranche)?;
+            self.avance.pas();
+            if n == 0 || vu(&tranche[..n]).is_break() {
+                break;
+            }
+        }
+        oublier(&f);
+        Ok(())
     }
 
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>> {
