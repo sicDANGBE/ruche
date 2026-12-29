@@ -207,15 +207,27 @@ fn proposition(v: &Value, annuler: &str, now: &Zoned) -> (String, &'static str) 
         return (t, "annuler");
     }
     if v["proposition"] == "renoncer" {
-        let t = format!(
-            "\nN'attend plus le reste de la restauration de {service} (copie du {}).\n\
-             N'arriveront pas : {}.\n\
-             Le service garde ce qu'il a, et ne s'arrête pas. Ses copies reprennent, sans ces\n\
-             fichiers ; celle d'où ils venaient reste sur le disque « {} » jusqu'à son ménage.\n",
-            jour(date),
-            attendus(v),
-            printable(text(&v["disque"])),
+        let mut t = format!(
+            "\nRenonce à ce qui n'est pas revenu dans {service} (copie du {}).\n",
+            jour(date)
         );
+        if v["octets"].is_u64() {
+            t.push_str(&format!("N'arriveront pas : {}.\n", attendus(v)));
+        }
+        let perdus = v["manquants_total"].as_u64().unwrap_or_default();
+        if perdus > 0 {
+            t.push_str(&format!(
+                "Ne seront plus signalés : {perdus} fichier(s), que `ruche sauvegarde` nomme.\n"
+            ));
+        }
+        t.push_str(&format!(
+            "\n⚠ C'est définitif : cette restauration ne reprendra pas. Pour ravoir ces fichiers,\n\
+             il faudra tout restaurer, et perdre ce que le service écrit depuis :\n\
+             `{}`, tant que cette copie existe.\n\
+             Le service garde ce qu'il a, et ne s'arrête pas. Ses copies reprennent, sans ces\n\
+             fichiers, et se diront complètes ; le ménage peut retirer celle d'où ils venaient.\n",
+            annuler.replace("--annuler", &format!("--copie {}", numero(&v["copie"]))),
+        ));
         return (t, "renoncer");
     }
     let taille = human(v["octets"].as_u64().unwrap_or_default());
@@ -242,7 +254,8 @@ fn proposition(v: &Value, annuler: &str, now: &Zoned) -> (String, &'static str) 
         t.push_str(&format!(
             "\nLe service repart dès maintenant avec {} (`demarrer_apres`).\n\
              Arrivera pendant qu'il tourne : {}.\n\
-             Ce qu'il écrit ou efface d'ici là l'emporte sur la copie.\n",
+             Un fichier qu'il crée ou modifie d'ici là reste. Mais un fichier créé puis effacé\n\
+             avant l'arrivée de celui de la copie revient.\n",
             printable(text(&v["reste"]["tot"])),
             attendus(&v["reste"])
         ));
@@ -435,7 +448,8 @@ mod tests {
         let (t, mot) = proposition(&v, ANNULER, &midi());
         assert!(
             t.contains("repart dès maintenant avec data/config")
-                && t.contains("200 Gio en 1200 fichier(s), environ 3 h 05."),
+                && t.contains("200 Gio en 1200 fichier(s), environ 3 h 05.")
+                && t.contains("créé puis effacé\navant l'arrivée de celui de la copie revient"),
             "{t}"
         );
         assert_eq!(mot, "restaurer");
@@ -446,13 +460,25 @@ mod tests {
     #[test]
     fn giving_up_names_what_will_not_come() {
         let v = json!({ "proposition": "renoncer", "service": "maison/site", "disque": "usb",
-            "date": 0, "fichiers": 3, "octets": 2 << 20, "secondes": null });
+            "copie": "1f3a9c2e00", "date": 0, "fichiers": 3, "octets": 2 << 20, "secondes": null });
         let (t, mot) = proposition(&v, ANNULER, &midi());
         assert!(
-            t.contains("N'arriveront pas : 2 Mio en 3 fichier(s).") && t.contains("« usb »"),
+            t.contains("N'arriveront pas : 2 Mio en 3 fichier(s).") && !t.contains("signalés"),
+            "{t}"
+        );
+        // Dit avant l'accord, avec le seul moyen de les ravoir.
+        assert!(t.contains("définitif"), "{t}");
+        assert!(
+            t.contains("`ruche restaurer site -n maison --copie 1f3a9c2e`"),
             "{t}"
         );
         assert_eq!(mot, "renoncer");
+        // Tout est arrivé, sauf ce qui ne le pouvait pas.
+        let v = json!({ "proposition": "renoncer", "service": "maison/site",
+            "copie": "1f3a9c2e00", "date": 0, "manquants_total": 4 });
+        let (t, _) = proposition(&v, ANNULER, &midi());
+        assert!(t.contains("signalés : 4 fichier(s)"), "{t}");
+        assert!(!t.contains("N'arriveront"), "{t}");
     }
 
     #[test]

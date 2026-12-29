@@ -322,8 +322,9 @@ pub struct EnDeux {
     pub base_uid: u32,
     /// `demarrer_apres` du service.
     pub tot: Vec<String>,
-    /// Volumes, par leur nom.
-    pub volumes: Vec<String>,
+    /// Volumes, par leur nom, et l'inode qu'ils doivent avoir : pendant la suite, un
+    /// échange a pu en mettre un autre à leur place.
+    pub volumes: Vec<(String, Option<u64>)>,
     /// Dossier des ateliers, sous celui des volumes.
     pub ateliers: PathBuf,
     /// Le début est déjà rendu.
@@ -374,6 +375,9 @@ pub struct Copier {
     pub exclure: Vec<String>,
     /// Début de la plage d'uid du projet.
     pub base_uid: u32,
+    /// Fichiers qu'une restauration n'a pas pu rendre à ce service : les premiers, et
+    /// leur nombre. La copie ne se dira pas complète.
+    pub manquants: (Vec<NonCopie>, u64),
     /// Temps laissé, après la commande d'export, à ce qui tient encore sa sortie.
     pub reste: Duration,
 }
@@ -1125,6 +1129,7 @@ fn copier(
         date: SystemTime::now(),
     };
     let mut copie = Copie::commencer(depot, origine).map_err(rate)?;
+    copie.manquaient(&c.manquants.0, c.manquants.1);
     let fait = if c.export {
         match place.tube.take() {
             Some(t) => {

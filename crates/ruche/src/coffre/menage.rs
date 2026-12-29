@@ -64,6 +64,8 @@ pub struct Menager {
     pub renonces: Vec<(String, Empreinte)>,
     /// Jours comptés jusqu'au dernier ménage de ce dépôt.
     pub jours: Calendrier,
+    /// Copies dont une restauration pas finie a encore besoin.
+    pub proteges: BTreeSet<String>,
     /// Passé ce temps, plus rien n'est récrit.
     pub temps: Duration,
 }
@@ -188,6 +190,7 @@ pub(super) fn servir(
     let date = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
     regle.acceptes = m.acceptes.into_iter().map(|(s, d)| (s, date(d))).collect();
     regle.renonces = m.renonces.into_iter().collect();
+    regle.proteges = m.proteges;
     let recrits = support.libre().map_or(0, |(l, t)| a_recrire(l, t));
     let bornes = Bornes {
         temps: m.temps,
@@ -612,9 +615,9 @@ impl Coffre {
         if *veulent.borrow() > 0 || !self.reprises.aucune() {
             return Fin::Remise;
         }
-        // Il pourrait retirer la copie d'où vient la suite d'une restauration, débranchée
-        // ou entre deux essais. Le prochain passage le fera.
-        if self.reste_sur(nom) {
+        // Les fichiers d'une restauration viennent de là : le prochain passage le fera.
+        // Dans le doute aussi.
+        if self.reste_sur(nom).unwrap_or(true) {
             return Fin::Faite;
         }
         let mut arret = self.arret.subscribe();
@@ -725,6 +728,7 @@ impl Coffre {
             renonces: note.envoyes().into_iter().collect(),
             acceptes: note.acceptes.into_iter().collect(),
             jours: note.jours.remove(&depot).unwrap_or_default(),
+            proteges: self.proteges()?,
             temps: self.delais.menage_temps,
         });
         e.dire(&ordre).await?;

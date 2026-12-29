@@ -94,6 +94,8 @@ pub struct Delais {
     pub oisive: Duration,
     /// Attente avant de reprendre la suite d'une restauration ; elle double à chaque échec.
     pub suite: Duration,
+    /// Attente de sa fin, avant de toucher à ses volumes.
+    pub suite_fin: Duration,
     /// Passé ce temps, un ménage ne récrit plus rien ; au triple, il s'arrête.
     pub menage_temps: Duration,
 }
@@ -116,6 +118,7 @@ impl Default for Delais {
             menage_temps: Duration::from_secs(30 * 60),
             oisive: Duration::from_secs(30 * 60),
             suite: Duration::from_secs(30),
+            suite_fin: Duration::from_secs(60),
         }
     }
 }
@@ -832,6 +835,7 @@ impl Coffre {
             dossiers: vec![],
             exclure: vec![],
             base_uid: 0,
+            manquants: Default::default(),
             reste: self.delais.reste,
         });
         enfant.dire(&copier).await?;
@@ -1063,6 +1067,10 @@ impl Coffre {
             dossiers: regle.map_or(vec![], |r| r.dossiers.clone()),
             exclure: regle.map_or(vec![], |r| r.exclure.clone()),
             base_uid,
+            manquants: match export {
+                Some(_) => Default::default(),
+                None => self.manquants_de(&format!("{}/{}", s.namespace, s.name))?,
+            },
             reste: self.delais.reste,
         });
         let fini = match (export, sortie) {
@@ -1880,6 +1888,24 @@ impl Enfant {
         if let Some(c) = &mut self.canal {
             let _ = tokio::time::timeout(temps, renvoyer(c)).await;
         }
+    }
+
+    /// Arrête un lecteur, et ne rend la main qu'une fois sorti : il n'écrit plus nulle
+    /// part. Tué s'il tarde ; pris dans un disque figé, il se fait attendre.
+    pub(super) async fn arreter(&mut self) {
+        self.congedier(SORTIE).await;
+        if let Some(p) = &mut self.processus {
+            let _ = p.start_kill();
+        }
+        // Son bout du canal se ferme avec lui.
+        if let Some(c) = &mut self.canal {
+            let mut reste = [0u8; 4 << 10];
+            while c.read(&mut reste).await.is_ok_and(|n| n > 0) {}
+        }
+        if let Some(p) = &mut self.processus {
+            let _ = p.wait().await;
+        }
+        self.sortir().await;
     }
 
     /// Attend sa sortie : une fois la copie écrite, ou en le renvoyant s'il relit.

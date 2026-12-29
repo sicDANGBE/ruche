@@ -364,8 +364,9 @@ pub(super) struct Prete {
     neufs: Neufs,
     /// Volumes à échanger.
     volumes: Vec<String>,
-    /// Ce qui viendra une fois le service reparti : numéro et inodes à remplir.
-    reste: Option<Reste>,
+    /// Ce qui viendra dans chaque volume une fois le service reparti : numéro et inode à
+    /// remplir.
+    restes: Vec<Reste>,
     /// Temps que prendra cette suite, au rythme du début.
     secondes: Option<u64>,
     /// Ce que cette copie rend de moins, ou de plus vieux, qu'il ne faudrait.
@@ -403,11 +404,10 @@ impl Prete {
 
     /// Ce qui viendra une fois le service reparti.
     pub(super) fn arrive(&self) -> Option<String> {
-        let r = self.reste.as_ref()?;
+        let (fichiers, octets) = laisse(&self.restes)?;
         Some(format!(
-            "il repart sans attendre le reste, {} en {} fichier(s), qui arrive pendant qu'il tourne : `ruche status` dit où il en est",
-            human(r.octets),
-            r.fichiers
+            "il repart sans attendre le reste, {} en {fichiers} fichier(s), qui arrive pendant qu'il tourne : `ruche status` dit où il en est",
+            human(octets),
         ))
     }
 
@@ -1440,26 +1440,28 @@ impl Coffre {
         };
         drop(reserve);
         let tot = s.sauvegarde.as_ref().map(|r| &r.demarrer_apres[..]);
-        let reste = match (&revenu.restes[..], tot) {
-            ([], _) | (_, None) => {
-                reprise::jeter_un(&neufs, ATELIERS);
-                None
-            }
-            (restes, Some(tot)) => Some(Reste {
+        let mut restes = vec![];
+        if revenu.restes.is_empty() {
+            reprise::jeter_un(&neufs, ATELIERS);
+        } else {
+            let depuis = self.figer(&choisie.depuis)?;
+            let siens = revenu.restes.iter().map(|r| Reste {
                 numero: 0,
-                volumes: restes.iter().map(|r| (r.volume.clone(), 0)).collect(),
-                depuis: self.figer(&choisie.depuis)?,
+                volume: r.volume.clone(),
+                inode: 0,
+                depuis: depuis.clone(),
                 copie: choisie.copie.id.to_string(),
                 date: secondes(choisie.copie.date),
-                tot: tot.to_vec(),
-                fichiers: restes.iter().map(|r| r.fichiers).sum(),
-                octets: restes.iter().map(|r| r.octets).sum(),
-            }),
-        };
+                tot: tot.unwrap_or_default().to_vec(),
+                fichiers: r.fichiers,
+                octets: r.octets,
+            });
+            restes.extend(siens);
+        }
         // Trop peu d'octets ne disent rien du débit.
         let mesure = revenu.octets >= MARGE && debut.elapsed() >= Duration::from_secs(2);
-        let secondes = reste.as_ref().filter(|_| mesure).map(|r| {
-            let (reste, fait) = (u128::from(r.octets), u128::from(revenu.octets));
+        let secondes = laisse(&restes).filter(|_| mesure).map(|(_, octets)| {
+            let (reste, fait) = (u128::from(octets), u128::from(revenu.octets));
             (reste * debut.elapsed().as_secs_f64() as u128 / fait.max(1)) as u64
         });
         let entiers = revenu.entiers.iter();
@@ -1482,7 +1484,7 @@ impl Coffre {
             revenu,
             neufs,
             volumes,
-            reste,
+            restes,
             secondes,
             pertes,
             alertes,
@@ -1572,7 +1574,7 @@ impl Coffre {
                     id,
                     base_uid,
                     tot,
-                    volumes: volumes.to_vec(),
+                    volumes: volumes.iter().map(|v| (v.clone(), None)).collect(),
                     ateliers: ATELIERS.into(),
                     suite: false,
                 });
@@ -1719,9 +1721,14 @@ impl Coffre {
             Ok(note) => plus_anciennes(&lieux, &note, None),
             Err(_) => vec![],
         };
-        let en_cours = self
-            .reste_dit(&place.service)
-            .map(|r| format!("{r} ; celle-ci la remplace, et `--annuler` y reviendra"));
+        let en_cours = self.restes_dits(&place.service).into_iter();
+        let en_cours = en_cours.map(|(v, r)| match p.volumes.contains(&v) {
+            true => {
+                format!("volume `{v}` : {r} ; celle-ci la remplace, et `--annuler` y reviendra")
+            }
+            false => format!("volume `{v}` : {r} ; elle continue"),
+        });
+        let en_cours: Vec<String> = en_cours.chain(self.perte_dite(&place.service)).collect();
         let avant = p.volumes.iter().any(|v| lieux.en_place(v).exists());
         let mut max = NOMS;
         let v = loop {
@@ -1733,10 +1740,10 @@ impl Coffre {
             v["disque"] = json!(p.choisie.depuis.disque.name);
             v["complet"] = json!(copie.complet && !abimee(&p.revenu));
             v["fichiers"] = json!(p.revenu.fichiers);
-            v["reste"] = json!(p.reste.as_ref().map(|r| json!({
-                "fichiers": r.fichiers,
-                "octets": r.octets,
-                "tot": quelques(&r.tot),
+            v["reste"] = json!(laisse(&p.restes).map(|(fichiers, octets)| json!({
+                "fichiers": fichiers,
+                "octets": octets,
+                "tot": quelques(&p.restes[0].tot),
                 "secondes": p.secondes,
             })));
             v["manquants_total"] = json!(p.revenu.manquants_total);
@@ -1770,7 +1777,7 @@ impl Coffre {
         poste: &Poste,
         coupure: &mut Coupure,
     ) -> Result<Echangee, Echec> {
-        let remise = Remise::Neufs(&p.volumes, &p.neufs, p.reste.as_ref());
+        let remise = Remise::Neufs(&p.volumes, &p.neufs, &p.restes);
         self.echanger(s, remise, poste, coupure).await
     }
 
@@ -1783,7 +1790,7 @@ impl Coffre {
         poste: &Poste,
         coupure: &mut Coupure,
     ) -> Result<Echangee, Echec> {
-        let remise = Remise::Attendus(&p.volumes, &p.neufs, p.reste.as_ref());
+        let remise = Remise::Attendus(&p.volumes, &p.neufs, &p.restes);
         self.echanger(s, remise, poste, coupure).await
     }
 
@@ -1843,9 +1850,13 @@ impl Coffre {
                 v.volume
             )
         });
-        let en_cours = self
-            .reste_dit(&place.service)
-            .map(|r| format!("{r} ; elle s'arrête là, et reprendrait avec un second `--annuler`"));
+        let en_cours = self.restes_dits(&place.service).into_iter();
+        let en_cours = en_cours.map(|(v, r)| match g.volumes.iter().any(|x| x.volume == v) {
+            true => format!(
+                "volume `{v}` : {r} ; elle s'arrête là, et reprendrait avec un second `--annuler`"
+            ),
+            false => format!("volume `{v}` : {r} ; elle continue"),
+        });
         let v = json!({
             "proposition": "annuler",
             "service": place.service,
@@ -1954,7 +1965,7 @@ impl Coffre {
         let arret = coupure.arret.clone();
         let _tour = self.tour(&service, poste, arret).await?;
         // Repart à la fin, sur les volumes alors en place.
-        let _suite = self.suspendre_reste(&service).await;
+        let _suite = self.suspendre_reste(&service).await?;
         let lieux = Lieux::new(&self.hote.racine(), &service);
         self.inchange(s)?;
         let mut note = self.notes.lire(&service)?;
@@ -1991,12 +2002,12 @@ impl Coffre {
         let e = lieux.prevoir(&volumes, &de, garde)?;
         let ancien = e.mouvements.iter().any(|m| m.ancien.is_some());
         note.echange = Some(e.clone());
-        let reste = match &remise {
+        let restes = match &remise {
             Remise::Neufs(.., r) | Remise::Attendus(.., r) => *r,
-            Remise::Garde(_) => None,
+            Remise::Garde(_) => &[],
         };
-        // Noté avec l'échange : défait, il suit ses volumes dans la garde.
-        note.restes.extend(reste.map(|r| r.poser(&e)));
+        // Notés avec l'échange : défait, ils suivent leurs volumes dans la garde.
+        note.restes.extend(restes.iter().map(|r| r.poser(&e)));
         // Un volume qui n'existait pas ne peut pas revenir : le service repart sans.
         let dire = |mut x: Echec| {
             x.texte.push_str(&lieux.vides(&e));
@@ -2064,7 +2075,7 @@ impl Coffre {
             arrete,
             ancien,
             conclu,
-            reste: reste.map(|r| (r.fichiers, r.octets)),
+            reste: laisse(restes),
         })
     }
 
@@ -2352,12 +2363,20 @@ pub(super) fn jusque(mut copies: Vec<Instantane>, avant: Option<u64>) -> Vec<Ins
     copies
 }
 
+/// Fichiers et octets laissés à la suite, s'il y en a.
+fn laisse(restes: &[Reste]) -> Option<(u64, u64)> {
+    let somme = restes.iter().fold((0, 0u64), |(f, o), r| {
+        (f + r.fichiers, o.saturating_add(r.octets))
+    });
+    (!restes.is_empty()).then_some(somme)
+}
+
 /// Ce qui prend la place des volumes du service.
 pub(super) enum Remise<'a> {
     /// Une copie restaurée : ses volumes, et où ils sont.
-    Neufs(&'a [String], &'a Neufs, Option<&'a Reste>),
+    Neufs(&'a [String], &'a Neufs, &'a [Reste]),
     /// De même, pour un service qui doit être arrêté.
-    Attendus(&'a [String], &'a Neufs, Option<&'a Reste>),
+    Attendus(&'a [String], &'a Neufs, &'a [Reste]),
     /// Ce qu'une restauration avait remplacé.
     Garde(Gardee),
 }

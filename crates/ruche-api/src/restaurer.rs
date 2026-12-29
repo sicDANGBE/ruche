@@ -253,7 +253,8 @@ impl Fin {
         if v["proposition"].is_string() {
             self.proposition = Some(match v["proposition"].as_str().unwrap_or_default() {
                 "annuler" => json!({ "annuler": v["date"] }),
-                "renoncer" => json!({ "renoncer": v["copie"], "fichiers": v["fichiers"] }),
+                "renoncer" => json!({ "renoncer": v["copie"], "fichiers": v["fichiers"],
+                    "manquants": v["manquants_total"] }),
                 _ => json!({
                     "copie": v["copie"],
                     "disque": v["disque"],

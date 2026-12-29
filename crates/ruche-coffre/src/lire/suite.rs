@@ -62,9 +62,15 @@ pub struct Progres {
     pub fichiers: u64,
     /// Leur taille.
     pub octets: u64,
-    /// Fichiers laissés tels que l'application les veut : elle a écrit à ce nom,
-    /// ou effacé leur dossier. Une coupure peut en oublier quelques-uns.
+    /// Fichiers laissés tels que l'application les a écrits, au même nom.
     pub laisses: u64,
+    /// Dossiers qu'elle a effacés, déplacés ou remplacés avant que leurs fichiers
+    /// n'arrivent, tels qu'on les montre : les premiers.
+    #[serde(default)]
+    pub disparus: Vec<String>,
+    /// Fichiers qui devaient y arriver, et n'arriveront pas.
+    #[serde(default)]
+    pub disparus_total: u64,
     /// Ce qui manque, comme dans `Rendu`.
     pub manquants: Vec<NonCopie>,
     /// Leur vrai nombre.
@@ -142,9 +148,12 @@ impl Partage<'_> {
     }
 
     /// Garde un nom de plus à une entrée, pour y rattacher ceux de la suite.
-    /// Sans lui, ils reviendraient à part : c'est moins grave que d'échouer.
-    pub(super) fn retenir(&self, racine: &OwnedFd, chemin: &[u8], lien: &Lien) {
-        let _ = cible::relier(racine, chemin, &self.liens, lien.nom().as_bytes());
+    /// Sans lui, ils reviendront à part, et la raison est rendue : c'est moins
+    /// grave que d'échouer.
+    pub(super) fn retenir(&self, racine: &OwnedFd, chemin: &[u8], lien: &Lien) -> Option<String> {
+        let fait = cible::relier(racine, chemin, &self.liens, lien.nom().as_bytes());
+        let raison = fait.err()?;
+        Some(format!("ses autres noms reviendront à part : {raison}"))
     }
 }
 
@@ -327,15 +336,16 @@ impl Depot {
             return Ok(etat.progres);
         }
         let racine = vers.try_clone().map_err(refuse(b""))?;
+        let etapes = etapes(chemin)?;
         let mut atelier = Atelier {
             volume: vers,
             racine: atelier,
+            nom: etapes.join("/").into_bytes(),
             pas,
         };
         // Avant même d'ouvrir la copie : ce qui est prêt arrive.
         atelier.livrer(&mut etat)?;
         atelier.balayer()?;
-        let etapes = etapes(chemin)?;
         let mut lecteur = Lecteur::new(self)?;
         let (instantane, arbre) = self.instantane(id)?;
         let noeud = lecteur
@@ -381,6 +391,7 @@ impl Depot {
             nommes,
             passes: &passes,
             lot: Lot::default(),
+            en_pose: false,
             r,
             atelier,
             etat,
@@ -388,8 +399,10 @@ impl Depot {
         match suivante.tout(&noeud) {
             Ok(()) => Ok(suivante.etat.progres),
             Err(e) => {
-                // Ce qui est prêt n'a pas à attendre la prochaine fois.
-                if !matches!(e, CoffreError::Annule) {
+                // Ce qui est prêt n'a pas à attendre la prochaine fois. Mais coupé
+                // pendant qu'il se notait, un lot reste au dernier `etat` écrit : un
+                // autre l'oublierait, et ses fichiers seraient effacés.
+                if !matches!(e, CoffreError::Annule) && !suivante.en_pose {
                     let _ = suivante.poser(false);
                 }
                 Err(e)
@@ -414,6 +427,8 @@ struct Suivante<'a, 'p> {
     nommes: HashSet<String>,
     passes: &'a Cell<u64>,
     lot: Lot,
+    /// Un lot se note et se livre : après un échec, ne plus toucher à `etat`.
+    en_pose: bool,
     r: Restauration<'a>,
     atelier: Atelier<'p>,
     etat: Etat,
@@ -705,7 +720,8 @@ impl Suivante<'_, '_> {
     fn poser(&mut self, fini: bool) -> Result<(), CoffreError> {
         (self.atelier.pas)("sync")?;
         // Le lot, et les livraisons du précédent, que `etat` va oublier.
-        rustix::fs::syncfs(&self.atelier.racine).map_err(|e| refuse(ETAT.as_bytes())(e.into()))?;
+        self.atelier.garder()?;
+        self.en_pose = true;
         let lot = std::mem::take(&mut self.lot);
         self.etat.lot += 1;
         self.etat.attendus = lot.attendus;
@@ -717,7 +733,9 @@ impl Suivante<'_, '_> {
         self.etat.progres.manquants_total = self.r.manquants.total;
         self.etat.progres.fini = fini;
         self.etat.ecrire(&self.atelier.racine, self.atelier.pas)?;
-        self.atelier.livrer(&mut self.etat)
+        self.atelier.livrer(&mut self.etat)?;
+        self.en_pose = false;
+        Ok(())
     }
 }
 
@@ -727,12 +745,32 @@ const ABIMEE: &str = "description abîmée : la suite du dossier manque";
 struct Atelier<'p> {
     volume: OwnedFd,
     racine: OwnedFd,
+    /// Nom du volume dans la copie.
+    nom: Vec<u8>,
     pas: Pas<'p>,
 }
 
+/// Dossiers disparus nommés, au plus.
+const MAX_DISPARUS: usize = 100;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Fois où tout a été mis sur le disque.
+    static GARDES: Cell<usize> = const { Cell::new(0) };
+}
+
 impl Atelier<'_> {
+    /// Met sur le disque tout ce qui est écrit dans l'atelier et le volume.
+    fn garder(&self) -> Result<(), CoffreError> {
+        rustix::fs::syncfs(&self.racine).map_err(|e| refuse(ETAT.as_bytes())(e.into()))?;
+        #[cfg(test)]
+        GARDES.with(|n| n.set(n.get() + 1));
+        Ok(())
+    }
+
     /// Met à leur place les fichiers du lot noté dans `etat` qui n'y sont pas
-    /// encore. Se refait sans dommage.
+    /// encore. Se refait sans dommage. Ceux dont l'application ne veut pas ne
+    /// quittent le lot qu'une fois comptés dans `etat`.
     fn livrer(&mut self, etat: &mut Etat) -> Result<(), CoffreError> {
         let attendus = std::mem::take(&mut etat.attendus);
         if attendus.is_empty() {
@@ -747,6 +785,7 @@ impl Atelier<'_> {
         };
         let liens = ouvrir(&self.racine, LIENS, Genre::Dossier)
             .map_err(|e| refuse(LIENS.as_bytes())(e.into()))?;
+        let mut refuses = Vec::new();
         for (rang, attendu) in attendus.iter().enumerate() {
             let rang = rang.to_string();
             let chemin = &attendu.chemin.0;
@@ -771,19 +810,43 @@ impl Atelier<'_> {
             });
             match livre {
                 Ok(()) => {}
-                // L'application a mis autre chose à ce nom, ou effacé le
-                // dossier, ou mis un lien ou un fichier à la place.
-                Err(Errno::EXIST | Errno::NOENT | Errno::NOTDIR | Errno::ISDIR | Errno::LOOP) => {
+                // L'application a mis autre chose à ce nom.
+                Err(Errno::EXIST) => {
                     etat.progres.laisses += 1;
-                    (self.pas)("laisser")?;
-                    rustix::fs::unlinkat(&lot, &rang, AtFlags::empty()).map_err(refuse)?;
+                    refuses.push(rang);
+                }
+                // Elle a ôté son dossier, ou mis un lien ou un fichier à la place.
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => {
+                    self.disparaitre(chemin, &mut etat.progres);
+                    refuses.push(rang);
                 }
                 Err(e) => return Err(refuse(e)),
+            }
+        }
+        if !refuses.is_empty() {
+            (self.pas)("sync")?;
+            self.garder()?;
+            etat.ecrire(&self.racine, self.pas)?;
+            for rang in refuses {
+                (self.pas)("laisser")?;
+                rustix::fs::unlinkat(&lot, &rang, AtFlags::empty())
+                    .map_err(|e| refuse(nom.as_bytes())(e.into()))?;
             }
         }
         (self.pas)("vider")?;
         let _ = rustix::fs::unlinkat(&self.racine, &nom, AtFlags::REMOVEDIR);
         Ok(())
+    }
+
+    fn disparaitre(&self, chemin: &[u8], progres: &mut Progres) {
+        progres.disparus_total += 1;
+        let coupure = chemin.iter().rposition(|o| *o == b'/').unwrap_or(0);
+        let dossier = montrer(&joindre(&self.nom, &chemin[..coupure]));
+        let dossier = dossier.trim_end_matches('/');
+        let connu = progres.disparus.iter().any(|d| d == dossier);
+        if !connu && progres.disparus.len() < MAX_DISPARUS {
+            progres.disparus.push(dossier.to_owned());
+        }
     }
 
     /// Efface les lots que rien ne nomme : coupés avant d'être notés.
@@ -1059,12 +1122,23 @@ mod tests {
             d
         }
 
+        /// Où un essai peut monter un disque à lui.
+        fn disque(&self) -> PathBuf {
+            self.ici.join("disque")
+        }
+
+        fn sur(&self, nom: &str) -> PathBuf {
+            let disque = self.disque();
+            let d = if disque.is_dir() { &disque } else { &self.ici };
+            d.join(nom)
+        }
+
         fn volume(&self) -> PathBuf {
-            self.ici.join("neuf")
+            self.sur("neuf")
         }
 
         fn atelier(&self) -> PathBuf {
-            self.ici.join("atelier")
+            self.sur("atelier")
         }
 
         /// Fait le début dans un volume neuf.
@@ -1088,21 +1162,25 @@ mod tests {
         /// d'écritures passées.
         fn suite(&self, depot: &Depot, coupe: usize) -> (Result<Progres, CoffreError>, usize) {
             let mut pas = 0;
-            let r = depot.suivre(
+            let r = self.avancer(depot, &mut |_| {
+                if pas >= coupe {
+                    return Err(CoffreError::Interrompu);
+                }
+                pas += 1;
+                Ok(())
+            });
+            (r, pas)
+        }
+
+        fn avancer(&self, depot: &Depot, pas: Pas<'_>) -> Result<Progres, CoffreError> {
+            depot.suivre(
                 &self.id,
                 ("data", &self.tot),
                 (fd(&self.volume()), fd(&self.atelier())),
                 &|id| id,
                 &mut |_, _| ControlFlow::Continue(()),
-                &mut |_| {
-                    if pas >= coupe {
-                        return Err(CoffreError::Interrompu);
-                    }
-                    pas += 1;
-                    Ok(())
-                },
-            );
-            (r, pas)
+                pas,
+            )
         }
 
         /// Ce qu'une coupure de courant peut faire à ce qui n'est pas noté.
@@ -1316,6 +1394,144 @@ mod tests {
         a_chaque_coupure(true);
     }
 
+    fn plein() -> CoffreError {
+        let cause = std::io::Error::from_raw_os_error(28);
+        let fichier = "essai".to_owned();
+        CoffreError::Ecriture { fichier, cause }
+    }
+
+    /// Le disque refuse une seule écriture, n'importe laquelle, puis répond de nouveau :
+    /// tout arrive quand même.
+    #[test]
+    fn one_refused_write_loses_nothing() {
+        let e = Essai::new(&["data/config"], peertube);
+        let depot = e.tenu();
+        let voulu = etat(&e.ici.join("source"));
+        e.debut(&depot);
+        let (_, pas) = e.suite(&depot, usize::MAX);
+        let mut perdus = Vec::new();
+        for refuse in 0..pas {
+            e.debut(&depot);
+            let mut vus = 0;
+            let mut ou = String::new();
+            let r = e.avancer(&depot, &mut |quoi| {
+                vus += 1;
+                if vus == refuse + 1 {
+                    ou = quoi.to_owned();
+                    return Err(plein());
+                }
+                Ok(())
+            });
+            assert!(r.is_err(), "{refuse} : {ou}");
+            let fini = e.suite(&depot, usize::MAX).0.unwrap();
+            assert!(fini.fini, "{refuse}");
+            if etat(&e.volume()) != voulu || fini.laisses > 0 {
+                perdus.push(format!("{refuse} {ou}"));
+            }
+        }
+        assert!(perdus.is_empty(), "perdus après : {perdus:?}");
+    }
+
+    /// Un lot n'est nommé dans `etat` qu'une fois ses fichiers sur le disque.
+    #[test]
+    fn batch_reaches_the_disk_before_it_is_named() {
+        let e = Essai::new(&["data/config"], peertube);
+        let depot = e.tenu();
+        e.debut(&depot);
+        let mut ecrit_a = None;
+        let mut notes = 0;
+        let r = e.avancer(&depot, &mut |quoi| {
+            let gardes = GARDES.with(Cell::get);
+            match quoi {
+                "fichier" | "livrer" => ecrit_a = Some(gardes),
+                "etat" => {
+                    notes += 1;
+                    assert!(ecrit_a.is_none_or(|a| gardes > a), "{notes}");
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        assert!(r.unwrap().fini && notes > 3);
+    }
+
+    /// Ce que l'application a refusé reste compté, même après une coupure.
+    #[test]
+    fn what_the_app_refused_is_counted_through_any_cut() {
+        let e = Essai::new(&["data/config"], peertube);
+        let depot = e.tenu();
+        let v = e.volume();
+        let debut = || {
+            e.debut(&depot);
+            fs::remove_dir_all(v.join("videos/hd")).unwrap();
+            fs::write(v.join("videos/2"), "à l'application").unwrap();
+        };
+        debut();
+        let (_, pas) = e.suite(&depot, usize::MAX);
+        for coupe in 0..pas {
+            debut();
+            assert!(e.suite(&depot, coupe).0.is_err(), "{coupe}");
+            e.sans_courant();
+            let fini = e.suite(&depot, usize::MAX).0.unwrap();
+            assert_eq!((fini.laisses, fini.disparus_total), (1, 4), "{coupe}");
+            assert_eq!(fini.disparus, ["data/videos/hd"], "{coupe}");
+        }
+    }
+
+    /// Un vrai disque plein : l'application le remplit pendant qu'un lot se note.
+    #[test]
+    #[ignore = "root : monte un petit tmpfs"]
+    fn full_disk_loses_nothing() {
+        let monter = |commande: &str, args: &[&str]| {
+            let mut c = std::process::Command::new(commande);
+            assert!(c.args(args).status().unwrap().success(), "{commande}");
+        };
+        // Des noms longs : la liste d'un lot prend deux pages, sans eux une seule.
+        let long = vec!["n".repeat(200); 9].join("/");
+        let e = Essai::new(&["data/config"], |v| {
+            peertube(v);
+            for i in 0..5 {
+                ecrire(v.join(&long).join(i.to_string()), "au fond");
+            }
+        });
+        fs::create_dir(e.disque()).unwrap();
+        let disque = e.disque();
+        let disque = disque.to_str().unwrap();
+        monter("mount", &["-t", "tmpfs", "-o", "size=1m", "tmpfs", disque]);
+        let depot = e.tenu();
+        let voulu = etat(&e.ici.join("source"));
+        let fait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut refuses = 0;
+            for tour in 1.. {
+                e.debut(&depot);
+                let gros = e.volume().join("gros");
+                let mut notes = 0;
+                let r = e.avancer(&depot, &mut |quoi| {
+                    notes += usize::from(quoi == "etat");
+                    if quoi == "etat" && notes == tour {
+                        let mut f = fs::File::create(&gros).unwrap();
+                        while f.write_all(&[7; 4096]).is_ok() {}
+                        // Il reste une page.
+                        let taille = f.metadata().unwrap().len();
+                        f.set_len(taille - 4096).unwrap();
+                    }
+                    Ok(())
+                });
+                if notes < tour {
+                    assert!(refuses > 0 && r.is_ok(), "{tour}");
+                    return;
+                }
+                refuses += usize::from(r.is_err());
+                fs::remove_file(&gros).unwrap();
+                let fini = e.suite(&depot, usize::MAX).0.unwrap();
+                assert!(fini.fini && fini.laisses == 0, "{tour} : {fini:?}");
+                assert_eq!(etat(&e.volume()), voulu, "{tour}");
+            }
+        }));
+        monter("umount", &["-l", disque]);
+        fait.unwrap();
+    }
+
     /// Un dossier effacé, refait, déplacé ou remplacé par un lien : ce qu'il
     /// contenait ne revient pas, et rien ne sort du volume.
     #[test]
@@ -1324,23 +1540,42 @@ mod tests {
             for d in ["efface", "refait", "lien", "fichier", "monte/lien"] {
                 ecrire(v.join(d).join("f"), d);
             }
+            ecrire(v.join("milieu/y/f"), "milieu");
+            ecrire(v.join("milieu/y/z/f"), "milieu");
             ecrire(v.join("intact/f"), "intact");
             ecrire(v.join("config/a"), "a");
         });
         let depot = e.depot();
-        e.debut(&depot);
         let (v, dehors) = (e.volume(), e.ici.join("dehors"));
-        fs::create_dir(&dehors).unwrap();
+        fs::create_dir_all(dehors.join("y/z")).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        e.debut(&depot);
         for d in ["efface", "refait", "lien", "fichier", "monte/lien"] {
             fs::remove_dir(v.join(d)).unwrap();
         }
+        // Un lien au milieu du chemin, vers un dossier plus vieux qui a la suite.
+        fs::remove_dir_all(v.join("milieu")).unwrap();
+        symlink(&dehors, v.join("milieu")).unwrap();
         fs::create_dir(v.join("refait")).unwrap();
         symlink(&dehors, v.join("lien")).unwrap();
         symlink("../../dehors", v.join("monte/lien")).unwrap();
         fs::write(v.join("fichier"), "").unwrap();
         let fini = e.suite(&depot, usize::MAX).0.unwrap();
-        assert!(fini.fini && fini.laisses == 5, "{fini:?}");
-        assert_eq!(fs::read_dir(&dehors).unwrap().count(), 0);
+        assert!(fini.fini && fini.laisses == 0, "{fini:?}");
+        // Dit, et pas seulement compté.
+        assert_eq!(fini.disparus_total, 7, "{fini:?}");
+        let voulus = [
+            "data/efface",
+            "data/fichier",
+            "data/lien",
+            "data/milieu/y",
+            "data/milieu/y/z",
+            "data/monte/lien",
+            "data/refait",
+        ];
+        assert_eq!(fini.disparus, voulus);
+        let sortis = etat(&dehors).into_keys().collect::<Vec<_>>();
+        assert_eq!(sortis, ["y", "y/z"], "rien n'est écrit hors du volume");
         assert_eq!(fs::read_dir(v.join("refait")).unwrap().count(), 0);
         assert_eq!(fs::read_to_string(v.join("intact/f")).unwrap(), "intact");
     }

@@ -291,7 +291,7 @@ async fn service_starts_before_its_videos_are_back() {
     let mut c = lancer(&e, "web", &[]);
     let mut lignes = BufReader::new(c.stderr.take().unwrap()).lines();
     let mut dit = String::new();
-    while !dit.contains("l'emporte sur la copie") {
+    while !dit.contains("l'arrivée de celui de la copie") {
         dit += &lignes.next().unwrap_or_else(|| panic!("{dit}")).unwrap();
     }
     assert!(dit.contains("Arrivera pendant qu'il tourne"), "{dit}");

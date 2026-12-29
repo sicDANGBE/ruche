@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use ruche_api::Sauvegardes;
-use ruche_coffre::{Choix, Copie, Depot, Dossier, Origine};
+use ruche_coffre::{Choix, CoffreError, Copie, Depot, Dossier, Origine};
 
 use super::super::service::{Coffre, Delais, Lanceur};
 use super::*;
 
 const JOUR: Duration = Duration::from_secs(24 * 3600);
+/// Entre deux lectures d'un dépôt.
+const PAUSE: Duration = Duration::from_millis(100);
 
 impl Essais {
     /// Comme `new`, avec un ménage qui n'attend presque pas.
@@ -20,7 +22,7 @@ impl Essais {
         e
     }
 
-    fn presse(&self) -> Arc<Coffre> {
+    pub(super) fn presse(&self) -> Arc<Coffre> {
         Coffre::new(
             self.env.state.clone(),
             self.env.ring.clone(),
@@ -35,8 +37,16 @@ impl Essais {
     }
 
     async fn ouvrir(&self) -> Depot {
-        let support = Arc::new(Dossier::ouvrir(&self.depot()).unwrap());
-        Depot::ouvrir(support, &self.mot().await).unwrap()
+        let mot = self.mot().await;
+        // Sans verrou, un ménage peut remplacer l'index entre sa liste et sa lecture.
+        for _ in 0..20 {
+            let support = Arc::new(Dossier::ouvrir(&self.depot()).unwrap());
+            match Depot::ouvrir(support, &mot) {
+                Err(CoffreError::Support { .. }) => tokio::time::sleep(PAUSE).await,
+                r => return r.unwrap(),
+            }
+        }
+        panic!("dépôt illisible");
     }
 
     /// Copies d'il y a tant de jours, de cette taille, faites sans le démon.

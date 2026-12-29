@@ -235,15 +235,20 @@ demarrer_apres = ["data/config"]
 revenus et vérifiés. Tous les autres dossiers existent déjà, mais vides, et se remplissent pendant qu'il
 tourne. Un fichier n'apparaît qu'une fois entier.
 
-- **Ce que l'application fait l'emporte sur la copie** : un fichier qu'elle a créé ou modifié, un
-  dossier qu'elle a effacé.
+- **Ce que l'application écrit reste** : un fichier qu'elle a créé ou modifié n'est jamais remplacé.
+- **Un fichier créé puis effacé avant l'arrivée de celui de la copie revient** : Ruche ne peut pas savoir
+  qu'il a été effacé.
+- **Un dossier que l'application efface, déplace ou refait** avant l'arrivée de ses fichiers ne les reçoit
+  pas. `ruche status` donne leur nombre, `ruche sauvegarde` nomme le dossier.
 - `ruche status` et `ruche sauvegarde` disent ce qui manque, et le temps estimé.
 - Machine éteinte, disque débranché, service arrêté : tout reprend là où cela en était, seul. Rebranché,
   un disque est réessayé dans les 10 minutes.
 - **Aucune copie du service pendant ce temps** (`R1750`) : elle n'aurait pas tout. Les copies reprennent à la fin.
+- S'il manque alors des fichiers, elles se disent incomplètes, et la dernière complète est gardée.
 - `--annuler` marche toujours, pendant et après.
-- Le disque ne reviendra pas ? `sudo ruche restaurer video -n maison/site --renoncer` garde le service sans
-  ce qui manque, et les copies reprennent.
+- Le disque ne reviendra pas, ou ces fichiers ne servent plus ? `sudo ruche restaurer video -n maison/site --renoncer`
+  garde le service sans eux, et les copies se disent complètes. **C'est définitif** : pour les ravoir, il
+  faudra tout restaurer à nouveau.
 
 **Jamais pour une base de données**, ni pour une application qui, au démarrage, efface de sa base ce
 qu'elle ne trouve pas sur le disque. [Les détails](reference-sauvegarde.md#repartir-avant-la-fin).

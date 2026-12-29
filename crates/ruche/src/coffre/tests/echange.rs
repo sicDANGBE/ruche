@@ -152,7 +152,6 @@ impl Monde {
                 age: Some(0),
                 volumes: volumes.collect(),
                 ecartee: false,
-                manques: None,
             });
             for v in self.cas.neufs {
                 poser(&self.lieux().garde(7).join(v), &format!("neuf-{v}"));
@@ -217,17 +216,19 @@ impl Monde {
     }
 
     /// Ce qui doit encore arriver dans les volumes restaurés.
-    fn reste(&self) -> Reste {
-        Reste {
+    fn restes(&self) -> Vec<Reste> {
+        let restes = self.cas.neufs.iter().map(|v| Reste {
             numero: 0,
-            volumes: self.cas.neufs.iter().map(|v| ((*v).into(), 0)).collect(),
+            volume: (*v).into(),
+            inode: 0,
             depuis: Depuis::d_essai(),
             copie: "ab".into(),
             date: 1,
             tot: vec![],
             fichiers: 1,
             octets: 1,
-        }
+        });
+        restes.collect()
     }
 
     /// La suite d'une restauration ne va que dans ses volumes, et y trouve son atelier.
@@ -235,14 +236,14 @@ impl Monde {
         let lieux = self.lieux();
         let ici = contenus(&self.place());
         let restaure = |v: &&&str| ici.get(**v).is_some_and(|q| *q == format!("neuf-{v}"));
-        let actif = note.actif(&lieux);
+        let actifs = note.actifs(&lieux);
         if self.cas.annuler {
-            assert_eq!(actif, None, "{quand}");
+            assert!(actifs.is_empty(), "{quand}");
             return;
         }
-        let tous = self.cas.neufs.iter().filter(restaure).count() == self.cas.neufs.len();
-        assert_eq!(actif.is_some(), tous, "{quand} : {ici:?}, {note:?}");
-        if let Some(r) = actif {
+        let voulus = self.cas.neufs.iter().filter(restaure).count();
+        assert_eq!(actifs.len(), voulus, "{quand} : {ici:?}, {note:?}");
+        if let Some(r) = actifs.first() {
             lieux.ranger_atelier(r.numero).unwrap();
             let la = lieux.atelier(r.numero).join("quoi");
             assert!(la.exists(), "{quand} : sans atelier");
@@ -264,7 +265,7 @@ impl Monde {
         let volumes: Vec<String> = self.cas.neufs.iter().map(|v| (*v).into()).collect();
         let neufs = self.lieux().neufs();
         let garde = coffre.notes.lire(SERVICE).unwrap().a_remettre().cloned();
-        let reste = self.reste();
+        let restes = self.restes();
         let remise = match garde {
             Some(g) if self.cas.annuler => Remise::Garde(g),
             _ => {
@@ -272,7 +273,7 @@ impl Monde {
                     poser(&neufs.dossier.join(v), &format!("neuf-{v}"));
                 }
                 poser(&neufs.dossier.join(ATELIERS), "atelier");
-                Remise::Neufs(&volumes, &neufs, Some(&reste))
+                Remise::Neufs(&volumes, &neufs, &restes)
             }
         };
         let r = coffre.echanger(&self.s, remise, &poste, &mut coupure).await;

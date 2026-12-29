@@ -101,16 +101,18 @@ pub struct Gardee {
     pub volumes: Vec<Garde>,
     /// Des volumes restaurés qui n'ont pas été retenus : `--annuler` n'y va pas.
     pub ecartee: bool,
-    /// Fichiers qui n'ont pas pu revenir après l'échange, à montrer tant qu'elle existe.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manques: Option<Manques>,
 }
 
-/// Fichiers d'une copie qui ne sont pas revenus.
+/// Fichiers d'une copie qui ne sont pas revenus dans un volume remis en service avant la
+/// fin. Elle suit ce volume partout, jusqu'à ce que quelqu'un y renonce.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Manques {
-    /// Date de la copie.
-    pub copie: u64,
+pub struct Perte {
+    /// Volume, et son inode.
+    pub volume: String,
+    pub inode: u64,
+    /// Numéro de la copie, et sa date.
+    pub copie: String,
+    pub date: u64,
     /// Leur nombre.
     pub total: u64,
     /// Les premiers.
@@ -127,6 +129,9 @@ pub struct Reprise {
     /// Ce qui doit encore arriver dans des volumes restaurés, en place ou gardés.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restes: Vec<Reste>,
+    /// Ce qui n'y est pas arrivé.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pertes: Vec<Perte>,
 }
 
 /// Ce qu'est devenu un échange commencé.
@@ -414,8 +419,10 @@ impl Lieux {
     }
 
     /// Efface un atelier qui ne sert plus, où qu'il soit.
-    pub fn jeter_atelier(&self, n: u64) {
-        for d in [self.atelier(n), self.garde(n).join(ATELIERS)] {
+    /// Avec un volume, sa part seulement : les autres se remplissent encore.
+    pub fn jeter_atelier(&self, n: u64, volume: Option<&str>) {
+        for mut d in [self.atelier(n), self.garde(n).join(ATELIERS)] {
+            d.extend(volume);
             if let Err(e) = jeter(&self.racine, &d) {
                 ruche_journal::warn!("{} non effacé : {e}", d.display());
             }
@@ -594,35 +601,35 @@ impl Lieux {
     }
 }
 
+/// Vrai si ce volume en place est celui-là.
+fn la(lieux: &Lieux, volume: &str, inode: u64) -> bool {
+    matches!(volume::numero(&lieux.en_place(volume)), Ok(Some(n)) if n == inode)
+}
+
 impl Reprise {
     /// La garde que `--annuler` remet.
     pub fn a_remettre(&self) -> Option<&Gardee> {
         self.gardes.iter().rfind(|g| !g.ecartee)
     }
 
-    /// Ce qui doit encore arriver dans les volumes en place. Rien pendant un échange.
-    pub fn actif(&self, lieux: &Lieux) -> Option<&Reste> {
-        if self.echange.is_some() {
-            return None;
-        }
-        self.restes.iter().find(|r| {
-            let la = |v: &str, n: u64| matches!(volume::numero(&lieux.en_place(v)), Ok(Some(x)) if x == n);
-            r.volumes.iter().all(|(v, n)| la(v, *n))
-        })
+    /// Ce qui doit encore arriver dans chaque volume en place. Rien pendant un échange.
+    pub fn actifs(&self, lieux: &Lieux) -> Vec<&Reste> {
+        let restes = self.restes.iter().filter(|_| self.echange.is_none());
+        restes.filter(|r| la(lieux, &r.volume, r.inode)).collect()
     }
 
-    /// Ce que la restauration des volumes en place n'a pas pu rendre.
-    pub fn manques(&self) -> Option<&Manques> {
-        self.gardes.last()?.manques.as_ref()
+    /// Ce qui n'est pas arrivé dans les volumes en place.
+    pub fn pertes(&self, lieux: &Lieux) -> Vec<&Perte> {
+        let pertes = self.pertes.iter();
+        pertes.filter(|p| la(lieux, &p.volume, p.inode)).collect()
     }
 
-    /// Vrai si les volumes de ce reste sont encore quelque part. Dans le doute, oui.
-    fn existe(&self, lieux: &Lieux, r: &Reste) -> bool {
-        r.volumes.iter().any(|(v, n)| {
-            let gardes = self.gardes.iter().map(|g| lieux.garde(g.numero).join(v));
-            let mut tous = gardes.chain([lieux.en_place(v)]);
-            tous.any(|d| volume::numero(&d).map_or(true, |x| x == Some(*n)))
-        })
+    /// Vrai si ce volume est encore quelque part. Dans le doute, oui.
+    fn existe(&self, lieux: &Lieux, volume: &str, inode: u64) -> bool {
+        let gardes = self.gardes.iter();
+        let gardes = gardes.map(|g| lieux.garde(g.numero).join(volume));
+        let mut tous = gardes.chain([lieux.en_place(volume)]);
+        tous.any(|d| volume::numero(&d).map_or(true, |x| x == Some(inode)))
     }
 
     /// Un numéro de garde qui n'a jamais servi à ce service.
@@ -729,7 +736,6 @@ impl Reprise {
             age: None,
             volumes,
             ecartee,
-            manques: None,
         });
     }
 }
@@ -943,8 +949,9 @@ pub fn vieillir(
     let avant = r.clone();
     // Tant que ses volumes se remplissent, une restauration n'est pas finie : ce qu'elle a
     // remplacé ne vieillit pas.
-    let actif = r.actif(&lieux).map(|x| x.numero);
-    for g in r.gardes.iter_mut().filter(|g| Some(g.numero) != actif) {
+    let actifs: Vec<u64> = r.actifs(&lieux).iter().map(|x| x.numero).collect();
+    let calmes = r.gardes.iter_mut();
+    for g in calmes.filter(|g| !actifs.contains(&g.numero)) {
         g.age = Some(g.age.map_or(0, |a| a.saturating_add(ecoule.as_secs())));
     }
     // D'abord les volumes : coupé ici, `--annuler` voit qu'ils ont disparu. Dans
@@ -954,6 +961,13 @@ pub fn vieillir(
             return true;
         }
         let d = lieux.garde(g.numero);
+        // Un de ses volumes, gardé ailleurs depuis, a encore besoin de son atelier.
+        if r.restes.iter().any(|x| x.numero == g.numero)
+            && let Err(e) = lieux.ranger_atelier(g.numero)
+        {
+            ruche_journal::warn!("{service} : volume gardé non effacé : {e}");
+            return true;
+        }
         if let Err(e) = jeter(racine, &d) {
             ruche_journal::warn!("{service} : volume gardé non effacé : {e}");
             return true;
@@ -963,7 +977,14 @@ pub fn vieillir(
         false
     });
     let restes = std::mem::take(&mut r.restes);
-    r.restes = restes.into_iter().filter(|x| r.existe(&lieux, x)).collect();
+    let restes = restes.into_iter();
+    r.restes = restes
+        .filter(|x| r.existe(&lieux, &x.volume, x.inode))
+        .collect();
+    let pertes = std::mem::take(&mut r.pertes).into_iter();
+    r.pertes = pertes
+        .filter(|x| r.existe(&lieux, &x.volume, x.inode))
+        .collect();
     if (r != avant || !ecoule.is_zero())
         && let Err(e) = notes.ecrire(service, &r)
     {
@@ -973,7 +994,7 @@ pub fn vieillir(
     // Après la note : un atelier qu'elle nomme encore doit rester.
     for n in lieux.ateliers() {
         if !r.restes.iter().any(|x| x.numero == n) {
-            lieux.jeter_atelier(n);
+            lieux.jeter_atelier(n, None);
         }
     }
     Ok(dit)
@@ -1043,6 +1064,7 @@ mod tests {
                 echange: Some(e.clone()),
                 gardes: vec![],
                 restes: vec![],
+                pertes: vec![],
             };
             self.notes.ecrire("m/base", &r).unwrap();
             (neufs, e)
@@ -1170,6 +1192,31 @@ mod tests {
         assert_eq!(e.places(), textes(ANCIENS));
     }
 
+    /// Pendant un échange, rien n'arrive nulle part, même si le volume est déjà en place.
+    #[test]
+    fn nothing_comes_during_a_swap() {
+        let e = Essai::new();
+        let (_neufs, x) = e.prets();
+        let r = Reste {
+            numero: 5,
+            volume: "a".into(),
+            inode: volume::numero(&e.place("a")).unwrap().unwrap(),
+            depuis: crate::coffre::restaurer::Depuis::d_essai(),
+            copie: "ab".into(),
+            date: 0,
+            tot: vec![],
+            fichiers: 1,
+            octets: 1,
+        };
+        let mut note = Reprise {
+            restes: vec![r],
+            ..Reprise::default()
+        };
+        assert_eq!(note.actifs(&e.lieux).len(), 1);
+        note.echange = Some(x);
+        assert!(note.actifs(&e.lieux).is_empty());
+    }
+
     /// Rien n'a bougé, et le volume que le service a créé a reçu l'inode du neuf effacé :
     /// il reste à sa place.
     #[test]
@@ -1189,6 +1236,7 @@ mod tests {
             echange: Some(x),
             gardes: vec![],
             restes: vec![],
+            pertes: vec![],
         };
         e.notes.ecrire("m/base", &r).unwrap();
         assert!(e.reprendre().is_empty());
@@ -1211,6 +1259,7 @@ mod tests {
             echange: Some(x),
             gardes: vec![],
             restes: vec![],
+            pertes: vec![],
         };
         e.notes.ecrire("m/base", &r).unwrap();
         let fait = reprendre(&e.notes, e.d.path(), Vec::new);

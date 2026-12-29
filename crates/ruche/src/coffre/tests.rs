@@ -124,6 +124,7 @@ fn delais() -> Delais {
         export: Duration::from_secs(8),
         reprise: Duration::from_secs(1),
         suite: Duration::from_millis(50),
+        suite_fin: Duration::from_secs(8),
         ..Delais::default()
     }
 }

@@ -631,7 +631,8 @@ gardés a disparu.
 |---|---|
 | créé ou modifié le fichier | le sien reste |
 | effacé un fichier déjà arrivé | il ne revient pas |
-| effacé un dossier, même refait du même nom | rien de ce qu'il contenait n'y revient |
+| effacé, déplacé ou refait un dossier | les fichiers qui devaient y arriver n'arrivent pas, et sont comptés comme manquants |
+| remis à la place d'un dossier un autre, plus ancien, du même volume | de même : Ruche suit le dossier, pas son nom |
 | remplacé un dossier par un lien | rien n'est écrit à travers |
 | créé puis effacé un fichier **pas encore arrivé** | celui de la copie arrive : Ruche ne peut pas le savoir |
 
@@ -640,12 +641,20 @@ gardés a disparu.
 - **Service arrêté ou mis à jour** : le reste arrive quand même. **Service supprimé** : le reste attend qu'il soit
   déclaré à nouveau.
 - **`--annuler`** remet l'ancien volume. L'incomplet est gardé 7 jours avec ce qui lui manque : un second
-  `--annuler` y revient, et la suite continue, si le ménage n'a pas retiré sa copie entre-temps. L'ancien
+  `--annuler` y revient, et la suite continue : le ménage garde la copie d'où elle vient. L'ancien
   volume ne vieillit pas tant que tout n'est pas arrivé.
 - **Copies** : refusées pour ce service jusqu'à la fin (`R1750`), à la main comme à l'heure fixe. Le ménage du
   disque d'où viennent les fichiers attend aussi.
-- **Fichier illisible dans la copie** : les autres arrivent, et `ruche sauvegarde` nomme ceux qui manquent. Si
-  c'est la liste des dossiers qui ne se lit pas, la suite attend : `--renoncer` y met fin.
+- **Plusieurs volumes** : chacun a sa suite. En restaurer un seul, avec une copie qui ne contient que lui,
+  n'arrête pas celle des autres.
+- **Fichier illisible dans la copie, ou dossier disparu du volume** : les autres arrivent. `ruche status`,
+  `ruche sauvegarde` et l'accord d'une autre restauration disent combien manquent ; `ruche sauvegarde` nomme les
+  premiers. Les copies du service se disent incomplètes, et le ménage garde la dernière complète, jusqu'à
+  `--renoncer`. Si c'est la liste des dossiers qui ne se lit pas, la suite attend.
+- **`--renoncer` est définitif** : ni la suite, ni la liste de ce qui manque ne reviennent, et le ménage peut
+  retirer la copie. `ruche restaurer` avec `--copie` la rend encore, en entier, tant qu'elle existe.
+- **Un disque figé tient la suite** : une autre restauration, `--annuler` et `--renoncer` attendent une minute,
+  puis refusent (`R1720`) sans rien toucher. Deux processus n'écrivent jamais dans un même volume.
 - **Le disque ne répond pas** : elle réessaie seule, toutes les 10 minutes au plus. Elle ne passe pas à la
   copie d'un autre disque.
 - La date d'un dossier change quand un fichier y arrive. Jusqu'à la fin, un fichier qui a plusieurs noms (lien dur)

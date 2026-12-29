@@ -183,8 +183,9 @@ fn tableau(v: &Value) -> String {
         let m = &l["manques"];
         if let Some(total) = m["total"].as_u64() {
             let noms = m["fichiers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let (ns, n) = service.rsplit_once('/').unwrap_or_default();
             fin.push(format!(
-                "⚠ {total} fichier(s) de la copie du {} n'ont pas pu revenir",
+                "⚠ {total} fichier(s) de la copie du {} ne sont pas revenus ; les copies se disent incomplètes jusqu'à `ruche restaurer {n} -n {ns} --renoncer`",
                 jour(m["copie"].as_u64().unwrap_or_default())
             ));
             fin.extend(fichiers(noms, total).lines().map(str::to_owned));
@@ -689,6 +690,7 @@ mod tests {
             "elle attend, et réessaie seule : R1720 : absent",
             "2 fichier(s) de la copie du",
             "v/a : abîmé",
+            "`ruche restaurer site -n m --renoncer`",
         ] {
             assert!(t.contains(m), "{m} : {t}");
         }
