@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
-use ruche_api::{Porteur, sans_copie};
+use ruche_api::{Porteur, Sealer, sans_copie};
 use ruche_config::{Kind, Lieu, Object};
 use serde_json::{Value, json};
 
@@ -123,6 +123,10 @@ impl Coffre {
         // Lus avant d'ouvrir l'état : ils le lisent eux-mêmes.
         let (voulus, noms) = (self.horaires_voulus(), self.noms_ici());
         let suivis = self.suivis.lire();
+        let bases = self.bases().unwrap_or_default();
+        let heure = i64::try_from(maintenant).unwrap_or(i64::MAX);
+        let verrouille = self.keyring.is_locked();
+        let essais = self.essais.soucis(&bases, verrouille, heure);
         let machine = self.ici_id().ok();
         let seule = !self.state.en_cluster();
         let state = self.state.read();
@@ -267,6 +271,42 @@ impl Coffre {
             "ajoutez à `vers` le disque d'une autre machine, un S3 ou un NFS ; vous gardez un second disque ailleurs ? voir W1683 dans docs/guide-sante.md",
             false,
         );
+        dire(
+            "W1689",
+            "bases sans essai de restauration depuis deux semaines",
+            &essais.sans,
+            "",
+            "réglez ce qui est dit, ou lancez-en un : `ruche sauvegarde essayer <service> -n <namespace>`",
+            false,
+        );
+        for (service, disque, detail) in essais.echecs {
+            let (ns, n) = service.rsplit_once('/').unwrap_or_default();
+            let quoi = match detail.contains("R1728") {
+                true => "un autre disque a peut-être une bonne copie ; vérifiez celui-ci",
+                false => "vérifiez `export` et `[load]`",
+            };
+            tous.push(Probleme {
+                code: "R1687",
+                titre: format!("{service} : sa copie sur « {disque} » ne se recharge pas"),
+                detail,
+                remede: format!(
+                    "{quoi}, recopiez avec `ruche sauvegarde lancer {n} -n {ns}`, puis `ruche sauvegarde essayer {n} -n {ns}`"
+                ),
+                dit: false,
+            });
+        }
+        for (service, disque, detail) in essais.differents {
+            let (ns, n) = service.rsplit_once('/').unwrap_or_default();
+            tous.push(Probleme {
+                code: "W1688",
+                titre: format!("{service} : rechargée, sa copie sur « {disque} » n'est pas identique"),
+                detail,
+                remede: format!(
+                    "comparez `export` et `[load]` : l'un oublie ou change des données ; puis `ruche sauvegarde essayer {n} -n {ns}`. Voir « Recharger une base » dans docs/reference-sauvegarde.md"
+                ),
+                dit: false,
+            });
+        }
         for d in &noms {
             let Some(n) = self.suivis.plein_dans(d) else {
                 continue;

@@ -1,6 +1,7 @@
 //! Copies de bout en bout, relues par le vrai `restic`.
 
 mod echange;
+mod essai;
 mod etat;
 mod horaire;
 mod loin;
@@ -147,6 +148,10 @@ struct Faux {
     exports: AtomicUsize,
     /// Place libre annoncée ; 0 : beaucoup.
     libre: AtomicU64,
+    /// Mémoire disponible, sur 1000 ; 0 : inconnue.
+    memoire: AtomicU64,
+    /// Instances lancées à part.
+    a_part: AtomicUsize,
     /// Fichier sans lequel `v` ne permet pas d'être prêt.
     exige: Mutex<Option<&'static str>>,
     /// Volumes neufs créés, et le numéro de celui qui échoue.
@@ -316,6 +321,11 @@ impl Hote for Arc<Faux> {
         })
     }
 
+    fn memoire(&self) -> Option<(u64, u64)> {
+        let libre = self.memoire.load(SeqCst);
+        (libre > 0).then_some((libre << 30, 1000 << 30))
+    }
+
     fn occupe<'a>(&'a self, _: &'a ServiceSpec, _: Vec<String>) -> BoxFuture<'a, u64> {
         Box::pin(async { 0 })
     }
@@ -329,6 +339,7 @@ impl Hote for Arc<Faux> {
         _: &'a ServiceSpec,
         volumes: Volumes,
     ) -> BoxFuture<'a, Result<Box<dyn super::banc::Banc>, Echec>> {
+        self.a_part.fetch_add(1, SeqCst);
         let v = volumes.dossiers[0].1.clone();
         Box::pin(async move { Ok(Box::new(restaurer::FauxBanc(v)) as _) })
     }

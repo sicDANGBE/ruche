@@ -196,6 +196,20 @@ le dit dans `ruche status`. Vérifiez ses données, puis, si c'est voulu :
 `sudo ruche sauvegarde accepter base -n maison/site`. Même chose si des données sont abîmées :
 [que faire](reference-sauvegarde.md#quand-le-ménage-refuse).
 
+### La copie se recharge-t-elle ?
+
+Une fois par semaine, Ruche recharge la dernière copie de chaque base dans une instance à part, sans
+réseau, l'exporte à nouveau et compare. Il faut un `export` et un `[load]`. Le service n'est pas
+touché. `ruche sauvegarde` montre le résultat, et un échec part dans les alertes.
+
+Pour ne pas attendre une semaine, après avoir écrit `export` et `[load]` :
+
+```sh
+sudo ruche sauvegarde essayer base -n maison/site
+```
+
+[Comment, et que faire si c'est différent](reference-sauvegarde.md#lessai-de-chaque-semaine).
+
 ## 4. Restaurer un service
 
 ```sh
@@ -361,7 +375,8 @@ n'abîme pas celles d'avant.
 
 ## 7. Limites
 
-**Pas encore là** : les essais de restauration automatiques.
+**Pas encore là** : les essais de restauration automatiques des fichiers. Seules les bases
+[s'essaient](#la-copie-se-recharge-t-elle-), chaque semaine.
 
 **Un pirate devenu root efface aussi le disque branché** : gardez-en un débranché, ou copiez aussi
 [sur une autre machine](reference-sauvegarde.md#sur-le-disque-dune-autre-machine).

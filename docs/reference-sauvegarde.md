@@ -437,10 +437,10 @@ Sur le disque, chaque machine a son dossier, `machine-<numéro>-<numéro de clé
 
 ```console
 $ sudo ruche sauvegarde
-SERVICE            COPIE LOCALE                   COPIE AILLEURS
-ruche/machine      2026-12-28 à 03:00 (coffre)    -
-maison/site/base   2026-12-28 à 03:01 (coffre)    -
-maison/site/web    -                              -
+SERVICE           COPIE LOCALE                 COPIE AILLEURS  ESSAI
+ruche/machine     2026-12-28 à 03:00 (coffre)  -               -
+maison/site/base  2026-12-28 à 03:01 (coffre)  -               ✓ hier 11:42, contenu identique
+maison/site/web   -                            -               -
   ⚠ aucune sauvegarde : ses données ne sont copiées nulle part
 ```
 
@@ -448,6 +448,7 @@ maison/site/web    -                              -
   un stockage S3 ou un serveur NFS. Les disques ne sont pas lus : c'est ce que Ruche sait de ses dernières copies.
 - `⚠ incomplète`, `⚠ échec` : la dernière copie n'est pas sûre ; la ligne dit de quand date la
   dernière bonne, et la suite dit pourquoi. « Nouvel essai » : Ruche recommencera seul à cette heure.
+- « Essai » : la dernière fois que la copie d'une base a été [rechargée à part](#lessai-de-chaque-semaine).
 - **`⚠ aucune sauvegarde`** : ce service a des données, et rien ne les copie. `ruche apply`
   (`W0245`) et `ruche status` le disent aussi. Déclarez un disque avec `defaut = true`, ou
   `[sauvegarde]` dans le service ; si ces données ne comptent pas, `ephemere = true` sur le volume.
@@ -697,6 +698,42 @@ L'instance à part n'a pas les conteneurs ajoutés du service : la base doit dé
 Sans `[load]`, une copie par `export` ne se restaure pas (`R1729`). Si le nouvel export n'est pas
 identique à la copie, Ruche le dit avant l'accord : la base peut dater ou trier autrement ses
 exports, contrôlez-la après la restauration.
+
+### L'essai de chaque semaine
+
+Une copie jamais rechargée ne vaut peut-être rien. Une fois par semaine, Ruche prend la dernière copie
+de chaque base qui a un `export` et un `[load]`, et fait la première moitié de `ruche restaurer` :
+instance à part, sans réseau, volumes neufs, nouvel export, comparaison. Puis il efface tout. Ni le
+service ni ses volumes ne sont touchés, rien n'est lu ni écrit dans la base en service.
+
+- **Quand** : toujours au même moment de la semaine, tiré du nom du service. Machine éteinte : au
+  retour, une seule fois. Une base neuve attend son premier moment.
+- **Une base à la fois**, chaque machine pour les siennes. Une copie, une restauration, un arrêt ou une
+  mise à jour de Ruche passe devant : l'essai s'arrête et reprend plus tard.
+- **Reporté** s'il ne resterait pas 10 % de la mémoire libre, ou pas assez de disque pour la base une
+  seconde fois ; ou si le disque de sauvegarde n'est pas là. Il est retenté après 1 h, puis de moins en
+  moins souvent, au moins une fois par jour. Deux semaines sans essai : `W1689`.
+- **Plusieurs disques** : chacun son tour, et d'abord celui dont la copie était mauvaise. Une mauvaise
+  copie reste dite tant qu'une autre du même disque n'est pas passée.
+- **Le résultat reste sur cette machine**, avec la durée, pour les 10 derniers. Aucune donnée : des
+  tailles et des nombres de lignes.
+
+À la main, par un administrateur : `sudo ruche sauvegarde essayer base -n maison/site`, avec
+`--depuis usb` pour choisir le disque.
+
+```console
+✓ maison/site/base : copie du 2026-12-28 à 03:01 (« coffre ») rechargée, contenu identique ; 12 Mio en 21 s
+```
+
+**Contenu différent** (`W1688`) : la suite donne les lignes et les tailles. Moins de lignes une fois
+rechargée : `[load]` en perd. Plus de lignes : l'export de la copie était coupé, recopiez. Pour voir
+lesquelles, comparez l'export de la copie, tiré par restic
+([comment](guide-sauvegarde.md#6-tout-est-perdu-sauf-le-disque)), à celui de la base. Ne comptent pas :
+la date et la version que `pg_dump` et `mysqldump` écrivent, les mêmes lignes dans un autre ordre, et un
+export qui change à chaque fois sans que rien n'ait bougé.
+
+Un `export` qui oublie toujours les mêmes données donne deux fois la même chose : l'essai le dit identique.
+Relisez votre commande, il ne peut pas la juger.
 
 ## Remonter un serveur entier
 
@@ -1068,4 +1105,7 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1743` | la clé d'accès du stockage S3 manque ou ne se lit pas | `ruche secret set <nom> -n plateforme`, sur une ligne : `identifiant:clé` |
 | `R1744` | un autre Ruche copie déjà à cet endroit d'un S3 ou d'un NFS | donner à ce disque un autre `prefixe`, ou un autre export ; rien n'y a été écrit |
 | `R1745` | personne n'a confirmé ce disque, ou son nouveau dossier ou sa nouvelle part, sur la machine qui l'a | y lancer [`sudo ruche disque accepter <nom>`](#sur-le-disque-dune-autre-machine) |
+| `R1687` | la copie de cette base ne se recharge pas | corriger `export` ou `[load]`, recopier, puis `ruche sauvegarde essayer` ([détails](#lessai-de-chaque-semaine)) |
+| `W1688` | rechargée, la base ne donne pas le même export | comparer `export` et `[load]` ([détails](#lessai-de-chaque-semaine)) |
+| `W1689` | aucun essai depuis deux semaines | régler ce que dit le détail, ou `ruche sauvegarde essayer` |
 | `R1750` | pas de copie : une restauration n'a pas fini de rendre les fichiers de ce service | attendre, `ruche status` dit combien ; ou `ruche restaurer <service> --renoncer` ([détails](#repartir-avant-la-fin)) |

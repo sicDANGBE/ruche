@@ -36,7 +36,7 @@ const CLE: &str = "coffre/horaire";
 const DECALAGE: u64 = 600;
 /// Temps laissé aux services pour revenir, après un démarrage ou un déverrouillage :
 /// un export demande une instance prête.
-const RETOUR: Duration = Duration::from_secs(5 * 60);
+pub(super) const RETOUR: Duration = Duration::from_secs(5 * 60);
 /// Dans un cluster, rien n'annonce qu'un service change de machine avec le registre :
 /// l'horaire se relit au moins à ce rythme, en secondes.
 const RELECTURE: i64 = 3600;
@@ -434,6 +434,23 @@ impl Horaires {
         *self.prevues.lock().unwrap_or_else(|e| e.into_inner()) = prevues;
     }
 
+    #[cfg(test)]
+    pub(super) fn essai_prevoir(&self, service: &str, disque: &str, a: i64) {
+        let siens = BTreeMap::from([(disque.to_owned(), Prevue::A(a))]);
+        self.prevoir(BTreeMap::from([(service.to_owned(), siens)]));
+    }
+
+    /// Heure de la prochaine copie, toutes confondues.
+    pub(super) fn prochaine(&self) -> Option<i64> {
+        let prevues = self.prevues.lock().unwrap_or_else(|e| e.into_inner());
+        let toutes = prevues.values().flat_map(BTreeMap::values);
+        let heures = toutes.filter_map(|p| match p {
+            Prevue::A(t) | Prevue::Encore(t) => Some(*t),
+            Prevue::Verrouille => None,
+        });
+        heures.min()
+    }
+
     /// Le prochain passage de cette copie, s'il est connu.
     pub(super) fn prevue(&self, service: &str, disque: &str) -> Option<Prevue> {
         let prevues = self.prevues.lock().unwrap_or_else(|e| e.into_inner());
@@ -448,7 +465,7 @@ fn couples<T>(par: &Par<T>) -> impl Iterator<Item = (&str, &str)> {
 }
 
 /// Attend un changement de service ou de disque.
-async fn change(objets: &mut Subscription) {
+pub(super) async fn change(objets: &mut Subscription) {
     loop {
         match objets.recv().await {
             Event::Changed { key, .. } | Event::Deleted { key, .. }

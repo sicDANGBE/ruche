@@ -259,6 +259,13 @@ Dès qu'un disque de sauvegarde est déclaré. `ruche sauvegarde`, `ruche status
   que ce n'est pas à plus de 21 jours.
 - `W1685` : [le ménage ne peut plus se faire](reference-sauvegarde.md#quand-le-ménage-refuse). Les copies
   continuent, mais les vieilles restent.
+- `R1687` : à l'[essai de chaque semaine](reference-sauvegarde.md#lessai-de-chaque-semaine), la copie
+  d'une base ne se recharge pas. Une restauration échouerait de même : corrigez, recopiez, puis
+  `ruche sauvegarde essayer <service> -n <namespace>`.
+- `W1688` : elle se recharge, mais la base obtenue ne donne plus le même export : `export` ou `[load]`
+  oublie peut-être des données.
+- `W1689` : une base n'a pas été essayée depuis deux semaines. Le détail dit pourquoi : mémoire ou
+  disque trop pleins, copies trop fréquentes, Ruche verrouillé.
 
 ## Réseau
 

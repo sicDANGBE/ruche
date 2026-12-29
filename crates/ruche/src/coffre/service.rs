@@ -28,7 +28,7 @@ use tokio::sync::watch;
 
 use super::Echec;
 use super::cle::{self, Acces};
-use super::etat::{Suivis, interrompue};
+use super::etat::{Suivis, interrompue, secondes};
 use super::horaire::{Dus, Pourquoi};
 use super::hote::{Export, Garde, Hote};
 use super::jetons::Jetons;
@@ -236,7 +236,7 @@ pub struct Fait {
 }
 
 /// Une copie en cours, tant qu'on la garde.
-pub(super) struct Occupe(Arc<AtomicUsize>);
+pub(super) struct Occupe(Arc<AtomicUsize>, #[allow(dead_code)] super::essai::Appel);
 
 impl Drop for Occupe {
     fn drop(&mut self) {
@@ -269,6 +269,8 @@ pub struct Coffre {
     pub(super) horaires: super::horaire::Horaires,
     /// Ménage des vieilles copies.
     pub(super) menages: super::menage::Menages,
+    /// Essais de restauration.
+    pub(super) essais: super::essai::Essais,
     /// Processus lancés, pour reconnaître les verrous des morts.
     pub(super) jetons: Arc<Jetons>,
     /// Ce coffre, pour ce qui continue après la réponse.
@@ -305,6 +307,7 @@ impl Coffre {
             suivis: Suivis::ouvrir(ici.local.clone()),
             notes: super::reprise::Notes::new(ici.local.clone()),
             menages: super::menage::Menages::ouvrir(ici.local.clone()),
+            essais: super::essai::Essais::ouvrir(ici.local.clone()),
             jetons: Jetons::ouvrir(&ici.local),
             moi: moi.clone(),
             ici: Arc::new(ici),
@@ -339,7 +342,8 @@ impl Coffre {
     /// Compte une copie de plus, pour ce qui doit en attendre la fin.
     pub(super) fn occuper(&self) -> Occupe {
         self.copies.fetch_add(1, Ordering::SeqCst);
-        Occupe(self.copies.clone())
+        // Un essai de restauration attendra.
+        Occupe(self.copies.clone(), self.essais.appeler())
     }
 
     /// Ce qu'un arrêt de Ruche couperait : `copie` ou `restauration`.
@@ -1251,6 +1255,18 @@ impl Sauvegardes for Coffre {
 
     fn restaurer(self: Arc<Self>, r: Restauration) -> Live {
         Coffre::restaurer(self, r)
+    }
+
+    fn mettre_a_l_essai(
+        self: Arc<Self>,
+        service: ObjectKey,
+        depuis: Option<Name>,
+    ) -> BoxFuture<'static, Result<Value, Value>> {
+        Box::pin(async move {
+            let maintenant = i64::try_from(secondes(SystemTime::now())).unwrap_or(i64::MAX);
+            let r = Coffre::essayer_base(&self, &service, depuis.as_ref(), maintenant).await;
+            r.map(|e| e.json()).map_err(|e| refusee(&e))
+        })
     }
 
     fn alertes(&self) -> BTreeMap<String, Vec<String>> {

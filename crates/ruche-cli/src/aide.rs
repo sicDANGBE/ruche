@@ -355,6 +355,7 @@ mod tests {
             &["ruche", "sauvegarde", "lancer"],
             &["ruche", "sauvegarde", "accepter", "web", "-n", "a/x"],
             &["ruche", "sauvegarde", "lister", "web", "-n", "a/x"],
+            &["ruche", "sauvegarde", "essayer", "web", "-n", "a/x"],
             &["ruche", "disque", "mesurer", "usb"],
         ] {
             assert!(!locale(args), "{args:?}");

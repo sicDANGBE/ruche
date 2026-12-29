@@ -1,0 +1,871 @@
+//! Essais de restauration : une copie jamais relue ne vaut peut-être rien.
+//!
+//! Une fois par semaine, la dernière copie de chaque base est rechargée dans une instance
+//! à part, sans réseau, sur des volumes neufs, puis exportée à nouveau et comparée. C'est
+//! le chemin de `ruche restaurer` ([`Coffre::recharger`]), sans l'échange : le service et
+//! ses volumes ne sont jamais touchés. Ce qu'un démon tué laisse est balayé comme pour une
+//! restauration, au démarrage.
+//!
+//! Une base à la fois. Copies, restaurations et arrêt de Ruche passent devant : l'essai
+//! s'arrête, rend tout, et reprend plus tard. Le moment dépend du nom du service ; manqué,
+//! il se rattrape. Les résultats restent dans l'état propre à cette machine.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use ruche_api::{Porteur, Restauration, Sealer, Trail};
+use ruche_audit::{AuditEntry, Outcome};
+use ruche_coffre::Instantane;
+use ruche_config::{Kind, Object, ObjectKey, ServiceSpec};
+use ruche_core::{Name, human};
+use ruche_state::{Local, NamespaceFilter, Placement};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc, watch};
+
+use super::Echec;
+use super::etat::secondes;
+use super::horaire::{Horloge, RETOUR, change};
+use super::reprise::{self, Lieux, nom};
+use super::restaurer::{
+    Choisie, Coupure, Depuis, Mesure, Ou, Poste, Rechargee, Recontrole, choisir, coupee, derniere,
+    est_un_export,
+};
+use super::service::{Coffre, cle_objet, destinations, rien};
+
+/// Début des clés dans l'état local, suivi de `projet/service`.
+const PREFIXE: &str = "coffre/essai/";
+/// Essais gardés par service.
+const GARDES: usize = 10;
+const JOUR: i64 = 24 * 3600;
+const SEMAINE: i64 = 7 * JOUR;
+/// Sans essai depuis ce temps, c'est un avertissement.
+const SANS_ESSAI: i64 = 2 * SEMAINE;
+/// Attente après chaque report, en secondes ; la dernière se répète.
+const ATTENTES: [i64; 5] = [3600, 2 * 3600, 4 * 3600, 8 * 3600, JOUR];
+/// Une copie prévue avant ce temps passe d'abord ; plus si l'essai dure plus.
+const AVANT_COPIE: i64 = 15 * 60;
+const AVANT_COPIE_MAX: i64 = 3600;
+/// Reports à cause d'une copie prochaine, avant d'essayer quand même : elle le coupera.
+const POLI: usize = 3;
+/// Un dixième de la mémoire de la machine doit rester libre.
+const MEMOIRE: u64 = 10;
+/// Entre deux regards sur la mémoire pendant un essai.
+const REGARD: Duration = Duration::from_secs(2);
+/// Durée au plus : `[load]` ou `export` ne finissent pas.
+const MAX: Duration = Duration::from_secs(24 * 3600);
+/// Temps laissé à un essai coupé pour tout rendre, avant une restauration.
+const RENDRE: Duration = Duration::from_secs(60);
+
+const MEMOIRE_PRISE: &str = "il ne resterait pas 10 % de la mémoire libre";
+const PASSE_AVANT: &str = "une copie ou une restauration passe avant";
+
+/// Ce qu'un essai a donné.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resultat {
+    /// Rechargée, elle a donné le même export.
+    Identique,
+    /// Rechargée, mais son export n'est plus le même. Aucune donnée : des nombres.
+    Different {
+        /// Dans la copie.
+        avant: Mesure,
+        /// Une fois rechargée.
+        apres: Mesure,
+    },
+    /// La copie ne se recharge pas.
+    Echec(String),
+    /// Pas essayée : la machine n'avait pas la place, ou autre chose passait avant.
+    Reporte(String),
+}
+
+/// Un essai.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Essai {
+    /// `projet/service`.
+    pub service: String,
+    /// Disque lu ; vide si aucun ne l'a été.
+    pub disque: String,
+    /// Numéro de la copie, et son heure en secondes Unix ; vide s'il n'y en a pas eu.
+    pub copie: String,
+    pub prise: u64,
+    /// Début de l'essai, en secondes Unix.
+    pub a: i64,
+    /// Durée, de la lecture de la copie à l'arrêt de l'instance à part.
+    pub duree: Duration,
+    /// Taille de la copie.
+    pub octets: u64,
+    pub resultat: Resultat,
+    /// Pourquoi une différence n'en est pas une.
+    pub explique: Option<String>,
+}
+
+impl Resultat {
+    fn ecart(&self) -> Option<String> {
+        let Resultat::Different { avant, apres } = self else {
+            return None;
+        };
+        let lignes = match (avant.lignes, apres.lignes) {
+            (a, b) if a == b => format!("{a} lignes des deux côtés, pas toutes les mêmes"),
+            (a, b) => format!("{a} lignes dans la copie, {b} une fois rechargée"),
+        };
+        Some(match avant.octets == apres.octets {
+            true => lignes,
+            false => format!(
+                "{lignes} ({} puis {})",
+                human(avant.octets),
+                human(apres.octets)
+            ),
+        })
+    }
+}
+
+impl Essai {
+    fn reporte(service: &str, a: i64, raison: impl Into<String>) -> Self {
+        Essai {
+            service: service.to_owned(),
+            disque: String::new(),
+            copie: String::new(),
+            prise: 0,
+            a,
+            duree: Duration::ZERO,
+            octets: 0,
+            resultat: Resultat::Reporte(raison.into()),
+            explique: None,
+        }
+    }
+
+    fn est_reporte(&self) -> bool {
+        matches!(self.resultat, Resultat::Reporte(_))
+    }
+
+    /// Vrai si la copie ne vaut peut-être rien.
+    fn mauvais(&self) -> bool {
+        match self.resultat {
+            Resultat::Identique | Resultat::Reporte(_) => false,
+            Resultat::Different { .. } => self.explique.is_none(),
+            Resultat::Echec(_) => true,
+        }
+    }
+
+    /// Ce qui ne va pas, en clair.
+    fn raison(&self) -> Option<String> {
+        match &self.resultat {
+            Resultat::Identique => None,
+            Resultat::Different { .. } => match &self.explique {
+                Some(e) => Some(e.clone()),
+                None => self.resultat.ecart(),
+            },
+            Resultat::Echec(e) | Resultat::Reporte(e) => Some(e.clone()),
+        }
+    }
+
+    /// Pour l'API.
+    pub(super) fn json(&self) -> Value {
+        json!({
+            "service": self.service,
+            "disque": self.disque,
+            "copie": self.copie,
+            "prise": self.prise,
+            "a": self.a,
+            "secondes": self.duree.as_secs_f64(),
+            "octets": self.octets,
+            "resultat": match self.resultat {
+                Resultat::Identique => "identique",
+                Resultat::Different { .. } => "different",
+                Resultat::Echec(_) => "echec",
+                Resultat::Reporte(_) => "reporte",
+            },
+            "raison": self.raison(),
+            "mauvais": self.mauvais(),
+        })
+    }
+}
+
+/// Les essais d'un service, du plus ancien au plus récent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Histoire {
+    /// Dernier essai mené au bout ; ou quand le service a été vu, s'il est neuf ici.
+    compte: i64,
+    /// Il n'avait plus de copie à essayer sur cette machine.
+    hors: bool,
+    /// Reporté : pas avant cette heure.
+    encore: Option<i64>,
+    /// Reports de suite.
+    fois: usize,
+    essais: Vec<Essai>,
+}
+
+impl Histoire {
+    fn noter(&mut self, e: Essai, maintenant: i64) {
+        if e.est_reporte() {
+            let attente = ATTENTES[self.fois.min(ATTENTES.len() - 1)];
+            self.encore = Some(maintenant + attente);
+            self.fois += 1;
+            // Une suite de reports n'en laisse qu'un.
+            if self.essais.last().is_some_and(Essai::est_reporte) {
+                self.essais.pop();
+            }
+        } else {
+            self.compte = maintenant;
+            self.encore = None;
+            self.fois = 0;
+        }
+        self.essais.push(e);
+        if self.essais.len() > GARDES {
+            // Un vieux report n'apprend rien.
+            let vieux = self.essais.iter().position(Essai::est_reporte);
+            self.essais
+                .remove(vieux.filter(|i| *i < GARDES).unwrap_or(0));
+        }
+    }
+
+    fn sur(&self, disque: &str) -> Option<&Essai> {
+        let mut siens = self.essais.iter().rev();
+        siens.find(|e| !e.est_reporte() && e.disque == disque)
+    }
+
+    /// Le dernier mené au bout.
+    fn dernier(&self) -> Option<&Essai> {
+        self.essais.iter().rev().find(|e| !e.est_reporte())
+    }
+
+    /// Pourquoi il est reporté, s'il l'est.
+    fn report(&self) -> Option<&str> {
+        match &self.essais.last()?.resultat {
+            Resultat::Reporte(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+/// Dernier moment de ce service à cette heure : le même chaque semaine, et chacun le sien.
+fn moment(service: &str, maintenant: i64) -> i64 {
+    let h = ring::digest::digest(&ring::digest::SHA256, service.as_bytes());
+    let debut = h.as_ref()[..8].try_into().expect("32 octets");
+    let decalage = (u64::from_be_bytes(debut) % SEMAINE.unsigned_abs()).cast_signed();
+    maintenant - (maintenant - decalage).rem_euclid(SEMAINE)
+}
+
+/// Quand essayer un service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quand {
+    /// Depuis cette heure.
+    Du(i64),
+    /// À cette heure.
+    A(i64),
+}
+
+/// Une copie ou une restauration a besoin de la machine, tant qu'il existe.
+#[derive(Debug)]
+pub(super) struct Appel(Arc<watch::Sender<usize>>, Arc<Notify>);
+
+impl Drop for Appel {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+        // Une première copie est peut-être là.
+        self.1.notify_one();
+    }
+}
+
+/// Ce que les essais partagent avec le reste des copies.
+#[derive(Debug)]
+pub(super) struct Essais {
+    local: Arc<Local>,
+    histoires: Mutex<BTreeMap<String, Histoire>>,
+    /// Un à la fois.
+    tour: tokio::sync::Mutex<()>,
+    /// Ce qui passe devant.
+    appels: Arc<watch::Sender<usize>>,
+    revoir: Arc<Notify>,
+}
+
+impl Essais {
+    pub(super) fn ouvrir(local: Arc<Local>) -> Self {
+        let mut histoires = BTreeMap::new();
+        for cle in local.cles(PREFIXE).unwrap_or_default() {
+            let lu = local.lire(&cle).ok().flatten().unwrap_or_default();
+            // Vide : oubliée.
+            if lu.is_empty() {
+                continue;
+            }
+            match serde_json::from_slice(&lu) {
+                Ok(h) => {
+                    histoires.insert(cle[PREFIXE.len()..].to_owned(), h);
+                }
+                Err(e) => ruche_journal::warn!("{cle} illisible, ses essais repartent : {e}"),
+            }
+        }
+        Essais {
+            local,
+            histoires: Mutex::new(histoires),
+            tour: tokio::sync::Mutex::default(),
+            appels: Arc::default(),
+            revoir: Arc::default(),
+        }
+    }
+
+    fn table(&self) -> MutexGuard<'_, BTreeMap<String, Histoire>> {
+        self.histoires
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lire(&self, service: &str) -> Histoire {
+        self.table().get(service).cloned().unwrap_or_default()
+    }
+
+    /// Change une histoire, et ne l'écrit que si elle a changé. Le disque peut refuser : la
+    /// mémoire suffit jusqu'au prochain départ.
+    fn changer<T>(&self, service: &str, neuve: i64, f: impl FnOnce(&mut Histoire) -> T) -> T {
+        let mut t = self.table();
+        let connue = t.contains_key(service);
+        let h = t.entry(service.to_owned()).or_insert_with(|| Histoire {
+            compte: neuve,
+            ..Histoire::default()
+        });
+        let avant = h.clone();
+        let r = f(h);
+        if !connue || *h != avant {
+            let octets = serde_json::to_vec(h).expect("sérialisation sans échec");
+            self.ecrire(service, &octets);
+        }
+        r
+    }
+
+    fn ecrire(&self, service: &str, octets: &[u8]) {
+        if let Err(e) = self.local.ecrire(&format!("{PREFIXE}{service}"), octets) {
+            ruche_journal::error!("essai de {service} non enregistré : {e}");
+        }
+    }
+
+    /// Oublie les services effacés, et met à part ceux qui n'ont plus rien à essayer ici :
+    /// revenus, ils repartent de zéro.
+    fn oublier(&self, tous: &BTreeSet<String>, bases: &Bases) {
+        let connus: Vec<String> = self.table().keys().cloned().collect();
+        for s in connus {
+            if !tous.contains(&s) {
+                self.table().remove(&s);
+                self.ecrire(&s, b"");
+            } else if !bases.contains_key(&s) {
+                self.changer(&s, 0, |h| h.hors = true);
+            }
+        }
+    }
+
+    /// Quand essayer ce service.
+    fn regarder(&self, service: &str, maintenant: i64) -> Quand {
+        self.changer(service, maintenant, |h| {
+            // L'heure a reculé : ne pas attendre qu'elle y revienne.
+            if std::mem::take(&mut h.hors) || h.compte > maintenant {
+                h.compte = maintenant;
+            }
+            h.encore = h.encore.map(|e| e.min(maintenant + JOUR));
+            let moment = moment(service, maintenant);
+            match h.encore {
+                _ if h.compte >= moment => Quand::A(moment + SEMAINE),
+                Some(e) if e > maintenant => Quand::A(e),
+                _ => Quand::Du(moment),
+            }
+        })
+    }
+
+    /// Fait céder l'essai en cours, et retient les suivants.
+    pub(super) fn appeler(&self) -> Appel {
+        self.appels.send_modify(|n| *n += 1);
+        Appel(self.appels.clone(), self.revoir.clone())
+    }
+
+    /// De même, et attend qu'il ait tout rendu.
+    pub(super) async fn ecarter(&self) -> Appel {
+        let appel = self.appeler();
+        let _ = tokio::time::timeout(RENDRE, self.tour.lock()).await;
+        appel
+    }
+
+    /// Ce que `ruche sauvegarde` montre d'une base.
+    pub(super) fn montrer(&self, service: &str, disques: &[Name], maintenant: i64) -> Value {
+        let h = self.lire(service);
+        // Un disque dont la copie est mauvaise ne se cache pas derrière un autre.
+        let mauvais = disques.iter().filter_map(|d| h.sur(d.as_str()));
+        let mauvais = mauvais.filter(|e| e.mauvais()).max_by_key(|e| e.a);
+        let mut v = match mauvais.or(h.dernier()) {
+            Some(e) => e.json(),
+            None => json!({
+                "resultat": "jamais",
+                "prochain": moment(service, maintenant) + SEMAINE,
+            }),
+        };
+        v["reporte"] = json!(h.report());
+        v
+    }
+
+    /// Ce qui ne va pas, pour [`super::bilan`].
+    pub(super) fn soucis(&self, bases: &Bases, verrouille: bool, maintenant: i64) -> Soucis {
+        let mut s = Soucis::default();
+        for (service, (_, disques)) in bases {
+            let h = self.lire(service);
+            for d in disques {
+                let Some(e) = h.sur(d.as_str()).filter(|e| e.mauvais()) else {
+                    continue;
+                };
+                let raison = e.raison().unwrap_or_default();
+                let prise = ruche_core::utc(e.prise * 1000);
+                let un = (
+                    service.clone(),
+                    d.to_string(),
+                    format!("copie du {prise} : {raison}"),
+                );
+                match e.resultat {
+                    Resultat::Echec(_) => s.echecs.push(un),
+                    _ => s.differents.push(un),
+                }
+            }
+            let raison = match h.report() {
+                _ if verrouille => "Ruche est verrouillé",
+                Some(r) => r,
+                // Une machine éteinte longtemps le rattrape à son retour.
+                None => continue,
+            };
+            if !h.hors && h.compte > 0 && maintenant - h.compte >= SANS_ESSAI {
+                s.sans.push(format!("{service} ({raison})"));
+            }
+        }
+        s
+    }
+}
+
+/// Ce qui ne va pas dans les essais.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Soucis {
+    /// Service, disque, et ce qui s'est passé.
+    pub(super) echecs: Vec<(String, String, String)>,
+    pub(super) differents: Vec<(String, String, String)>,
+    /// Services sans essai depuis deux semaines, et pourquoi.
+    pub(super) sans: Vec<String>,
+}
+
+/// Bases à essayer d'ici, et les disques qui en ont une copie.
+pub(super) type Bases = BTreeMap<String, (ObjectKey, Vec<Name>)>;
+
+/// Vrai si un autre disque peut servir à la place.
+fn absent(e: &Echec) -> bool {
+    let codes = ["R1703", "R1720", "R1721", "R1740", "R1742"];
+    codes.contains(&e.code.as_str())
+}
+
+/// Le verdict d'un essai mené au bout.
+fn juger(r: Rechargee) -> (Resultat, Option<String>) {
+    let (apres, change) = match r.controle {
+        Recontrole::Fait { apres, change } => (apres, change),
+        Recontrole::Rate(e) => return (Resultat::Echec(e.to_string()), None),
+        Recontrole::Sans => {
+            return (
+                Resultat::Echec("le service n'a plus d'`export`".into()),
+                None,
+            );
+        }
+    };
+    let avant = r.avant;
+    if apres.pareille(&avant) {
+        return (Resultat::Identique, None);
+    }
+    let explique = if apres.memes_lignes(&avant) {
+        Some("les mêmes lignes, dans un autre ordre".into())
+    } else if change && avant.octets.abs_diff(apres.octets) <= avant.octets / 10 {
+        Some("son export change à chaque fois, même sans rien toucher : la comparaison ne dit rien de plus".into())
+    } else {
+        None
+    };
+    (Resultat::Different { avant, apres }, explique)
+}
+
+impl Coffre {
+    /// Les bases d'ici qu'un essai peut recharger : un `export`, un `[load]`, et une copie
+    /// déjà écrite. `None` : cette machine ne sait pas encore ce qu'elle fait tourner.
+    pub(super) fn bases(&self) -> Option<Bases> {
+        let mut bases = Bases::new();
+        if !self.hote.lance() {
+            return Some(bases);
+        }
+        let suivis = self.suivis.lire();
+        let state = self.state.read();
+        let placement = self.state.placement(&state);
+        if matches!(placement, Placement::Inconnu) {
+            return None;
+        }
+        for v in state.list(Kind::Service, None) {
+            let Object::Service(s) = &v.value else {
+                continue;
+            };
+            let export = s.sauvegarde.as_ref().and_then(|r| r.export.as_ref());
+            if export.is_none() || s.load.is_none() || !placement.lance(&state, s) {
+                continue;
+            }
+            let porteur = Porteur::de(&state, &placement, s);
+            if porteur.temoin {
+                continue;
+            }
+            let k = cle_objet(s);
+            let service = nom(&k);
+            let copie = |d: &Name| {
+                let suivi = suivis.get(&service).and_then(|s| s.get(d.as_str()));
+                suivi.and_then(derniere).is_some()
+            };
+            let vers = destinations(&state, &porteur, s).unwrap_or_default();
+            let vers: Vec<Name> = vers.into_iter().map(|(d, _)| d).filter(copie).collect();
+            if !vers.is_empty() {
+                bases.insert(service, (k, vers));
+            }
+        }
+        Some(bases)
+    }
+
+    /// Lance les essais à leur moment, jusqu'à l'arrêt de Ruche. Sans base à essayer, rien
+    /// ne le réveille que ce qui peut en donner une.
+    pub async fn suivre_les_essais(&self, horloge: &dyn Horloge, audit: &dyn Trail) {
+        let mut objets = self.state.bus().subscribe(NamespaceFilter::All);
+        let mut placement = self.state.placement_change();
+        let mut cle = self.keyring.watch();
+        let mut arret = self.arret.subscribe();
+        // Déverrouillé depuis ce moment, compté depuis le départ de Ruche.
+        let mut ouvert: Option<Duration> = None;
+        while !*arret.borrow_and_update() {
+            cle.borrow_and_update();
+            placement.borrow_and_update();
+            let maintenant = horloge.maintenant();
+            let (mut du, mut reveil): (Option<(i64, ObjectKey)>, Option<i64>) = (None, None);
+            // Sans placement, rien n'est prévu ni oublié : son annonce réveille.
+            if let Some(bases) = self.bases() {
+                self.essais.oublier(&self.services_connus(), &bases);
+                for (service, (k, _)) in bases {
+                    match self.essais.regarder(&service, maintenant) {
+                        Quand::Du(t) if du.as_ref().is_none_or(|(d, _)| t < *d) => {
+                            du = Some((t, k));
+                        }
+                        Quand::Du(_) => {}
+                        Quand::A(t) => reveil = Some(reveil.map_or(t, |r| r.min(t))),
+                    }
+                }
+            }
+            ouvert = match self.keyring.is_locked() {
+                true => None,
+                false => ouvert.or_else(|| Some(horloge.ecoule())),
+            };
+            let reste = ouvert.map(|o| RETOUR.saturating_sub(horloge.ecoule().saturating_sub(o)));
+            if let Some((_, k)) = du.as_ref().filter(|_| reste == Some(Duration::ZERO)) {
+                self.essai_du(k, horloge, audit).await;
+                continue;
+            }
+            let attendre = async {
+                match reste {
+                    _ if du.is_none() => horloge.jusqu_a(reveil).await,
+                    Some(r) => horloge.pendant(r).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = attendre => {}
+                () = change(&mut objets) => {}
+                () = self.essais.revoir.notified() => {}
+                _ = placement.changed() => {}
+                _ = cle.changed() => {}
+                _ = arret.changed() => {}
+            }
+        }
+    }
+
+    fn services_connus(&self) -> BTreeSet<String> {
+        let state = self.state.read();
+        let tous = state.list(Kind::Service, None).into_iter();
+        tous.map(|v| nom(&v.value.key())).collect()
+    }
+
+    /// Un essai dont le moment est venu, au nom de Ruche ; ou son report.
+    async fn essai_du(&self, k: &ObjectKey, horloge: &dyn Horloge, audit: &dyn Trail) {
+        let service = nom(k);
+        let maintenant = horloge.maintenant();
+        let h = self.essais.lire(&service);
+        if h.fois < POLI
+            && let Some(apres) = self.copie_proche(&h, maintenant)
+        {
+            let e = Essai::reporte(&service, maintenant, "une copie part bientôt");
+            self.essais.changer(&service, maintenant, |h| {
+                h.noter(e, maintenant);
+                h.encore = Some(apres);
+            });
+            return;
+        }
+        let reporter = |raison: String| {
+            ruche_journal::info!("{service} : essai de restauration reporté : {raison}");
+            let e = Essai::reporte(&service, maintenant, raison);
+            let noter = |h: &mut Histoire| h.noter(e, maintenant);
+            self.essais.changer(&service, maintenant, noter);
+        };
+        let limite = self.service(k).map_or(0, |s| s.resources.memory.0);
+        if let Some(raison) = self.empechement(limite) {
+            return reporter(raison.into());
+        }
+        let entree = AuditEntry {
+            at: SystemTime::now(),
+            actor: "ruche".into(),
+            action: "sauvegarde-essayer".into(),
+            target: k.to_string(),
+            outcome: Outcome::Ok,
+            details: Some(json!({ "horaire": true })),
+        };
+        if let Err(e) = audit.commit(entree).await {
+            return reporter(format!("il n'a pas pu être inscrit dans l'audit : {e}"));
+        }
+        match self.essayer_base(k, None, maintenant).await {
+            // `essayer_base` ne note que ce qui a été mené au bout.
+            Ok(e) => {
+                if let Resultat::Reporte(r) = e.resultat {
+                    reporter(r);
+                }
+            }
+            Err(e) => reporter(e.texte),
+        }
+    }
+
+    /// Heure après laquelle essayer, si une copie part avant la fin probable de l'essai.
+    fn copie_proche(&self, h: &Histoire, maintenant: i64) -> Option<i64> {
+        let prochaine = self.horaires.prochaine()?;
+        let dure = h.dernier().map_or(0, |e| e.duree.as_secs());
+        let dure = i64::try_from(dure + dure / 2).unwrap_or(i64::MAX);
+        let marge = dure.clamp(AVANT_COPIE, AVANT_COPIE_MAX);
+        (prochaine <= maintenant + marge).then(|| prochaine.max(maintenant) + AVANT_COPIE)
+    }
+
+    /// Pourquoi l'essai d'une base qui prend au plus cette mémoire ne peut pas commencer.
+    fn empechement(&self, limite: u64) -> Option<&'static str> {
+        if *self.essais.appels.borrow() > 0 || !self.reprises.aucune() {
+            return Some(PASSE_AVANT);
+        }
+        if self.a_venir() > 0 {
+            return Some("une restauration n'a pas fini de rendre ses fichiers");
+        }
+        self.memoire_basse(limite).then_some(MEMOIRE_PRISE)
+    }
+
+    /// Vrai si, `a_prendre` ôté, il resterait moins de 10 % de la mémoire. Une base prend
+    /// rarement toute sa limite : pas plus de 10 % de la machine n'est compté d'avance.
+    fn memoire_basse(&self, a_prendre: u64) -> bool {
+        self.hote.memoire().is_some_and(|(libre, total)| {
+            let part = total / MEMOIRE;
+            libre < part + a_prendre.min(part)
+        })
+    }
+
+    /// Attend une raison de céder.
+    async fn ceder(&self) -> &'static str {
+        let mut appels = self.essais.appels.subscribe();
+        let memoire = async {
+            while !self.memoire_basse(0) {
+                tokio::time::sleep(REGARD).await;
+            }
+        };
+        tokio::select! {
+            _ = appels.wait_for(|n| *n > 0) => PASSE_AVANT,
+            () = memoire => MEMOIRE_PRISE,
+        }
+    }
+
+    /// Essaie la dernière copie d'une base, sur le disque essayé il y a le plus longtemps,
+    /// ou sur `depuis`. Un report est rendu, mais pas noté. L'erreur : rien à essayer.
+    pub(super) async fn essayer_base(
+        &self,
+        k: &ObjectKey,
+        depuis: Option<&Name>,
+        maintenant: i64,
+    ) -> Result<Essai, Echec> {
+        let _en_cours = self.entrer().await?;
+        let service = nom(k);
+        // Il lit l'état lui-même.
+        let bases = self.bases().unwrap_or_default();
+        let s = self.service(k)?;
+        let export = s.sauvegarde.as_ref().and_then(|r| r.export.as_ref());
+        if export.is_none() || s.load.is_none() {
+            return Err(rien(format!(
+                "`{service}` ne s'essaie pas : il faut un `export` dans `[sauvegarde]`, et un `[load]`"
+            )));
+        }
+        let demande = Restauration {
+            service: k.clone(),
+            copie: None,
+            depuis: depuis.cloned(),
+            annuler: false,
+            renoncer: false,
+            avant: None,
+        };
+        let mut disques = self.ou_chercher(&s, &demande)?;
+        if depuis.is_none() {
+            let siens = bases.get(&service).map(|(_, d)| d.as_slice());
+            disques.retain(|(d, _)| siens.unwrap_or_default().contains(&d.name));
+        }
+        if disques.is_empty() {
+            return Err(Echec::new("R1726", format!("aucune copie de `{service}`")));
+        }
+        if let Some(raison) = self.empechement(s.resources.memory.0) {
+            return Ok(Essai::reporte(&service, maintenant, raison));
+        }
+        let Ok(_tour) = self.essais.tour.try_lock() else {
+            return Err(Echec::new("R1731", "un autre essai est en cours"));
+        };
+        let h = self.essais.lire(&service);
+        disques.sort_by_key(|(d, _)| match h.sur(d.name.as_str()) {
+            Some(e) => (!e.mauvais(), e.a),
+            None => (true, 0),
+        });
+        let mut report = None;
+        for (disque, _) in disques {
+            let depuis = Depuis {
+                disque,
+                depot: Ou::Ici,
+                avant: None,
+            };
+            let debut = Instant::now();
+            let mut vue = None;
+            let r = self.essayer_sous(&s, &depuis, &mut vue).await;
+            let suivant = r.as_ref().is_err_and(absent);
+            let (resultat, explique) = match r {
+                Ok(r) => juger(r),
+                Err(e) if reporte(&e) => (Resultat::Reporte(e.texte), None),
+                Err(e) => (Resultat::Echec(e.to_string()), None),
+            };
+            let essai = Essai {
+                service: service.clone(),
+                disque: depuis.disque.name.to_string(),
+                copie: vue.as_ref().map(|i| i.id.to_string()).unwrap_or_default(),
+                prise: vue.as_ref().map_or(0, |i| secondes(i.date)),
+                a: maintenant,
+                duree: debut.elapsed(),
+                octets: vue.as_ref().map_or(0, |i| i.octets),
+                resultat,
+                explique,
+            };
+            if suivant {
+                report.get_or_insert(essai);
+                continue;
+            }
+            if !essai.est_reporte() {
+                self.garder_essai(&essai, maintenant);
+            }
+            return Ok(essai);
+        }
+        Ok(report.expect("un disque au moins"))
+    }
+
+    fn garder_essai(&self, e: &Essai, maintenant: i64) {
+        let ou = format!("{} : essai de la copie de « {} »", e.service, e.disque);
+        match (e.raison(), e.mauvais()) {
+            (Some(r), true) => ruche_journal::warn!("{ou} : {r}"),
+            (Some(r), false) => ruche_journal::info!("{ou} : rechargée ; {r}"),
+            (None, _) => ruche_journal::info!("{ou} : contenu identique"),
+        }
+        let noter = |h: &mut Histoire| h.noter(e.clone(), maintenant);
+        self.essais.changer(&e.service, maintenant, noter);
+        self.essais.revoir.notify_one();
+    }
+
+    /// Un essai, jusqu'à ce qu'il doive céder.
+    async fn essayer_sous(
+        &self,
+        s: &ServiceSpec,
+        depuis: &Depuis,
+        vue: &mut Option<Instantane>,
+    ) -> Result<Rechargee, Echec> {
+        let (annule, vu) = watch::channel(false);
+        // Personne n'écoute, et personne ne s'en va.
+        let (_client, recu) = mpsc::channel(1);
+        let mut coupure = Coupure {
+            arret: self.arret.subscribe(),
+            annule: vu,
+            recu,
+        };
+        let essai = self.essayer_copie(s, depuis, vue, &mut coupure);
+        let mut essai = std::pin::pin!(tokio::time::timeout(MAX, essai));
+        let mut pourquoi = None;
+        let r = tokio::select! {
+            r = &mut essai => r,
+            p = self.ceder() => {
+                pourquoi = Some(p);
+                annule.send_replace(true);
+                essai.await
+            }
+        };
+        match (r, pourquoi) {
+            (Err(_), _) => Err(Echec::new(
+                "R1729",
+                "la base n'est pas rechargée après 24 h",
+            )),
+            (Ok(Err(e)), Some(p)) if coupee(&e) => Err(Echec::new(&e.code, p)),
+            (Ok(r), _) => r,
+        }
+    }
+
+    async fn essayer_copie(
+        &self,
+        s: &ServiceSpec,
+        depuis: &Depuis,
+        vue: &mut Option<Instantane>,
+        coupure: &mut Coupure,
+    ) -> Result<Rechargee, Echec> {
+        let service = nom(&cle_objet(s));
+        let (tx, _) = mpsc::channel(1);
+        let poste = Poste(tx);
+        // Lu avant : une copie qui finit pendant ce temps ne doit pas sembler perdue.
+        let suivi = self.suivis.lire();
+        let suivi = suivi.get(&service);
+        let attendue = suivi.and_then(|d| derniere(d.get(depuis.disque.name.as_str())?));
+        let (copies, _) = coupure.sous(self.copies(depuis, &service)).await?;
+        let (copie, _) = choisir(copies, None)?;
+        if let Some(c) = attendue.filter(|c| c.date > secondes(copie.date)) {
+            return Err(Echec::new(
+                "R1728",
+                format!(
+                    "la dernière copie, du {}, ne se lit pas",
+                    ruche_core::utc(c.date * 1000)
+                ),
+            ));
+        }
+        if !est_un_export(&copie, s) {
+            return Err(Echec::new(
+                "R1726",
+                "la dernière copie n'est pas encore un export",
+            ));
+        }
+        *vue = Some(copie.clone());
+        let gardes = s.volumes.iter().filter(|(_, v)| !v.ephemere);
+        let volumes: Vec<String> = gardes.map(|(n, _)| n.to_string()).collect();
+        if volumes.is_empty() {
+            return Err(Echec::new(
+                "R1729",
+                "ce service n'a aucun volume à garder où recharger l'export",
+            ));
+        }
+        let racine = self.hote.racine();
+        let attendre = async {
+            reprise::attendre_effacements(&racine).await;
+            Ok(())
+        };
+        coupure.sous(attendre).await?;
+        let mut alertes = vec![];
+        let place = self.assez_de_place(s, &copie, true, &volumes, &mut alertes);
+        let _reserve = place.await?;
+        // Balayés au démarrage, comme l'instance à part, si Ruche est tué.
+        let neufs = Lieux::new(&racine, &service).neufs();
+        let choisie = Choisie {
+            depuis: depuis.clone(),
+            copie,
+            complete: None,
+        };
+        self.recharger(s, &choisie, &neufs, true, &poste, coupure)
+            .await
+    }
+}
+
+/// Vrai si la copie n'y est pour rien.
+fn reporte(e: &Echec) -> bool {
+    coupee(e) || e.passager() || matches!(&*e.code, "R1726" | "R1727")
+}

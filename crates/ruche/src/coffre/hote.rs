@@ -94,6 +94,9 @@ pub trait Hote: Send + Sync {
     ) -> BoxFuture<'a, Result<u32, Echec>>;
     /// Place libre pour les volumes, en octets.
     fn libre(&self) -> Result<u64, Echec>;
+    /// Mémoire encore disponible, et toute celle de la machine, en octets ; `None` si on ne
+    /// le sait pas.
+    fn memoire(&self) -> Option<(u64, u64)>;
     /// Place que ces volumes du service occupent.
     fn occupe<'a>(&'a self, s: &'a ServiceSpec, noms: Vec<String>) -> BoxFuture<'a, u64>;
     /// Augmente l'époque de ces volumes : une instance d'avant n'y écrit plus.
@@ -348,6 +351,12 @@ impl Hote for Machine {
         std::fs::create_dir_all(&self.volumes).map_err(inconnue)?;
         let s = rustix::fs::statvfs(&self.volumes).map_err(|e| inconnue(e.into()))?;
         Ok(s.f_bavail * s.f_frsize)
+    }
+
+    fn memoire(&self) -> Option<(u64, u64)> {
+        let lu = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let de = |n| crate::debug::meminfo(&lu, n);
+        Some((de("MemAvailable")?, de("MemTotal")?))
     }
 
     fn occupe<'a>(&'a self, s: &'a ServiceSpec, noms: Vec<String>) -> BoxFuture<'a, u64> {

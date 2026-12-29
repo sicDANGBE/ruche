@@ -273,6 +273,7 @@ async fn backup_routes_follow_the_same_rule_remotely() {
     let modifier = [
         "sauvegarde/lancer",
         "sauvegarde/accepter/a/x/web",
+        "sauvegarde/essayer/a/x/web",
         "restaurer/a/x/web",
         "disques/usb/mesurer",
         "revenir/a/x/web",
@@ -353,6 +354,7 @@ async fn robots_and_members_never_reach_the_backups() {
             ("POST", "sauvegarde/lancer"),
             ("GET", "sauvegarde/copies/a/x/web"),
             ("POST", "restaurer/a/x/web"),
+            ("POST", "sauvegarde/essayer/a/x/web"),
             ("POST", "disques/coffre/accepter"),
             ("POST", "disques/coffre/mesurer"),
             ("GET", "disques"),

@@ -212,6 +212,16 @@ pub trait Sauvegardes: Send + Sync {
     ///   l'accord n'est pas donné ;
     /// - [`Trame::Cloture`] vient toujours, en dernier.
     fn restaurer(self: Arc<Self>, r: Restauration) -> Live;
+    /// Recharge la dernière copie d'une base dans une instance à part, l'exporte à nouveau
+    /// et compare, sans toucher au service ; `depuis` : la copie de ce disque. Rend
+    /// `resultat` (`identique`, `different`, `echec` ou `reporte`), `mauvais`, `raison`,
+    /// `disque`, `copie`, `prise`, `octets` et `secondes`. L'erreur, rien à essayer :
+    /// `code`, `erreur` et `aide`.
+    fn mettre_a_l_essai(
+        self: Arc<Self>,
+        service: ObjectKey,
+        depuis: Option<Name>,
+    ) -> BoxFuture<'static, Result<Value, Value>>;
     /// Ce que `ruche status` doit dire des volumes d'un service, par `projet/service`.
     fn alertes(&self) -> BTreeMap<String, Vec<String>>;
     /// Vrai si un disque de sauvegarde dit que ce serveur a été remonté ailleurs.
@@ -500,6 +510,14 @@ impl Sauvegardes for SansSauvegardes {
     fn restaurer(self: Arc<Self>, _: Restauration) -> Live {
         sans_copies()
     }
+    fn mettre_a_l_essai(
+        self: Arc<Self>,
+        _: ObjectKey,
+        _: Option<Name>,
+    ) -> BoxFuture<'static, Result<Value, Value>> {
+        let e = json!({ "code": "R1724", "erreur": "pas de copies sur ce serveur" });
+        Box::pin(async { Err(e) })
+    }
     fn alertes(&self) -> BTreeMap<String, Vec<String>> {
         BTreeMap::new()
     }
@@ -756,6 +774,57 @@ pub(crate) async fn accept_smaller(
     match ctx.sauvegardes.accepter_petite(&k, &vues) {
         Ok(()) => json_body(StatusCode::OK, json!({ "service": k.to_string() })),
         Err(e) => json_body(StatusCode::CONFLICT, e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AEssayer {
+    depuis: Option<Name>,
+}
+
+/// `POST /v1/sauvegarde/essayer/<namespace>/<service>` : recharge à part la dernière copie
+/// d'une base, et compare. Un client qui coupe n'arrête pas l'essai.
+pub(crate) async fn essayer(
+    ctx: &ApiContext,
+    id: &Identity,
+    namespace: NamespacePath,
+    name: Name,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "sauvegarde-essayer";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let v = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let AEssayer { depuis } = match v {
+        Value::Null => AEssayer::default(),
+        v => match serde_json::from_value(v) {
+            Ok(d) => d,
+            Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string(), None),
+        },
+    };
+    let k = ObjectKey {
+        kind: Kind::Service,
+        namespace,
+        name,
+    };
+    if let Some(r) = pas_ici(ctx, &k, "ruche sauvegarde essayer") {
+        note(ctx, id, ACTION, &k.to_string(), Outcome::Refus).await;
+        return r;
+    }
+    let details = depuis.as_ref().map(|d| json!({ "disque": d }));
+    if let Err(e) = commit(ctx, id, ACTION, &k.to_string(), Outcome::Ok, details).await {
+        return unavailable(&e);
+    }
+    let essai = ctx.sauvegardes.clone().mettre_a_l_essai(k, depuis);
+    match tokio::spawn(essai).await {
+        Ok(Ok(v)) => json_body(StatusCode::OK, v),
+        Ok(Err(e)) => json_body(StatusCode::CONFLICT, e),
+        Err(e) => echec(format!("essai interrompu : {e}")),
     }
 }
 

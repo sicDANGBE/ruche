@@ -12,7 +12,7 @@ use crate::debug::printable;
 use crate::fail;
 use crate::master::{Screen, give_up, line, read_shares, send};
 use crate::mfa::{Echo, call, refused};
-use crate::rendu::jour;
+use crate::rendu::{jour, moment};
 use crate::restaurer::{attendus, reste};
 use crate::status::{json as brut, text};
 
@@ -107,6 +107,34 @@ fn case(c: &Value) -> String {
     format!("{quoi} ({})", printable(text(&c["disque"])))
 }
 
+/// Le dernier essai de restauration dans sa case. Rien pour ce qui ne s'essaie pas.
+fn essai(e: &Value) -> String {
+    let quand = e["a"].as_u64().unwrap_or_default();
+    let quand = moment(quand, &jiff::Zoned::now());
+    match text(&e["resultat"]) {
+        "" => "-".into(),
+        "identique" => format!("✓ {quand}, contenu identique"),
+        "different" if e["mauvais"] == true => format!("⚠ {quand}, contenu différent"),
+        "different" => format!("✓ {quand}, rechargée"),
+        "echec" => format!("✗ {quand}, échec"),
+        _ => "pas encore".into(),
+    }
+}
+
+/// Ce que la case ne dit pas. Un mauvais essai est déjà parmi les problèmes, sous le tableau.
+fn notes_d_essai(e: &Value) -> Vec<String> {
+    let mut notes = vec![];
+    if let Some(r) = e["raison"].as_str().filter(|_| e["mauvais"] == false) {
+        notes.push(format!("↳ essai : {}", printable(r)));
+    }
+    match (e["reporte"].as_str(), e["prochain"].as_u64()) {
+        (Some(r), _) => notes.push(format!("↳ essai reporté : {}", printable(r))),
+        (None, Some(t)) => notes.push(format!("↳ premier essai : {}", jour(t))),
+        _ => {}
+    }
+    notes
+}
+
 fn tableau(v: &Value) -> String {
     let lignes = v["services"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if lignes.is_empty() {
@@ -117,6 +145,7 @@ fn tableau(v: &Value) -> String {
         "SERVICE".into(),
         "COPIE LOCALE".into(),
         "COPIE AILLEURS".into(),
+        "ESSAI".into(),
     ]];
     let mut notes = vec![vec![]];
     for l in lignes {
@@ -139,6 +168,10 @@ fn tableau(v: &Value) -> String {
                 nom,
                 mot(&ici).unwrap_or_else(|| vide(&ici)),
                 mot(&ailleurs).unwrap_or_else(|| vide(&ailleurs)),
+                match i {
+                    0 => essai(&l["essai"]),
+                    _ => String::new(),
+                },
             ]);
             notes.push(vec![]);
         }
@@ -166,6 +199,7 @@ fn tableau(v: &Value) -> String {
             }
         }
         fin.extend(horaire(copies).filter(|_| l["sur"].is_null()));
+        fin.extend(notes_d_essai(&l["essai"]));
         let r = &l["reste"];
         if r.is_object() {
             fin.push(format!(
@@ -206,10 +240,10 @@ fn tableau(v: &Value) -> String {
         let l = cases.iter().map(|c| c[i].chars().count());
         l.max().unwrap_or(0)
     };
-    let (a, b) = (large(0), large(1));
+    let (a, b, c4) = (large(0), large(1), large(2));
     let mut t = String::new();
     for (c, notes) in cases.iter().zip(&notes) {
-        let ligne = format!("{:<a$}  {:<b$}  {}", c[0], c[1], c[2]);
+        let ligne = format!("{:<a$}  {:<b$}  {:<c4$}  {}", c[0], c[1], c[2], c[3]);
         t.push_str(ligne.trim_end());
         t.push('\n');
         for n in notes {
@@ -469,6 +503,58 @@ pub(crate) async fn accepter(api: &ApiClient, nom: &Name) -> ExitCode {
     }
 }
 
+/// `ruche sauvegarde essayer <service>`
+pub(crate) async fn essayer(
+    api: &ApiClient,
+    service: &str,
+    projet: &str,
+    depuis: Option<&Name>,
+) -> ExitCode {
+    eprintln!("Recharge de la copie à part, sans réseau : le service n'est pas touché…");
+    let chemin = format!("/v1/sauvegarde/essayer/{projet}/{service}");
+    match call(api, "POST", &chemin, json!({ "depuis": depuis })).await {
+        Ok(v) => {
+            let (texte, bon) = essaye(&v);
+            print!("{texte}");
+            match bon {
+                true => ExitCode::SUCCESS,
+                false => ExitCode::FAILURE,
+            }
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// Ce qu'un essai demandé a donné, et si la copie est bonne.
+fn essaye(v: &Value) -> (String, bool) {
+    let mot = |n: &str| printable(text(&v[n]));
+    let service = mot("service");
+    let raison = mot("raison");
+    if v["resultat"] == "reporte" {
+        return (format!("↳ {service} : pas essayée : {raison}\n"), false);
+    }
+    let quoi = match v["prise"].as_u64() {
+        Some(t @ 1..) => format!("copie du {} (« {} »)", jour(t), mot("disque")),
+        _ => format!("copie de « {} »", mot("disque")),
+    };
+    let duree = match v["secondes"].as_f64().unwrap_or(0.0).ceil() as u64 {
+        s @ 0..120 => format!("{s} s"),
+        s => format!("{} min", s / 60),
+    };
+    let octets = v["octets"].as_u64().unwrap_or_default();
+    let mesure = format!("{} en {duree}", human(octets));
+    let bon = v["mauvais"] == false;
+    let texte = match (text(&v["resultat"]), bon) {
+        ("identique", _) => format!("✓ {service} : {quoi} rechargée, contenu identique ; {mesure}"),
+        ("different", true) => format!("✓ {service} : {quoi} rechargée ; {mesure}\n  ↳ {raison}"),
+        ("different", false) => {
+            format!("⚠ {service} : {quoi} rechargée, contenu différent ; {mesure}\n  ↳ {raison}")
+        }
+        _ => format!("✗ {service} : la {quoi} ne se recharge pas\n  ↳ {raison}"),
+    };
+    (texte + "\n", bon)
+}
+
 /// Ce qu'il y a à accepter pour ce service, dans le tableau des copies.
 fn a_accepter(v: &Value, nom: &str) -> Vec<String> {
     let lignes = v["services"].as_array().into_iter().flatten();
@@ -657,7 +743,7 @@ mod tests {
             l[1].contains(&jour(1_800_000_000)) && l[1].contains("(coffre)"),
             "{t}"
         );
-        assert!(l[1].ends_with("⚠ échec, aucune bonne (nas)"), "{t}");
+        assert!(l[1].ends_with("⚠ échec, aucune bonne (nas)  -"), "{t}");
         assert_eq!(l[2].trim(), "pas encore (usb)");
         assert_eq!(l[3], "  ↳ nas : R1720 : absent");
         assert!(l[4].contains("ruche restaurer base -n m --annuler"), "{t}");
@@ -676,6 +762,69 @@ mod tests {
             "  ↳ sur « b » : `ruche sauvegarde` y montre ses copies"
         );
         assert!(tableau(&json!({ "services": [] })).contains("Rien à copier"));
+    }
+
+    #[test]
+    fn table_tells_the_last_trial() {
+        let maintenant = jiff::Timestamp::now().as_second();
+        let ligne = |essai: Value| {
+            let v = json!({ "services": [{ "service": "m/base", "essai": essai, "copies": [
+                { "disque": "coffre", "local": true, "etat": "jamais" },
+            ] }] });
+            tableau(&v).lines().skip(1).collect::<Vec<_>>().join("\n")
+        };
+        let vu = |resultat: &str, mauvais: bool| json!({ "resultat": resultat, "a": maintenant, "mauvais": mauvais, "raison": "3 lignes" });
+        let t = ligne(json!({ "resultat": "identique", "a": maintenant, "mauvais": false }));
+        assert!(
+            t.contains("  ✓ ") && t.ends_with(", contenu identique"),
+            "{t}"
+        );
+        let t = ligne(vu("different", true));
+        assert!(t.contains("⚠") && t.ends_with("contenu différent"), "{t}");
+        let t = ligne(vu("different", false));
+        assert!(
+            t.contains("✓") && t.ends_with("rechargée\n  ↳ essai : 3 lignes"),
+            "{t}"
+        );
+        assert!(ligne(vu("echec", true)).ends_with("échec"));
+        let t = ligne(json!({ "resultat": "jamais", "prochain": 1_800_000_000 }));
+        assert!(
+            t.contains("pas encore (coffre)  -") && t.contains("  pas encore\n"),
+            "{t}"
+        );
+        assert!(t.ends_with(&jour(1_800_000_000)), "{t}");
+        let mut v = vu("identique", false);
+        v["raison"] = Value::Null;
+        v["reporte"] = json!("plus de mémoire");
+        let t = ligne(v);
+        assert!(
+            t.contains("contenu identique\n  ↳ essai reporté : plus de mémoire"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn only_a_good_trial_succeeds() {
+        let v = |resultat: &str, mauvais: bool| {
+            json!({ "service": "m/base", "disque": "usb", "prise": 1_800_000_000, "octets": 2048,
+                "secondes": 7.2, "resultat": resultat, "mauvais": mauvais, "raison": "pourquoi" })
+        };
+        let (t, bon) = essaye(&v("identique", false));
+        let voulu = format!(
+            "✓ m/base : copie du {} (« usb ») rechargée, contenu identique ; 2 Kio en 8 s\n",
+            jour(1_800_000_000)
+        );
+        assert_eq!((t, bon), (voulu, true));
+        for (r, mauvais, signe, voulu) in [
+            ("different", false, "✓", true),
+            ("different", true, "⚠", false),
+            ("echec", true, "✗", false),
+            ("reporte", false, "↳", false),
+        ] {
+            let (t, bon) = essaye(&v(r, mauvais));
+            assert!(t.starts_with(signe) && t.contains("pourquoi"), "{t}");
+            assert_eq!(bon, voulu, "{t}");
+        }
     }
 
     #[test]

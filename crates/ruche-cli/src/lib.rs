@@ -198,11 +198,13 @@ pub enum Commande {
     ///
     /// « Copie locale » : sur un disque de cette machine. « Copie ailleurs » : sur
     /// celui d'une autre. La date est celle de la dernière copie écrite. Dessous, celle de
-    /// la prochaine : l'horaire s'écrit dans le `disque` ou dans `[sauvegarde]`.
+    /// la prochaine : l'horaire s'écrit dans le `disque` ou dans `[sauvegarde]`. « Essai » :
+    /// la dernière fois que la copie d'une base a été rechargée à part, et comparée.
     #[command(after_help = "Exemples :
   sudo ruche sauvegarde                             où en est chaque service
   sudo ruche sauvegarde lister base -n maison/site  les copies d'un service
   sudo ruche sauvegarde lancer                      copie tout, maintenant
+  sudo ruche sauvegarde essayer base -n maison/site vérifie que la copie se recharge
 
 Pour remettre un service comme il était : `ruche restaurer`.")]
     Sauvegarde {
@@ -1233,6 +1235,28 @@ pub enum SauvegardeAction {
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: String,
     },
+    /// Recharge la dernière copie d'une base, à part, et compare.
+    ///
+    /// La base est relancée sans réseau, sur des volumes neufs, avec l'export de la copie ;
+    /// puis exportée à nouveau. Le service et ses volumes ne sont pas touchés, et tout est
+    /// effacé à la fin. Ruche le fait seul une fois par semaine : `ruche sauvegarde` montre
+    /// le dernier. Une copie ou une restauration qui commence l'arrête.
+    ///
+    /// Il faut un `export` dans `[sauvegarde]`, et un `[load]`.
+    #[command(after_help = "Exemples :
+  sudo ruche sauvegarde essayer base -n maison/site
+  sudo ruche sauvegarde essayer base -n maison/site --depuis usb")]
+    Essayer {
+        /// Service.
+        #[arg(add = Noms::new(complete::services))]
+        service: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+        /// Copie de ce disque ; sinon, celui essayé il y a le plus longtemps.
+        #[arg(long, value_name = "DISQUE")]
+        depuis: Option<ruche_core::Name>,
+    },
     /// Montre les copies d'un service, relues sur chacun de ses disques.
     #[command(after_help = "Exemple :
   sudo ruche sauvegarde lister base -n maison/site
@@ -1523,6 +1547,15 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             action: Some(SauvegardeAction::Accepter { service, namespace }),
             ..
         } => sauvegarde::accepter_petite(&api, service, namespace).await,
+        Commande::Sauvegarde {
+            action:
+                Some(SauvegardeAction::Essayer {
+                    service,
+                    namespace,
+                    depuis,
+                }),
+            ..
+        } => sauvegarde::essayer(&api, service, namespace, depuis.as_ref()).await,
         Commande::Disque { action: None, json } => disque::liste(&api, *json).await,
         Commande::Disque {
             action: Some(DisqueAction::Mesurer { nom }),

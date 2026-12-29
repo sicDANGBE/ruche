@@ -4,6 +4,7 @@ pub mod banc;
 mod bilan;
 pub mod cle;
 mod debit;
+mod essai;
 mod etat;
 pub mod generation;
 pub mod horaire;

@@ -117,7 +117,7 @@ impl Essais {
         i
     }
 
-    fn volume_de(&self, service: &str) -> PathBuf {
+    pub(super) fn volume_de(&self, service: &str) -> PathBuf {
         self.hote.volumes.join(format!("m_{service}/v"))
     }
 
@@ -408,7 +408,7 @@ async fn not_enough_space_is_said_before_starting() {
 }
 
 /// Une base dont l'export est le contenu de `base`, dans son volume.
-async fn base(e: &Essais, load: &str) {
+pub(super) async fn base(e: &Essais, load: &str) {
     let v = e.volume_de("base");
     std::fs::create_dir_all(&v).unwrap();
     std::fs::write(v.join("base"), "\\restrict a\n1\n2\n\\unrestrict a\n").unwrap();
