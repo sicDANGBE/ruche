@@ -37,10 +37,16 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Référence](docs/reference-sauvegarde.md#à-heure-fixe).
 - **Ruche essaie seul vos copies** : une fois par semaine, la dernière copie de chaque base qui a
   un `export` et un `[load]` est rechargée dans une instance à part, sans réseau, exportée à nouveau et
-  comparée ; d'un service copié par ses fichiers, une part est relue. Le service n'est pas touché. Colonne ESSAI de `ruche sauvegarde` ; `R1687`, `W1688` et
-  `W1689` disent une copie qui ne se recharge pas, qui diffère, ou pas essayée depuis deux semaines.
+  comparée ; d'un service copié par ses fichiers, une part est relue. Le service n'est pas touché.
+  Colonne ESSAI de `ruche sauvegarde` ; `R1687`, `W1688` et `W1689` disent une copie qui ne se recharge pas, qui diffère, ou pas essayée depuis deux semaines.
   `ruche sauvegarde essayer <service>` en lance un tout de suite.
   [Référence](docs/reference-sauvegarde.md#lessai-de-chaque-semaine).
+- **Essayer un projet entier** : `ruche sauvegarde essayer -n <projet>` relance à part tous ses services
+  avec leurs dernières copies. Ils se joignent par leurs noms et chacun doit devenir prêt ; rien ne sort,
+  ni courriel ni paiement. [Référence](docs/reference-sauvegarde.md#essayer-un-projet-entier).
+- **Reprise estimée** : `ruche sauvegarde` dit combien de temps prendrait la restauration de chaque
+  service, d'après les durées mesurées ; « inconnue » sinon.
+  [Référence](docs/reference-sauvegarde.md#la-reprise-estimée).
 - **Les problèmes de copies arrivent sur votre téléphone** si `ruche alerte` est réglé : deux copies
   prévues manquées, dernière copie complète trop vieille, données copiées nulle part ou seulement sur la
   même machine, disque bientôt plein, ménage arrêté. `ruche sauvegarde`, `ruche status`, `ruche doctor` et

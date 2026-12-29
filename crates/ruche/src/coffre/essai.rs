@@ -11,8 +11,9 @@
 //! ([`super::relecture`]). Un seul calendrier pour les deux.
 //!
 //! Un service à la fois. Copies, restaurations et arrêt de Ruche passent devant : l'essai
-//! s'arrête, rend tout, et reprend plus tard ; la relecture de nuit, elle, le laisse passer. Le moment dépend du nom du service ; manqué,
-//! il se rattrape. Les résultats restent dans l'état propre à cette machine.
+//! s'arrête, rend tout, et reprend plus tard ; la relecture de nuit, elle, le laisse passer.
+//! Le moment dépend du nom du service ; manqué, il se rattrape. Les résultats restent dans
+//! l'état propre à cette machine. Un projet entier s'essaie à la demande : [`super::projet`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -23,12 +24,14 @@ use ruche_audit::{AuditEntry, Outcome};
 use ruche_coffre::Instantane;
 use ruche_config::{Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, human};
+use ruche_debug::trame::Trame;
 use ruche_state::{Local, NamespaceFilter, Placement};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, watch};
 
 use super::Echec;
+use super::estimation::Mesurees;
 use super::etat::secondes;
 use super::horaire::{Horloge, RETOUR, change};
 use super::relecture::EssaiFichiers;
@@ -199,6 +202,9 @@ struct Histoire {
     /// Reports de suite.
     fois: usize,
     essais: Vec<Essai>,
+    /// Ce que ses restaurations et ses essais ont pris de temps.
+    #[serde(default)]
+    mesures: Mesurees,
 }
 
 impl Histoire {
@@ -278,6 +284,12 @@ impl Drop for Appel {
     }
 }
 
+/// L'autre bout d'une [`Coupure`] d'essai. L'abandonner le coupe.
+pub(super) struct Fil {
+    annule: watch::Sender<bool>,
+    _client: mpsc::Sender<Trame>,
+}
+
 /// Ce que les essais partagent avec le reste des copies.
 #[derive(Debug)]
 pub(super) struct Essais {
@@ -315,6 +327,11 @@ impl Essais {
         }
     }
 
+    /// L'état propre à cette machine, où restent les résultats.
+    pub(super) fn local(&self) -> &Local {
+        &self.local
+    }
+
     fn table(&self) -> MutexGuard<'_, BTreeMap<String, Histoire>> {
         self.histoires
             .lock()
@@ -341,6 +358,23 @@ impl Essais {
             self.ecrire(service, &octets);
         }
         r
+    }
+
+    /// Retient ce qu'une lecture ou une restauration a pris de temps.
+    pub(super) fn mesurer(&self, service: &str, f: impl FnOnce(&mut Mesurees)) {
+        let vu = i64::try_from(secondes(SystemTime::now())).unwrap_or(i64::MAX);
+        self.changer(service, vu, |h| f(&mut h.mesures));
+    }
+
+    /// Ce que prendrait sa restauration, d'après ces mesures.
+    pub(super) fn estimer(
+        &self,
+        service: &str,
+        disque: &str,
+        octets: u64,
+        tot: &[String],
+    ) -> Value {
+        self.lire(service).mesures.json(disque, octets, tot)
     }
 
     fn ecrire(&self, service: &str, octets: &[u8]) {
@@ -759,6 +793,20 @@ impl Coffre {
         })
     }
 
+    /// De même pour plusieurs services qui tournent ensemble : ici, toutes leurs limites
+    /// doivent tenir.
+    pub(super) fn trop_pour(&self, limites: u64) -> Option<String> {
+        let (libre, total) = self.hote.memoire()?;
+        let prenable = libre.saturating_sub(total / MEMOIRE);
+        (limites > prenable).then(|| {
+            format!(
+                "ses services peuvent prendre {} de mémoire, il n'y en a que {} à prendre sans gêner le reste",
+                human(limites),
+                human(prenable)
+            )
+        })
+    }
+
     /// Attend une raison de céder.
     pub(super) async fn ceder(&self) -> &'static str {
         let mut appels = self.essais.appels.subscribe();
@@ -906,6 +954,8 @@ impl Coffre {
         let disques: Vec<_> = disques
             .filter(|d| sujet.disques.contains(&d.name) && voulu(&d.name))
             .collect();
+        let tot = self.service(k)?.sauvegarde;
+        let tot = tot.map(|r| r.demarrer_apres).unwrap_or_default();
         let _tour = self.essais.prendre()?;
         let connus = self.relectures.essais();
         let deja = |d: &str| {
@@ -916,7 +966,8 @@ impl Coffre {
         let (mut faits, mut rate) = (vec![], None);
         for d in disques.iter().filter(|d| !deja(d.name.as_str())) {
             let disque = d.name.as_str();
-            let (essai, suspects) = match self.essayer_fichiers(d, &service, maintenant).await {
+            let (essai, suspects) = match self.essayer_fichiers(d, &service, &tot, maintenant).await
+            {
                 Ok((e, _)) if e.copie.is_empty() => {
                     rate.get_or_insert_with(sans);
                     continue;
@@ -980,30 +1031,46 @@ impl Coffre {
         depuis: &Depuis,
         vue: &mut Option<Instantane>,
     ) -> Result<Rechargee, Echec> {
+        let (mut coupure, fil) = self.coupure();
+        let essai = self.essayer_copie(s, depuis, vue, &mut coupure);
+        self.sauf_a_ceder(&fil, essai).await
+    }
+
+    /// De quoi arrêter un essai.
+    pub(super) fn coupure(&self) -> (Coupure, Fil) {
         let (annule, vu) = watch::channel(false);
         // Personne n'écoute, et personne ne s'en va.
-        let (_client, recu) = mpsc::channel(1);
-        let mut coupure = Coupure {
+        let (client, recu) = mpsc::channel(1);
+        let coupure = Coupure {
             arret: self.arret.subscribe(),
             annule: vu,
             recu,
         };
-        let essai = self.essayer_copie(s, depuis, vue, &mut coupure);
+        let fil = Fil {
+            annule,
+            _client: client,
+        };
+        (coupure, fil)
+    }
+
+    /// Mène `essai` au bout, ou le coupe par ce fil et dit pourquoi.
+    pub(super) async fn sauf_a_ceder<T>(
+        &self,
+        fil: &Fil,
+        essai: impl Future<Output = Result<T, Echec>>,
+    ) -> Result<T, Echec> {
         let mut essai = std::pin::pin!(tokio::time::timeout(MAX, essai));
         let mut pourquoi = None;
         let r = tokio::select! {
             r = &mut essai => r,
             p = self.ceder() => {
                 pourquoi = Some(p);
-                annule.send_replace(true);
+                fil.annule.send_replace(true);
                 essai.await
             }
         };
         match (r, pourquoi) {
-            (Err(_), _) => Err(Echec::new(
-                "R1729",
-                "la base n'est pas rechargée après 24 h",
-            )),
+            (Err(_), _) => Err(Echec::new("R1729", "l'essai n'est pas fini après 24 h")),
             (Ok(Err(e)), Some(p)) if coupee(&e) => Err(Echec::new(&e.code, p)),
             (Ok(r), _) => r,
         }
@@ -1071,6 +1138,6 @@ impl Coffre {
 }
 
 /// Vrai si la copie n'y est pour rien.
-fn reporte(e: &Echec) -> bool {
+pub(super) fn reporte(e: &Echec) -> bool {
     coupee(e) || e.passager() || matches!(&*e.code, "R1726" | "R1727")
 }

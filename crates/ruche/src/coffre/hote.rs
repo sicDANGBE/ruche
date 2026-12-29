@@ -14,7 +14,7 @@ use ruche_runtime::{quota, volume};
 use ruche_state::{Local, VolumeKey};
 
 use super::Echec;
-use super::banc::{Banc, Bancs};
+use super::banc::{Banc, Bancs, Releve};
 use crate::alloc::Alloc;
 use crate::driver::{RuntimeDriver, VOLUME_LABEL};
 use crate::keyring::Keyring;
@@ -108,6 +108,13 @@ pub trait Hote: Send + Sync {
         s: &'a ServiceSpec,
         volumes: Volumes,
     ) -> BoxFuture<'a, Result<Box<dyn Banc>, Echec>>;
+    /// Lance ces services d'un même projet à part, chacun sur ses volumes : ils se joignent
+    /// par leurs noms, et rien d'autre. Attend qu'ils soient prêts, puis efface tout.
+    fn ensemble<'a>(
+        &'a self,
+        projet: &'a NamespacePath,
+        services: Vec<(ServiceSpec, Volumes)>,
+    ) -> BoxFuture<'a, Result<Vec<Releve>, Echec>>;
 }
 
 /// Cette machine.
@@ -416,6 +423,23 @@ impl Hote for Machine {
                 .lancer(driver, s, volumes.dossiers, plage)
                 .await?;
             Ok(Box::new(base) as Box<dyn Banc>)
+        })
+    }
+
+    fn ensemble<'a>(
+        &'a self,
+        projet: &'a NamespacePath,
+        services: Vec<(ServiceSpec, Volumes)>,
+    ) -> BoxFuture<'a, Result<Vec<Releve>, Echec>> {
+        Box::pin(async move {
+            let Some((driver, _)) = &self.conteneurs else {
+                return Err(Echec::new("R1729", "ce démon ne lance aucun conteneur"));
+            };
+            let plage = self.plage(projet).await;
+            let plage = plage.map_err(|e| Echec::new("R1728", e))?;
+            let services = services.into_iter().map(|(s, v)| (s, v.dossiers));
+            let services = services.collect();
+            self.bancs.ensemble(driver, projet, services, plage).await
         })
     }
 }

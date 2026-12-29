@@ -32,8 +32,16 @@ impl Essais {
     }
 
     fn montre(&self, service: &str) -> Value {
+        self.ligne_de(service)["essai"].clone()
+    }
+
+    fn reprise(&self, service: &str) -> Value {
+        self.ligne_de(service)["reprise"].clone()
+    }
+
+    fn ligne_de(&self, service: &str) -> Value {
         let l = self.coffre.tableau().into_iter();
-        l.filter(|l| l["service"] == service).collect::<Vec<_>>()[0]["essai"].clone()
+        l.filter(|l| l["service"] == service).collect::<Vec<_>>()[0].clone()
     }
 
     /// Le service et son volume n'ont pas bougé, et rien ne traîne.
@@ -89,6 +97,7 @@ async fn good_copy_is_identical() {
     let e = Essais::new().await;
     base(&e, FIDELE).await;
     assert_eq!(e.essai_dit()["resultat"], "jamais");
+    assert_eq!(e.reprise("m/base")["secondes"], Value::Null, "inconnue");
     let r = e.mise(NUIT).await;
     assert_eq!(r.resultat, Resultat::Identique);
     assert_eq!((r.a, r.disque.as_str()), (NUIT, "coffre"));
@@ -105,6 +114,7 @@ async fn good_copy_is_identical() {
     let l = l.iter().find(|l| l["service"] == "m/base").unwrap();
     assert_eq!(l["essai"]["resultat"], "identique");
     assert_eq!(l["essai"]["a"], NUIT);
+    assert!(l["reprise"]["secondes"].as_u64().unwrap() >= 1);
 }
 
 /// Une ligne perdue à la recharge : dite, sans montrer de donnée, jusqu'au bon essai
@@ -528,4 +538,28 @@ async fn file_trial_gives_way_to_a_copy() {
     assert_eq!(v["resultat"], "reporte");
     assert!(v["raison"].as_str().unwrap().contains("passe avant"), "{v}");
     assert!(c.relectures.essais().values().all(|s| s.is_empty()));
+}
+
+/// `demarrer_apres` : un essai suffit pour les deux temps, sans rien restaurer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_recovery_times_come_from_a_file_trial() {
+    let e = Essais::new().await;
+    let tot = "[sauvegarde]\nvers = [\"coffre\"]\ndemarrer_apres = \"v/config\"\n";
+    e.remplir(tot, 400).await;
+    std::fs::create_dir(e.page().with_file_name("config")).unwrap();
+    std::fs::write(e.page().with_file_name("config/a"), "réglage").unwrap();
+    std::fs::write(e.page().with_file_name("config2"), "pas dedans").unwrap();
+    e.tout_copier().await;
+    assert_eq!(e.reprise("m/site")["secondes"], Value::Null);
+    let site = cle_de("site");
+    e.coffre.essayer_service(&site, None, NUIT).await.unwrap();
+    let r = e.reprise("m/site");
+    assert_eq!((&r["secondes"], &r["suite"]), (&json!(1), &json!(1)), "{r}");
+    assert_eq!(
+        (&r["premiers"], &r["disque"]),
+        (&json!("config"), &json!("coffre"))
+    );
+    let garde = e.local.lire("coffre/essai/m/site").unwrap().unwrap();
+    let garde: Value = serde_json::from_slice(&garde).unwrap();
+    assert_eq!(garde["mesures"]["premiers"][1], "réglage".len());
 }

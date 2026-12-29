@@ -673,6 +673,17 @@ impl RuntimeDriver {
         Ok(plage)
     }
 
+    /// Réseau d'un projet, enregistré avant usage.
+    pub async fn project_net(&self, ns: &NamespacePath) -> Result<ProjectNet, String> {
+        let mut alloc = self.0.alloc.lock().await;
+        let avant = alloc.clone();
+        let net = alloc.ipam.project(ns).map_err(net_err)?;
+        if *alloc != avant {
+            self.save_alloc(&alloc)?;
+        }
+        Ok(net)
+    }
+
     /// Plage d'uid d'une session, enregistrée avant usage.
     pub async fn session_range(&self, session: &str) -> Result<UidRange, String> {
         let mut alloc = self.0.alloc.lock().await;
@@ -1291,8 +1302,9 @@ impl RuntimeDriver {
         .await
     }
 
-    /// Instance d'un service à part, sur les volumes donnés et sans réseau : `netns`
-    /// n'a que lui-même. Inconnue du réconciliateur, du DNS et du proxy.
+    /// Instance d'un service à part, sur les volumes donnés. `reseau` : son espace, son
+    /// adresse et celle de son DNS, que rien ne relie à celui de la machine. Inconnue du
+    /// réconciliateur, du DNS et du proxy.
     #[allow(clippy::too_many_arguments)]
     pub async fn apart(
         &self,
@@ -1301,10 +1313,11 @@ impl RuntimeDriver {
         spec: &ServiceSpec,
         range: UidRange,
         volumes: Vec<VolumeMount>,
-        netns: &Path,
+        reseau: (&Path, Ipv4Addr, Ipv4Addr),
         env: &[(String, String)],
         files: &[(String, String)],
     ) -> Result<(ContainerSpec, Confidentiel), String> {
+        let (netns, addr, gateway) = reseau;
         let allowed = allowed_registries(&self.0.state, &spec.namespace);
         let images = &self.0.images;
         let layers = ruche_image::ensure(&spec.image, &allowed, &images.store, &images.puller);
@@ -1319,8 +1332,8 @@ impl RuntimeDriver {
             volumes,
             owns: true,
             netns,
-            addr: Ipv4Addr::LOCALHOST,
-            gateway: Ipv4Addr::LOCALHOST,
+            addr,
+            gateway,
             env,
             files,
         })

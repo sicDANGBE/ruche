@@ -348,6 +348,19 @@ impl ruche_api::Sauvegardes for FakeCopies {
         })
     }
 
+    fn mettre_un_projet_a_l_essai(
+        self: Arc<Self>,
+        projet: NamespacePath,
+    ) -> BoxFuture<'static, Result<Value, Value>> {
+        self.noter(format!("essayer le projet {projet}"));
+        Box::pin(async { Ok(serde_json::json!({ "resultat": "pret" })) })
+    }
+
+    fn projets(&self) -> Vec<Value> {
+        let un = |p: &str| serde_json::json!({ "projet": p, "resultat": "pret" });
+        vec![un("maison"), un("autre")]
+    }
+
     /// Propose, attend l'accord, puis dit ce qui a été reçu.
     fn restaurer(self: Arc<Self>, r: ruche_api::Restauration) -> Live {
         self.noter(format!(

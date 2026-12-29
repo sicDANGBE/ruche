@@ -289,6 +289,39 @@ async fn trying_a_restore_needs_an_admin_and_a_written_trace() {
     );
 }
 
+/// De même pour un projet entier, qui reçoit les vrais secrets. Son résultat ne se montre
+/// qu'à qui lit le projet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trying_a_project_needs_an_admin_and_a_written_trace() {
+    const SITE: &str = "/v1/sauvegarde/essayer-projet/maison/site";
+    let env = start(admin(), false).await;
+    let membre = env.as_identity(member("maison")).await;
+    let casse = env.listen("casse", Arc::new(Broken(env.trail.clone())), admin(), false);
+    assert_eq!(demander_a(&membre, SITE, "").await.0, 403);
+    assert_eq!(demander_a(&casse, SITE, "").await.0, 503);
+    assert!(env.copies.0.lock().unwrap().is_empty());
+    let (s, b) = demander_a(&env.socket, SITE, "").await;
+    assert!(s == 200 && b.contains("pret"), "{b}");
+    assert_eq!(
+        *env.copies.0.lock().unwrap(),
+        ["essayer le projet maison/site"]
+    );
+    let audit = std::fs::read_to_string(&env.audit).unwrap();
+    let lignes = audit.lines();
+    let lignes: Vec<_> = lignes
+        .filter(|l| l.contains("sauvegarde-essayer-projet"))
+        .collect();
+    assert!(lignes[0].contains("refus") && lignes[1].contains("projet/maison/site"));
+
+    for (socket, vus) in [(&env.socket, 2), (&membre, 1)] {
+        let c = ApiClient::new(socket);
+        let r = c.request("GET", "/v1/sauvegarde", None, &[]).await;
+        let v: serde_json::Value = serde_json::from_slice(&r.unwrap().1).unwrap();
+        assert_eq!(v["projets"].as_array().unwrap().len(), vus, "{v}");
+        assert_eq!(v["projets"][0]["projet"], "maison");
+    }
+}
+
 /// Une panne du ménage et les problèmes de copies sont dans `ruche status`, pour qui peut
 /// lire les disques.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

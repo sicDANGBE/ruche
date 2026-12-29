@@ -20,7 +20,7 @@ use std::time::Duration;
 use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::{RData, Record, RecordType};
 use ruche_config::{Kind, Object, ServiceSpec};
-use ruche_core::NamespacePath;
+use ruche_core::{Name, NamespacePath};
 use ruche_reprise::Reserve;
 use ruche_state::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -51,6 +51,20 @@ pub struct Zone {
 }
 
 impl Zone {
+    /// Zone qui ne connaît que ces services de `ns` et ne transmet rien : aucune question
+    /// ne sort.
+    pub fn fermee(ns: &NamespacePath, services: &BTreeMap<Name, Vec<Ipv4Addr>>) -> Self {
+        let domaine = domain_of(ns);
+        let noms = services.iter();
+        Zone {
+            names: noms
+                .map(|(n, a)| (format!("{n}.{domaine}."), a.clone()))
+                .collect(),
+            forward: vec![],
+            search: domaine,
+        }
+    }
+
     /// Adresses d'un nom complet (avec point final).
     pub fn lookup(&self, fqdn: &str) -> Option<&Vec<Ipv4Addr>> {
         self.names.get(&fqdn.to_ascii_lowercase())

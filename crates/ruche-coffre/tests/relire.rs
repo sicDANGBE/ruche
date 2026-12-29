@@ -656,7 +656,7 @@ fn sampled_files_match() {
     // Tout change après la copie : ce n'est pas une erreur.
     fs::remove_dir_all(&v).unwrap();
     let max = copie.octets * 3 / 100;
-    let tirer = |graine, max| depot.prelever(&id, graine, max, &mut |_, _| encore());
+    let tirer = |graine, max| depot.prelever(&id, graine, max, &[], &mut |_, _| encore());
     let (mut differents, mut nombreux) = (BTreeSet::new(), 0);
     for semaine in 0..5 {
         let p = tirer(semaine, GIO).unwrap();
@@ -706,14 +706,16 @@ fn tiny_copy_still_gets_one_file_read() {
     let mut depot = essai.creer();
     let copie = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
     let id = copie.id.to_string();
-    let p = depot.prelever(&id, 1, GIO, &mut |_, _| encore()).unwrap();
+    let p = depot
+        .prelever(&id, 1, GIO, &[], &mut |_, _| encore())
+        .unwrap();
     assert_eq!((p.fichiers, p.octets, p.sur), (1, 7, (2, 14)));
     let vide = Essai::new();
     let v = volume(&vide);
     fs::write(v.join("vide"), "").unwrap();
     let mut depot = vide.creer();
     let id = copier(&mut depot, &v, &choix(&[], &[])).unwrap().id;
-    let r = depot.prelever(&id.to_string(), 1, GIO, &mut |_, _| encore());
+    let r = depot.prelever(&id.to_string(), 1, GIO, &[], &mut |_, _| encore());
     assert_eq!(r.unwrap().fichiers, 0);
 }
 

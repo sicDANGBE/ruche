@@ -9,6 +9,7 @@ mod machines;
 mod menage;
 mod nas;
 mod pertes;
+mod projet;
 mod relecture;
 mod restaurer;
 mod reste;
@@ -153,6 +154,8 @@ struct Faux {
     memoire: AtomicU64,
     /// Instances lancées à part.
     a_part: AtomicUsize,
+    /// Projets lancés à part.
+    ensembles: Mutex<projet::Ensembles>,
     /// Fichier sans lequel `v` ne permet pas d'être prêt.
     exige: Mutex<Option<&'static str>>,
     /// Volumes neufs créés, et le numéro de celui qui échoue.
@@ -343,6 +346,14 @@ impl Hote for Arc<Faux> {
         self.a_part.fetch_add(1, SeqCst);
         let v = volumes.dossiers[0].1.clone();
         Box::pin(async move { Ok(Box::new(restaurer::FauxBanc(v)) as _) })
+    }
+
+    fn ensemble<'a>(
+        &'a self,
+        projet: &'a NamespacePath,
+        services: Vec<(ServiceSpec, Volumes)>,
+    ) -> BoxFuture<'a, Result<Vec<super::banc::Releve>, Echec>> {
+        Box::pin(projet::ensemble(self, projet, services))
     }
 }
 

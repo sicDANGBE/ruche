@@ -28,6 +28,7 @@ use ruche_state::{Local, Registre};
 use serde::{Deserialize, Serialize};
 
 use super::Echec;
+use super::estimation::Mesuree;
 use super::etat::{interrompue, secondes};
 use super::horaire::Horloge;
 use super::menage::{Abimee, EnCours, SORTIE};
@@ -96,6 +97,8 @@ pub struct APrelever {
     pub(super) graine: u64,
     pub(super) max: u64,
     pub(super) debit: u64,
+    /// À mesurer en passant : `demarrer_apres`.
+    pub(super) dossiers: Vec<String>,
 }
 
 /// Attend ce qu'il faut pour rester sous un débit.
@@ -721,11 +724,13 @@ impl Coffre {
     /// Récupère une part des fichiers de la dernière copie d'un service sur ce disque, et
     /// les compare à ce que la copie annonce, jamais au volume. 3 % au plus, et moins s'il
     /// est loin. Rend aussi les paquets à regarder de près. Laisse la place dès que quelqu'un
-    /// la veut. Sans copie de fichiers, `copie` est vide.
+    /// la veut. Sans copie de fichiers, `copie` est vide. `dossiers` : ceux que
+    /// `demarrer_apres` demande, à mesurer.
     pub(super) async fn essayer_fichiers(
         &self,
         d: &DisqueSpec,
         service: &str,
+        dossiers: &[String],
         maintenant: i64,
     ) -> Result<(EssaiFichiers, Vec<Empreinte>), Echec> {
         let max = match (
@@ -770,12 +775,17 @@ impl Coffre {
                 graine: hasard(),
                 max,
                 debit: self.delais.relecture_debit,
+                dossiers: dossiers.to_vec(),
             };
             e.dire(&Ordre::Prelever(ordre)).await?;
             loop {
                 match e.lire().await {
                     Ok(Nouvelle::Avancement(..)) => {}
-                    Ok(Nouvelle::Preleve(p)) => {
+                    Ok(Nouvelle::Preleve(p, lu)) => {
+                        self.essais.mesurer(service, |m| {
+                            m.noter(d.name.as_str(), Mesuree::new(p.octets, lu, false));
+                            m.noter_premiers(dossiers, p.dedans);
+                        });
                         (essai.fichiers, essai.octets) = (p.fichiers, p.octets);
                         essai.differents = p.differents.len() as u64;
                         essai.sur = p.sur.1;

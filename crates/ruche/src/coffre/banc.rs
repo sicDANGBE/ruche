@@ -2,24 +2,31 @@
 //! mêmes secrets, sur des volumes neufs.
 //!
 //! Il n'a que son propre réseau, vide : il ne joint personne et personne ne le
-//! joint. Il est hors de vue du réconciliateur, dans un cgroup à lui, et meurt
+//! joint. Un projet entier en partage un ([`Salle`]), où ses services se trouvent par leurs
+//! noms, et que rien ne relie à la machine. Il est hors de vue du réconciliateur, dans un cgroup à lui, et meurt
 //! avec le démon.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::future::BoxFuture;
 use nix::sched::CloneFlags;
 use ruche_config::{EnvValue, Probe, ServiceSpec};
-use ruche_core::Name;
-use ruche_net::link;
+use ruche_core::{Name, NamespacePath};
+use ruche_dns::{DnsServer, Zone};
+use ruche_net::{NetError, ProjectNet, link};
 use ruche_reconcile::{SecretError, Secrets};
+use ruche_reprise::Reserve;
 use ruche_runtime::debug::{DebugRuntime, EndReason};
 use ruche_runtime::spec::{UidRange, VolumeMount};
 use ruche_runtime::{Garde, Input};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use super::Echec;
 use super::hote::Export;
@@ -37,6 +44,13 @@ const ARRET: Duration = Duration::from_secs(5 * 60);
 const REUSSITES: u32 = 4;
 /// Entre deux essais de la sonde.
 const RYTHME: Duration = Duration::from_secs(1);
+/// Attente au plus avant de relancer un service qui s'arrête, le temps que ceux dont il a
+/// besoin soient là.
+const RELANCE: Duration = Duration::from_secs(15);
+/// Derniers essais de la sonde, une fois tout le projet prêt.
+const DERNIERS: u32 = 5;
+/// Début du nom de tout ce qui est à part.
+const DEBUT: &str = "reprise-";
 /// Fin de la sortie d'une commande, gardée pour dire pourquoi elle a échoué.
 const DERNIERS_MOTS: usize = 2 << 10;
 
@@ -133,6 +147,18 @@ impl Bancs {
 
     /// Efface ce qu'un démon tué a laissé.
     pub async fn balayer(&self, driver: &RuntimeDriver) {
+        self.balayer_instances(driver).await;
+        // Celui d'un projet n'est à aucune instance.
+        let reseaux = driver.netns("");
+        for r in std::fs::read_dir(reseaux).into_iter().flatten().flatten() {
+            let a_part = r.file_name().to_string_lossy().starts_with(DEBUT);
+            if a_part && let Err(e) = link::delete_netns(&r.path()) {
+                ruche_journal::warn!("réseau d'un essai coupé non effacé : {e}");
+            }
+        }
+    }
+
+    async fn balayer_instances(&self, driver: &RuntimeDriver) {
         if !self.dossier.exists() {
             return;
         }
@@ -156,13 +182,125 @@ impl Bancs {
         volumes: Vec<(String, PathBuf)>,
         plage: UidRange,
     ) -> Result<Base, Echec> {
+        let base = self.demarrer(driver, s, &volumes, plage, None).await?;
+        let max = patience(s);
+        match base.attendre(s, Instant::now() + max).await {
+            Ok(()) => Ok(base),
+            Err(Attente::Arretee(code)) => {
+                let e = rate(format!("elle s'est arrêtée au démarrage ({code})"));
+                Err(e.avec(base.derniers_mots()))
+            }
+            Err(Attente::PasPrete(pourquoi)) => {
+                let e = rate(format!(
+                    "elle n'est pas prête après {} min ({pourquoi})",
+                    max.as_secs() / 60
+                ));
+                Err(e.avec(base.derniers_mots()))
+            }
+        }
+    }
+
+    /// Lance tous ces services, chacun sur ses volumes, dans une [`Salle`] à eux : le relevé
+    /// de chacun, une fois tout effacé.
+    pub async fn ensemble(
+        &self,
+        driver: &RuntimeDriver,
+        ns: &NamespacePath,
+        services: Vec<(ServiceSpec, Vec<(String, PathBuf)>)>,
+        plage: UidRange,
+    ) -> Result<Vec<Releve>, Echec> {
+        self.outil()?.creer_cgroups().map_err(rate)?;
+        let net = driver.project_net(ns).await.map_err(rate)?;
+        let noms = services.iter().map(|(s, _)| s.name.clone()).collect();
+        let salle = Salle::ouvrir(driver, ns, net, noms).await?;
+        let vies = services.iter().enumerate().map(|(i, (s, volumes))| {
+            let place = (&salle, i);
+            async move {
+                let debut = Instant::now();
+                let vie = self.vivre(driver, s, volumes, plage, place).await;
+                (s, debut.elapsed(), vie)
+            }
+        });
+        // Prêts ou non, tous restent là pour les autres jusqu'à la fin.
+        let vies = futures::future::join_all(vies).await;
+        let mut releves = vec![];
+        for (s, duree, vie) in &vies {
+            let pret = match vie {
+                Ok(base) => base.encore_la(s).await,
+                Err(e) => Err(e.clone()),
+            };
+            releves.push(Releve {
+                service: s.name.clone(),
+                pret: pret.map(|()| *duree),
+            });
+        }
+        let bases = vies.into_iter().filter_map(|(_, _, vie)| vie.ok());
+        futures::future::join_all(bases.map(Base::finir)).await;
+        salle.fermer().await;
+        Ok(releves)
+    }
+
+    /// Lance un service d'un projet jusqu'à ce qu'il soit prêt, et le relance s'il s'arrête :
+    /// une base n'est pas là aussitôt. Seul un service prêt se trouve par son nom.
+    async fn vivre(
+        &self,
+        driver: &RuntimeDriver,
+        s: &ServiceSpec,
+        volumes: &[(String, PathBuf)],
+        plage: UidRange,
+        (salle, place): (&Salle, usize),
+    ) -> Result<Base, String> {
+        let limite = Instant::now() + patience(s);
+        let addr = salle.adresse(place)?;
+        let mut attente = RYTHME;
+        loop {
+            let lance = self.demarrer(driver, s, volumes, plage, Some((salle, addr)));
+            let base = lance.await.map_err(|e| e.sans_detail().to_string())?;
+            let code = match base.attendre(s, limite).await {
+                Ok(()) => {
+                    salle.annoncer(&s.name, addr);
+                    return Ok(base);
+                }
+                Err(Attente::PasPrete(pourquoi)) => {
+                    base.finir().await;
+                    return Err(format!("pas prêt à temps ({pourquoi})"));
+                }
+                Err(Attente::Arretee(code)) => code,
+            };
+            base.finir().await;
+            if Instant::now() + attente > limite {
+                return Err(format!("il s'arrête à chaque démarrage ({code})"));
+            }
+            tokio::time::sleep(attente).await;
+            attente = (attente * 2).min(RELANCE);
+        }
+    }
+
+    /// Lance `s` sans attendre qu'il soit prêt ; seul, ou dans cette salle, à cette adresse.
+    async fn demarrer(
+        &self,
+        driver: &RuntimeDriver,
+        s: &ServiceSpec,
+        volumes: &[(String, PathBuf)],
+        plage: UidRange,
+        salle: Option<(&Salle, Ipv4Addr)>,
+    ) -> Result<Base, Echec> {
         let rt = self.outil()?;
         // Une seconde restauration a peut-être sa propre instance : ne rien balayer.
         rt.creer_cgroups().map_err(rate)?;
-        let heure = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-        let id = format!("reprise-{:x}", heure.map_or(0, |d| d.as_nanos()));
+        let mut id = nouvel_id();
+        if let Some((_, addr)) = salle {
+            // Lancés au même instant, ils n'ont pas le même nom.
+            id = format!("{id}-{}", addr.octets()[3]);
+        }
+        let netns = driver.netns(&id);
         let mut base = Base {
-            netns: driver.netns(&id),
+            sonde: match salle {
+                // Comme en vrai : jointe de dehors, à son adresse.
+                Some((salle, addr)) => (salle.netns.clone(), addr),
+                None => (netns.clone(), Ipv4Addr::LOCALHOST),
+            },
+            netns,
             id,
             rt,
             _garde: None,
@@ -178,10 +316,14 @@ impl Bancs {
         });
         let montes: Vec<_> = montes.collect();
         let netns = base.netns.clone();
-        tokio::task::spawn_blocking(move || link::create_netns(&netns))
-            .await
-            .map_err(rate)?
-            .map_err(rate)?;
+        sur_le_reseau(move || link::create_netns(&netns)).await?;
+        let (addr, passerelle) = match salle {
+            Some((salle, addr)) => {
+                salle.relier(&base.id, &base.netns, addr).await?;
+                (addr, salle.net.gateway)
+            }
+            None => (Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST),
+        };
         let dossier = base.rt.dir(&base.id);
         let pret = driver.apart(
             &base.id,
@@ -189,14 +331,143 @@ impl Bancs {
             &a.service,
             plage,
             montes,
-            &base.netns,
+            (&base.netns, addr, passerelle),
             &a.env,
             &a.fichiers,
         );
         let (spec, secret) = pret.await.map_err(rate)?;
         base._garde = Some(base.rt.copy(&spec, secret, VIE).await.map_err(rate)?);
-        base.attendre(s).await?;
         Ok(base)
+    }
+}
+
+fn nouvel_id() -> String {
+    let heure = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    format!("{DEBUT}{:x}", heure.map_or(0, |d| d.as_nanos()))
+}
+
+async fn sur_le_reseau<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, NetError> + Send + 'static,
+) -> Result<T, Echec> {
+    let fait = tokio::task::spawn_blocking(f).await;
+    fait.map_err(rate)?.map_err(rate)
+}
+
+/// Temps laissé à un service pour être prêt.
+fn patience(s: &ServiceSpec) -> Duration {
+    let t = &s.probe_timing;
+    PRETE + super::restaurer::demarrage(s) + t.interval * t.failures
+}
+
+/// Ce qu'un service d'un projet relancé à part a donné.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Releve {
+    /// Son nom.
+    pub service: Name,
+    /// Temps qu'il a mis à être prêt ; ou pourquoi il ne l'est pas, sans rien de ce qu'il a
+    /// écrit.
+    pub pret: Result<Duration, String>,
+}
+
+/// Le réseau d'un projet relancé à part : un pont et son DNS, dans un espace réseau que rien
+/// ne relie à celui de la machine. Ni courriel, ni paiement, ni appel n'en sort, quoi que
+/// fassent les services : il n'y a pas de chemin, et non une règle qui le ferme.
+#[derive(Debug)]
+struct Salle {
+    netns: PathBuf,
+    net: ProjectNet,
+    ns: NamespacePath,
+    /// Adresses des services, vides tant qu'ils ne sont pas prêts.
+    prets: Mutex<BTreeMap<Name, Vec<Ipv4Addr>>>,
+    zone: watch::Sender<Arc<Zone>>,
+    dns: Option<JoinHandle<()>>,
+    fermee: bool,
+}
+
+impl Salle {
+    async fn ouvrir(
+        driver: &RuntimeDriver,
+        ns: &NamespacePath,
+        net: ProjectNet,
+        noms: Vec<Name>,
+    ) -> Result<Salle, Echec> {
+        let prets: BTreeMap<_, _> = noms.into_iter().map(|n| (n, vec![])).collect();
+        let (zone, vue) = watch::channel(Arc::new(Zone::fermee(ns, &prets)));
+        let mut salle = Salle {
+            netns: driver.netns(&nouvel_id()),
+            net,
+            ns: ns.clone(),
+            prets: Mutex::new(prets),
+            zone,
+            dns: None,
+            fermee: false,
+        };
+        let (netns, net) = (salle.netns.clone(), salle.net.clone());
+        let ici = tokio::runtime::Handle::current();
+        let dns = sur_le_reseau(move || {
+            link::create_netns(&netns)?;
+            link::in_netns(&netns, move || {
+                link::ensure_bridge(&net)?;
+                // Ouvert ici, il n'entend et ne répond que dans la salle.
+                let ecoute = SocketAddr::from((net.gateway, 53));
+                let personne = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+                let _entre = ici.enter();
+                let reserve = Reserve::aucune();
+                Ok(ici.block_on(DnsServer::bind(ecoute, vue, personne, &reserve)))
+            })
+        });
+        let dns = dns.await?.map_err(rate)?;
+        salle.dns = Some(tokio::spawn(dns.run()));
+        Ok(salle)
+    }
+
+    /// Adresse du énième service.
+    fn adresse(&self, place: usize) -> Result<Ipv4Addr, String> {
+        let [a, b, c, _] = self.net.subnet.octets();
+        let d = u8::try_from(place + 2).ok().filter(|d| *d < 255);
+        d.map(|d| Ipv4Addr::new(a, b, c, d))
+            .ok_or_else(|| "trop de services pour un seul réseau".into())
+    }
+
+    /// Relie l'espace d'une instance au pont. L'autre bout du câble reste dans la salle.
+    async fn relier(&self, id: &str, netns: &Path, addr: Ipv4Addr) -> Result<(), Echec> {
+        let (salle, net) = (self.netns.clone(), self.net.clone());
+        let (id, netns) = (id.to_owned(), netns.to_owned());
+        sur_le_reseau(move || link::in_netns(&salle, move || link::attach(&id, &netns, &net, addr)))
+            .await
+    }
+
+    fn annoncer(&self, service: &Name, addr: Ipv4Addr) {
+        let mut prets = self.prets.lock().unwrap_or_else(PoisonError::into_inner);
+        prets.insert(service.clone(), vec![addr]);
+        let zone = Zone::fermee(&self.ns, &prets);
+        self.zone.send_replace(Arc::new(zone));
+    }
+
+    async fn fermer(mut self) {
+        self.fermee = true;
+        if let Some(dns) = self.dns.take() {
+            dns.abort();
+            let _ = dns.await;
+        }
+        oublier_reseau(&self.netns);
+    }
+}
+
+impl Drop for Salle {
+    fn drop(&mut self) {
+        if let Some(dns) = &self.dns {
+            dns.abort();
+        }
+        if !self.fermee {
+            oublier_reseau(&self.netns);
+        }
+    }
+}
+
+fn oublier_reseau(netns: &Path) {
+    if let Err(e) = link::delete_netns(netns) {
+        ruche_journal::warn!("réseau {} non effacé : {e}", netns.display());
     }
 }
 
@@ -206,6 +477,8 @@ pub struct Base {
     id: String,
     rt: DebugRuntime,
     netns: PathBuf,
+    /// D'où la sonder, et à quelle adresse.
+    sonde: (PathBuf, Ipv4Addr),
     /// La tue si le démon meurt.
     _garde: Option<Garde>,
     fermee: bool,
@@ -224,27 +497,26 @@ async fn fermer(rt: &DebugRuntime, id: &str, netns: &Path) {
     if let Err(e) = rt.close(id).await {
         ruche_journal::warn!("instance {id} non effacée : {e}");
     }
-    if let Err(e) = link::delete_netns(netns) {
-        ruche_journal::warn!("réseau de {id} non effacé : {e}");
-    }
+    oublier_reseau(netns);
+}
+
+/// Pourquoi une instance n'est pas prête.
+enum Attente {
+    /// Elle s'est arrêtée, avec ce code.
+    Arretee(String),
+    /// Sa sonde échoue encore, et dit ceci.
+    PasPrete(String),
 }
 
 impl Base {
     /// Attend que la sonde du service réussisse plusieurs fois de suite.
-    async fn attendre(&self, s: &ServiceSpec) -> Result<(), Echec> {
+    async fn attendre(&self, s: &ServiceSpec, limite: Instant) -> Result<(), Attente> {
         let t = &s.probe_timing;
-        let max = PRETE + super::restaurer::demarrage(s) + t.interval * t.failures;
         let mut demarrage = s.start.as_ref();
-        let debut = Instant::now();
         let mut suite = 0;
         while suite < REUSSITES {
-            if let Some(fin) = self.rt.ended(&self.id) {
-                let code = match fin {
-                    EndReason::Exited(c) => format!("code {c}"),
-                    EndReason::Killed => "tuée".into(),
-                };
-                let e = rate(format!("elle s'est arrêtée au démarrage ({code})"));
-                return Err(e.avec(self.derniers_mots()));
+            if let Some(code) = self.arretee() {
+                return Err(Attente::Arretee(code));
             }
             // Celle de `[demarrage]` d'abord, une fois ; puis l'autre.
             let (sonde, delai) = demarrage.map_or((&s.probe, t.timeout), |d| (&d.probe, d.timeout));
@@ -259,16 +531,41 @@ impl Base {
                     e
                 }
             };
-            if debut.elapsed() > max {
-                let e = rate(format!(
-                    "elle n'est pas prête après {} min ({pourquoi})",
-                    max.as_secs() / 60
-                ));
-                return Err(e.avec(self.derniers_mots()));
+            if Instant::now() > limite {
+                return Err(Attente::PasPrete(pourquoi));
             }
             tokio::time::sleep(RYTHME).await;
         }
         Ok(())
+    }
+
+    fn arretee(&self) -> Option<String> {
+        Some(match self.rt.ended(&self.id)? {
+            EndReason::Exited(c) => format!("code {c}"),
+            EndReason::Killed => "tuée".into(),
+        })
+    }
+
+    /// Une fois tout le projet prêt, sa sonde répond toujours.
+    async fn encore_la(&self, s: &ServiceSpec) -> Result<(), String> {
+        let mut dit = String::new();
+        for _ in 0..DERNIERS {
+            if let Some(code) = self.arretee() {
+                return Err(format!("prêt, puis arrêté ({code})"));
+            }
+            match self.sonder(&s.probe, s.probe_timing.timeout).await {
+                Ok(()) => return Ok(()),
+                Err(e) => dit = e,
+            }
+            tokio::time::sleep(RYTHME).await;
+        }
+        Err(format!("prêt, puis sa sonde échoue ({dit})"))
+    }
+
+    /// La tue, et n'en laisse rien. Ses volumes ne servent plus.
+    async fn finir(mut self) {
+        self.fermee = true;
+        fermer(&self.rt, &self.id, &self.netns).await;
     }
 
     fn derniers_mots(&self) -> String {
@@ -281,9 +578,9 @@ impl Base {
         let commande = match sonde {
             Probe::Exec { cmd } => cmd,
             Probe::Tcp { .. } | Probe::Http { .. } => {
-                let (netns, sonde) = (self.netns.clone(), sonde.clone());
+                let ((netns, addr), sonde) = (self.sonde.clone(), sonde.clone());
                 let essai = tokio::task::spawn_blocking(move || {
-                    std::thread::spawn(move || sonder_dedans(&netns, &sonde, delai))
+                    std::thread::spawn(move || sonder_dedans(&netns, addr, &sonde, delai))
                         .join()
                         .unwrap_or_else(|_| Err("panique".into()))
                 });
@@ -305,14 +602,19 @@ impl Base {
 }
 
 /// À lancer dans un fil à part : il ne ressort pas de ce réseau.
-fn sonder_dedans(netns: &Path, sonde: &Probe, delai: Duration) -> Result<(), String> {
+fn sonder_dedans(
+    netns: &Path,
+    addr: Ipv4Addr,
+    sonde: &Probe,
+    delai: Duration,
+) -> Result<(), String> {
     let f = std::fs::File::open(netns).map_err(|e| e.to_string())?;
     nix::sched::setns(f.as_fd(), CloneFlags::CLONE_NEWNET).map_err(|e| e.to_string())?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let a = |port: u16| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let a = |port: u16| SocketAddr::from((addr, port));
     rt.block_on(async {
         match sonde {
             Probe::Tcp { port } => ruche_reconcile::probe::tcp(a(*port), delai).await,

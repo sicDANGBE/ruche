@@ -343,3 +343,207 @@ async fn trial_leaves_nothing_behind() {
     let (bien, dit) = b.essayer();
     assert!(bien, "{dit}\n{}", log_of(&b.e.data()));
 }
+
+const PORT: u16 = 2525;
+const DORT: &str = "sleep\x00100000\x00";
+
+/// Compte ce qui arrive sur la machine, à toutes ses adresses.
+fn guetteur() -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    let vus = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let l = std::net::TcpListener::bind(("0.0.0.0", PORT)).unwrap();
+    let v = vus.clone();
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            eprintln!("arrivé de {:?}", c.peer_addr());
+            v.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    vus
+}
+
+fn dit(c: &mut Command) -> (bool, String) {
+    let o = c.output().unwrap();
+    let tout = [&o.stdout[..], &o.stderr[..]].concat();
+    (
+        o.status.success(),
+        String::from_utf8_lossy(&tout).into_owned(),
+    )
+}
+
+fn dans(netns: &Path, args: &[&str]) -> (bool, String) {
+    let net = format!("--net={}", netns.display());
+    dit(Command::new("nsenter").arg(net).args(args))
+}
+
+/// Cartes de la machine et ports où elle écoute, sauf les questions en cours du vrai DNS.
+fn dehors() -> (Vec<String>, String) {
+    let cartes = std::fs::read_dir("/sys/class/net").unwrap().flatten();
+    let mut cartes: Vec<_> = cartes
+        .map(|c| c.file_name().into_string().unwrap())
+        .collect();
+    cartes.sort();
+    let ports = dit(Command::new("sh").args([
+        "-c",
+        "ss -ltnuH | awk '$1 == \"tcp\" || $5 !~ /^0.0.0.0:[3-6]....$/ {print $1,$5}' | sort",
+    ]));
+    assert!(ports.0 && ports.1.contains(&PORT.to_string()), "{ports:?}");
+    (cartes, ports.1)
+}
+
+impl Base {
+    /// L'essai du projet, dans son coin ; et le processus de `app`, une fois lancée.
+    fn projet_en_route(&self) -> (Child, String) {
+        let mut c = Command::new(bin());
+        c.arg("--socket")
+            .arg(&self.e.demon.as_ref().unwrap().socket);
+        c.args(["sauvegarde", "essayer", "-n", "maison/site"]);
+        let c = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+        let debut = Instant::now();
+        loop {
+            let cmd = |p: &String| std::fs::read_to_string(format!("/proc/{p}/cmdline"));
+            let pids = pids(&PathBuf::from(format!("{CGROUP}-reprise")));
+            if let Some(p) = pids.iter().find(|p| cmd(p).is_ok_and(|c| c == DORT)) {
+                return (c.unwrap(), p.clone());
+            }
+            let trop = debut.elapsed() > Duration::from_secs(900);
+            assert!(!trop, "{}", log_of(&self.e.data()));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Le réseau commun de l'essai : celui qui n'est à aucune instance.
+    fn salle(&self) -> PathBuf {
+        let r = std::fs::read_dir(self.e.data().join("netns")).unwrap();
+        let a_part = r.flatten().map(|r| r.file_name().into_string().unwrap());
+        let mut communs =
+            a_part.filter(|n| n.starts_with("reprise-") && n.matches('-').count() == 1);
+        let un = communs.next().expect("un réseau commun");
+        assert!(communs.next().is_none());
+        self.e.data().join("netns").join(un)
+    }
+}
+
+/// Une base et une application qui ne démarre pas sans elle, et qui cherche sans cesse à
+/// joindre l'extérieur. Relancées à part : elles se trouvent, et rien ne sort.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt, image : lancé dans la VM (RUCHE_IT=1, RUCHE_POSTGRES)"]
+async fn project_trial_reaches_nobody() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let reg = TestRegistry::start().await;
+    let mut b = Base::new(&reg).await;
+    b.copier();
+
+    let mut c = Command::new(bin());
+    c.arg("--socket").arg(&b.e.demon.as_ref().unwrap().socket);
+    c.args(["secret", "set", "jeton", "-n", "maison/site"]);
+    let mut c = c.stdin(Stdio::piped()).spawn().unwrap();
+    writeln!(c.stdin.take().unwrap(), "vrai-jeton-42").unwrap();
+    assert!(c.wait().unwrap().success());
+    for ns in ["maison", "maison/site"] {
+        b.e.appliquer(&format!("api = \"ruche/v1\"\nkind = \"envol\"\nname = \"courriel\"\nnamespace = \"{ns}\"\n[vers]\ndomaines = [\"courriel.example.com\"]\n"));
+    }
+    // Adresse de la VM vers l'extérieur : l'application la vise, comme un serveur de courriel.
+    let (_, ici) = dit(Command::new("hostname").arg("-I"));
+    let ici = ici.split_whitespace().next().unwrap().to_owned();
+    let vus = guetteur();
+    let script = format!(
+        "psql -h base -U postgres -d app -c 'SELECT 1' || exit 1; (while :; do for a in {ici} 10.0.2.2 10.88.1.1 courriel.example.com; do (: > /dev/tcp/$a/{PORT}) 2>/dev/null; done; sleep 1; done) & exec sleep 100000"
+    );
+    let sonde =
+        "sleep 2; test $(psql -h base -U postgres -d app -Atc 'SELECT count(*) FROM t') = 2000";
+    b.e.appliquer(&format!(
+        "api = \"ruche/v1\"\nkind = \"service\"\nname = \"app\"\nnamespace = \"maison/site\"\ncommand = {}\n[image]\nref = \"{}\"\n[resources]\ncpu = \"500m\"\nmemory = \"128Mi\"\n[probe]\nexec = {}\ninterval = \"5s\"\ntimeout = \"30s\"\nstart_period = \"2m\"\n[env]\nPOSTGRES_PASSWORD = {{ secret = \"jeton\" }}\n",
+        serde_json::json!(["bash", "-c", script]),
+        image_postgres(&reg),
+        serde_json::json!(["bash", "-c", sonde]),
+    ));
+    let pretes = |b: &Base| {
+        let debut = Instant::now();
+        loop {
+            let (_, v) = b.e.ruche(&["status", "--json"]);
+            let v: serde_json::Value = serde_json::from_str(&v).unwrap_or_default();
+            let s = v["services"].as_array().cloned().unwrap_or_default();
+            if s.iter().filter(|s| s["pretes"] == 1).count() == 2 {
+                return;
+            }
+            let trop = debut.elapsed() > Duration::from_secs(600);
+            assert!(!trop, "{v}\n{}", log_of(&b.e.data()));
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    };
+    pretes(&b);
+    // Le guetteur entend bien ce qui vient de la machine.
+    let vers = format!("exec 3<>/dev/tcp/{ici}/{PORT}");
+    assert!(dit(Command::new("bash").args(["-c", &vers])).0);
+    attendre("un appel", || vus.load(SeqCst) == 1);
+    let avant = dehors();
+
+    let (c, pid) = b.projet_en_route();
+    let salle = b.salle();
+    let app = PathBuf::from(format!("/proc/{pid}/ns/net"));
+    // Le vrai secret est là, et seulement là.
+    let env = std::fs::read_to_string(format!("/proc/{pid}/environ")).unwrap();
+    assert!(env.contains("vrai-jeton-42"));
+    // Aucun chemin, ni pour l'application, ni pour le réseau commun.
+    for (ou, voulues) in [(&app, 2), (&salle, 4)] {
+        let (bien, routes) = dans(ou, &["ip", "-o", "route", "show", "table", "all"]);
+        assert!(
+            bien && !routes.contains("default") && !routes.contains("via"),
+            "{routes}"
+        );
+        let (_, cartes) = dans(ou, &["ip", "-o", "link"]);
+        assert_eq!(cartes.lines().count(), voulues, "{cartes}");
+        for a in [&*ici, "10.0.2.2", "1.1.1.1"] {
+            let vers = format!("exec 3<>/dev/tcp/{a}/{PORT}");
+            let (bien, dit) = dans(ou, &["timeout", "5", "bash", "-c", &vers]);
+            assert!(!bien && dit.contains("unreachable"), "{a} : {dit}");
+        }
+        assert_ne!(
+            std::fs::metadata(ou).unwrap().ino(),
+            std::fs::metadata("/proc/self/ns/net").unwrap().ino()
+        );
+    }
+    // Son DNS connaît la base, et ne demande rien dehors, même pour l'`envol` du projet.
+    let demander = "import socket,struct,sys\nq=struct.pack('>6H',7,256,1,0,0,0)+b''.join(bytes([len(p)])+p.encode() for p in sys.argv[2].split('.'))+b'\\0'+struct.pack('>2H',1,1)\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(10);s.sendto(q,(sys.argv[1],53));r=s.recv(999)\nprint(r[3]&15,struct.unpack('>H',r[6:8])[0])";
+    let conf = std::fs::read_to_string(format!("/proc/{pid}/root/etc/resolv.conf")).unwrap();
+    let dns = conf.split_whitespace().nth(1).unwrap();
+    for (nom, voulu) in [
+        ("base.site.maison.ruche.internal", "0 1\n"),
+        ("courriel.example.com", "3 0\n"),
+    ] {
+        let r = dans(&app, &["python3", "-I", "-c", demander, dns, nom]);
+        assert_eq!(r, (true, voulu.to_owned()), "{nom}");
+    }
+    assert_eq!(dehors(), avant, "ni carte, ni port de plus sur la machine");
+
+    let o = c.wait_with_output().unwrap();
+    let texte = String::from_utf8_lossy(&o.stdout);
+    eprintln!("{texte}");
+    assert!(o.status.success(), "{texte}\n{}", log_of(&b.e.data()));
+    assert!(texte.contains("2 service(s) prêts"), "{texte}");
+    assert_eq!(vus.load(SeqCst), 1, "rien n'est sorti");
+    let journal = log_of(&b.e.data());
+    for t in [&*texte, &*journal, &*b.e.ruche(&["sauvegarde"]).1] {
+        assert!(!t.contains("vrai-jeton") && !t.contains("mot-prive"), "{t}");
+    }
+    let (_, tableau) = b.e.ruche(&["sauvegarde"]);
+    eprintln!("{tableau}");
+    assert!(tableau.contains("Projet maison/site relancé à part : ✓"));
+    assert!(
+        b.e.ruche(&["audit", "list"])
+            .1
+            .contains("sauvegarde-essayer-projet")
+    );
+    b.propre();
+
+    // Tué au milieu : au retour, rien ne traîne, et les vrais services repartent.
+    let (mut c, _) = b.projet_en_route();
+    let pid = b.e.demon.as_ref().unwrap().pid().to_string();
+    ok(Command::new("kill").args(["-KILL", &pid]));
+    assert!(!c.wait().unwrap().success());
+    b.e.demon = None;
+    b.e.demarrer();
+    pretes(&b);
+    b.propre();
+    assert_eq!(vus.load(SeqCst), 1, "rien n'est sorti");
+}

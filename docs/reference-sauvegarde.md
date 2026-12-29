@@ -442,12 +442,14 @@ Sur le disque, chaque machine a son dossier, `machine-<numéro>-<numéro de clé
 
 ```console
 $ sudo ruche sauvegarde
-SERVICE           COPIE LOCALE                 COPIE AILLEURS  ESSAI
-ruche/machine     2026-12-28 à 03:00 (coffre)  -               -
-maison/site/base  2026-12-28 à 03:01 (coffre)  -               ✓ hier 11:42, contenu identique
-maison/site/docs  2026-12-28 à 03:02 (coffre)  -               ✓ hier 16:05, 1 Gio sur 42 Gio
-maison/site/web   -                            -               -
+SERVICE           COPIE LOCALE                 COPIE AILLEURS  ESSAI                            REPRISE ESTIMÉE
+ruche/machine     2026-12-28 à 03:00 (coffre)  -               -                                -
+maison/site/base  2026-12-28 à 03:01 (coffre)  -               ✓ hier 11:42, contenu identique  40 s
+maison/site/docs  2026-12-28 à 03:02 (coffre)  -               ✓ hier 16:05, 1 Gio sur 42 Gio   config 5 s, le reste 35 min
+maison/site/web   -                            -               -                                -
   ⚠ aucune sauvegarde : ses données ne sont copiées nulle part
+
+Projet maison/site relancé à part : ✓ hier 18:20, 3 service(s) prêts
 ```
 
 - « Locale » : sur un disque de cette machine. « Ailleurs » : sur celui d'une autre machine, ou dans
@@ -456,6 +458,9 @@ maison/site/web   -                            -               -
   dernière bonne, et la suite dit pourquoi. « Nouvel essai » : Ruche recommencera seul à cette heure.
 - « Essai » : la dernière fois que la copie d'une base a été [rechargée à part](#lessai-de-chaque-semaine), ou
   qu'une part des fichiers a été relue et comparée. `✓` seulement si c'est bon, et depuis moins de 8 jours.
+- « Reprise estimée » : le temps que prendrait `ruche restaurer`, d'après ce qui a été mesuré ici
+  ([comment](#la-reprise-estimée)). « Inconnue » tant que rien n'a été mesuré.
+- « Projet … relancé à part » : le dernier [essai d'un projet entier](#essayer-un-projet-entier).
 - **`⚠ aucune sauvegarde`** : ce service a des données, et rien ne les copie. `ruche apply`
   (`W0245`) et `ruche status` le disent aussi. Déclarez un disque avec `defaut = true`, ou
   `[sauvegarde]` dans le service ; si ces données ne comptent pas, `ephemere = true` sur le volume.
@@ -787,6 +792,59 @@ export qui change à chaque fois sans que rien n'ait bougé.
 
 Un `export` qui oublie toujours les mêmes données donne deux fois la même chose : l'essai le dit identique.
 Relisez votre commande, il ne peut pas la juger.
+
+### Essayer un projet entier
+
+```sh
+sudo ruche sauvegarde essayer -n maison/site
+```
+
+Sans nom de service, c'est tout le projet : un mot avant `-n` est toujours un service, même s'il porte le
+nom du projet. Ruche rend la dernière copie de chaque service dans des volumes neufs, puis lance tous les
+services ensemble, à part. Ils se joignent par leurs noms, comme en vrai, et chacun doit devenir prêt
+d'après sa propre sonde. Celui qui s'arrête parce que la base n'est pas encore là est relancé. À la fin, tout
+est effacé.
+
+```console
+✓ base : copie du 2026-12-28 à 03:01 (« coffre »), prêt en 21 s
+✓ web : prêt en 34 s
+✓ maison/site : 2 service(s) prêts, en 62 s ; tout est effacé
+```
+
+- **Rien ne sort.** Le projet à l'essai a son propre réseau, que rien ne relie à celui de la machine : ni
+  courriel, ni paiement, ni appel, même vers un domaine d'un `envol`. Aucun port n'est ouvert.
+- **Les secrets sont les vrais**, sinon les services ne démarreraient pas. Ils ne sont donnés qu'à ces
+  instances. Ce qu'elles écrivent n'est ni montré ni gardé : en cas d'échec, vous avez le code et ce que
+  dit la sonde.
+- **Vos services et leurs volumes ne sont pas touchés**, et continuent de tourner.
+- **La place et la mémoire sont comptées avant** : ses données une seconde fois, et toutes les limites
+  `memory` du projet, en laissant 10 % de la mémoire libre. Sinon il est refusé, sans rien commencer.
+- Une copie, une restauration, une mise à jour ou un arrêt de Ruche l'arrête. Si Ruche est tué, le
+  démarrage suivant efface ce qui reste.
+- `⚠` : tout est prêt, mais une restauration perdrait quelque chose ; la ligne dit quoi.
+
+Ruche ne le lance jamais seul. Ce qu'il ne montre pas :
+
+- Un service à qui il faut Internet, ou un service d'un autre projet, pour démarrer échoue ici, et ce n'est
+  pas la faute de la copie.
+- Les tâches, les conteneurs ajoutés et les services arrêtés ne sont pas lancés ; un service à plusieurs
+  copies n'en a qu'une.
+- Un volume sans copie démarre vide : c'est dit.
+- Entre eux, les services à l'essai se joignent sur tous leurs ports, déclarés ou non.
+- Un projet dont une partie tourne sur une autre machine ne s'essaie pas (`R1724`).
+
+### La reprise estimée
+
+Ruche ne devine rien : il retient la durée de la dernière vraie mesure, par disque.
+
+- **Une base** : toute la recharge à part, celle d'un essai ou d'une restauration.
+- **Des fichiers** : la dernière restauration ; à défaut, la vitesse de lecture du dernier essai.
+- **Avec `demarrer_apres`**, deux temps : avant que le service reparte, puis pour le reste.
+- **« Inconnue »** : jamais mesuré, ou la mesure est trop petite pour la taille d'aujourd'hui.
+
+Le premier disque de `vers` compte. Le temps de donner votre accord et celui que met le service à
+démarrer n'y sont pas. Juste après une copie, un essai peut lire plus vite que le disque : l'estimation est
+alors trop courte.
 
 ## Remonter un serveur entier
 

@@ -448,8 +448,8 @@ pub enum Nouvelle {
     Introuvable,
     /// Le dépôt est soigné.
     Soin(Box<ruche_coffre::Soin>),
-    /// Ce que donne [`Ordre::Prelever`].
-    Preleve(Box<ruche_coffre::Preleve>),
+    /// Ce que donne [`Ordre::Prelever`], et le temps passé à lire.
+    Preleve(Box<ruche_coffre::Preleve>, Duration),
     /// Contenu de `ruche.cle`, vide s'il est absent ou trop long.
     Cle(Vec<u8>),
     /// Une copie de la liste.

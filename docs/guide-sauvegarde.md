@@ -211,6 +211,19 @@ sudo ruche sauvegarde essayer base -n maison/site
 
 [Comment, et que faire si c'est différent](reference-sauvegarde.md#lessai-de-chaque-semaine).
 
+**Et l'application avec ?** Sans nom de service, tout le projet est relancé à part avec ses copies, et
+chaque service doit devenir prêt :
+
+```sh
+sudo ruche sauvegarde essayer -n maison/site
+```
+
+Ses services reçoivent leurs vrais secrets, mais rien ne sort de l'essai : ni courriel, ni paiement. Les vrais
+continuent. [Ce qu'il faut, et ses limites](reference-sauvegarde.md#essayer-un-projet-entier).
+
+`ruche sauvegarde` donne aussi le temps qu'une restauration prendrait, [une fois
+mesuré](reference-sauvegarde.md#la-reprise-estimée).
+
 ## 4. Restaurer un service
 
 ```sh
@@ -377,7 +390,7 @@ n'abîme pas celles d'avant.
 ## 7. Limites
 
 **L'essai de chaque semaine ne lance pas vos applications** : il recharge les bases, et relit une part des
-fichiers.
+fichiers. `ruche sauvegarde essayer -n <projet>` les lance, à la demande.
 
 **Un pirate devenu root efface aussi le disque branché** : gardez-en un débranché, ou copiez aussi
 [sur une autre machine](reference-sauvegarde.md#sur-le-disque-dune-autre-machine).

@@ -1280,6 +1280,21 @@ impl Sauvegardes for Coffre {
         })
     }
 
+    fn mettre_un_projet_a_l_essai(
+        self: Arc<Self>,
+        projet: NamespacePath,
+    ) -> BoxFuture<'static, Result<Value, Value>> {
+        Box::pin(async move {
+            let maintenant = i64::try_from(secondes(SystemTime::now())).unwrap_or(i64::MAX);
+            let r = self.essayer_projet(&projet, maintenant).await;
+            r.map_err(|e| refusee(&e))
+        })
+    }
+
+    fn projets(&self) -> Vec<Value> {
+        self.projets_essayes()
+    }
+
     fn alertes(&self) -> BTreeMap<String, Vec<String>> {
         Coffre::alertes(self)
     }

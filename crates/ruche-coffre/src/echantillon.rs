@@ -30,6 +30,8 @@ pub struct Preleve {
     pub octets: u64,
     /// Fichiers de la copie, et leur taille.
     pub sur: (u64, u64),
+    /// Taille de ceux des dossiers demandés.
+    pub dedans: u64,
     /// Ce qui ne correspond pas à ce que la copie annonce.
     pub differents: Vec<NonCopie>,
     /// Paquets à regarder de près.
@@ -48,12 +50,14 @@ struct Tire {
 impl Depot {
     /// Récupère des fichiers de la copie `id` tirés au sort par `graine`, et les compare à
     /// ses arbres : empreintes et tailles. `max` octets ou 3 % de la copie au plus ; si rien
-    /// n'est aussi petit, un seul morceau. D'un gros fichier, une part suffit.
+    /// n'est aussi petit, un seul morceau. D'un gros fichier, une part suffit. Mesure en
+    /// passant ces `dossiers`, `volume/chemin`.
     pub fn prelever(
         &self,
         id: &str,
         graine: u64,
         max: u64,
+        dossiers: &[String],
         suivi: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
     ) -> Result<Preleve, CoffreError> {
         let mut lecteur = Lecteur::new(self)?;
@@ -92,6 +96,9 @@ impl Depot {
                 }
                 p.sur.0 += 1;
                 p.sur.1 += noeud.size;
+                if dossiers.iter().any(|d| dans(&ici, d)) {
+                    p.dedans += noeud.size;
+                }
                 let tirage = tirer(graine, &ici);
                 let trop = |t: &BTreeMap<_, _>, total| t.len() >= TIRES || total >= max;
                 let perd = tires.last_key_value().is_some_and(|(k, _)| k.0 <= tirage);
@@ -187,6 +194,13 @@ impl Preleve {
         self.dire(chemin, e.to_string());
         Ok(())
     }
+}
+
+/// Vrai si `/volume/chemin` est `dossier`, ou dedans.
+fn dans(chemin: &[u8], dossier: &str) -> bool {
+    let reste = chemin.strip_prefix(b"/").unwrap_or(chemin);
+    let reste = reste.strip_prefix(dossier.trim_matches('/').as_bytes());
+    reste.is_some_and(|r| r.is_empty() || r[0] == b'/')
 }
 
 fn tirer(graine: u64, chemin: &[u8]) -> u64 {

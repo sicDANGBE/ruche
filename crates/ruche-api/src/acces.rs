@@ -404,7 +404,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
             | ["images", "harden"]
             | ["debug", .., "signal" | "session" | "capture" | "revocation"]
             | ["sauvegarde", "lancer"]
-            | ["sauvegarde", "accepter" | "essayer", ..]
+            | ["sauvegarde", "accepter" | "essayer" | "essayer-projet", ..]
             | ["disques", _, "mesurer"]
             | ["depots", _, "pause" | "reprendre"]
             | ["alerte", "essai"],

@@ -96,11 +96,20 @@ pub(super) fn servir(
             }
             Ordre::Prelever(a) => {
                 let mut pas = super::relecture::Pas::new(a.debit);
-                let r = depot.prelever(&a.copie, a.graine, a.max, &mut |fait, total| {
+                // Le temps de lire : sans celui de choisir, ni celui passé à ralentir.
+                let mut lu = Duration::ZERO;
+                let mut debut = Instant::now();
+                let r = depot.prelever(&a.copie, a.graine, a.max, &a.dossiers, &mut |fait, n| {
+                    match fait {
+                        0 => lu = Duration::ZERO,
+                        _ => lu += debut.elapsed(),
+                    }
                     pas.attendre(fait);
-                    avance.passe(fait, total)
+                    debut = Instant::now();
+                    avance.passe(fait, n)
                 });
-                Nouvelle::Preleve(Box::new(r.map_err(|e| echec(&e))?))
+                lu += debut.elapsed();
+                Nouvelle::Preleve(Box::new(r.map_err(|e| echec(&e))?), lu)
             }
             Ordre::Lister(service) => lister(&depot, &service, voix)?,
             Ordre::Verifier(id) => {

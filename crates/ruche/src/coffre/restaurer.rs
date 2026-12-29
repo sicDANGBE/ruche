@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 
+use super::estimation::Mesuree;
 use super::etat::{Compte, Essai, Suivi, interrompue, secondes};
 use super::horaire::Prevue;
 use super::hote::Atelier;
@@ -412,6 +413,16 @@ impl Prete {
             "il repart sans attendre le reste, {} en {fichiers} fichier(s), qui arrive pendant qu'il tourne : `ruche status` dit où il en est",
             human(octets),
         ))
+    }
+
+    /// Dossier des volumes neufs, tant que `self` existe.
+    pub(super) fn dossier(&self) -> &std::path::Path {
+        &self.neufs.dossier
+    }
+
+    /// Disque de la copie.
+    pub(super) fn disque(&self) -> &Name {
+        &self.choisie.depuis.disque.name
     }
 
     /// Date de la copie.
@@ -848,7 +859,7 @@ impl Coffre {
     /// Dépôts où chercher : ceux des disques dans l'ordre de [`Coffre::ou_chercher`], un
     /// disque en retard après les autres ; puis les anciens, leurs copies sont plus
     /// vieilles. Avec eux, les disques qui n'ont pas pu être regardés.
-    async fn candidats(
+    pub(super) async fn candidats(
         &self,
         s: &ServiceSpec,
         r: &Restauration,
@@ -1550,8 +1561,19 @@ impl Coffre {
             }
             false => {
                 let vers = (&neufs, &volumes[..], &tot[..]);
-                self.rendre(s, &choisie, vers, reserve.as_ref(), poste, coupure)
-                    .await?
+                let r = self
+                    .rendre(s, &choisie, vers, reserve.as_ref(), poste, coupure)
+                    .await?;
+                if !abimee(&r) {
+                    self.essais.mesurer(&service, |m| {
+                        let disque = choisie.depuis.disque.name.as_str();
+                        m.noter(disque, Mesuree::new(r.octets, debut.elapsed(), true));
+                        if !r.restes.is_empty() {
+                            m.noter_premiers(&tot, r.octets);
+                        }
+                    });
+                }
+                r
             }
         };
         drop(reserve);
@@ -1721,6 +1743,9 @@ impl Coffre {
         poste: &Poste,
         coupure: &mut Coupure,
     ) -> Result<Rechargee, Echec> {
+        let debut = Instant::now();
+        // L'export de plus d'un essai n'est pas du temps de restauration.
+        let mut en_plus = Duration::ZERO;
         let load = s.load.as_deref().unwrap_or_default();
         // Tous, même éphémères : l'instance à part les attend.
         let noms = s.volumes.keys().map(ToString::to_string).collect();
@@ -1807,12 +1832,14 @@ impl Coffre {
                         Recontrole::Fait { apres, change }
                     }
                     Ok(apres) => {
+                        let encore = Instant::now();
                         let change = chercher
                             && match coupure.sous(exporter(&*banc, export)).await {
                                 Ok(encore) => !encore.pareille(&apres),
                                 Err(e) if coupee(&e) => return Err(e),
                                 Err(_) => false,
                             };
+                        en_plus = encore.elapsed();
                         Recontrole::Fait { apres, change }
                     }
                     Err(e) if coupee(&e) => return Err(e),
@@ -1822,6 +1849,11 @@ impl Coffre {
         };
         poste.avis("arrêt de la base à part").await;
         coupure.sous(banc.arreter()).await?;
+        self.essais.mesurer(&nom(&cle_objet(s)), |m| {
+            let duree = debut.elapsed().saturating_sub(en_plus);
+            let disque = c.depuis.disque.name.as_str();
+            m.noter(disque, Mesuree::new(c.copie.octets, duree, true));
+        });
         Ok(Rechargee {
             sans_verrou,
             avant,
@@ -2382,6 +2414,15 @@ impl Coffre {
             l["restaurable"] = json!(self.annulable(&nom));
             if let Some(sujet) = sujets.get(&nom) {
                 l["essai"] = self.essais.montrer(&nom, sujet, &fichiers, maintenant);
+                // Le premier disque de `vers` est celui qu'une restauration lit d'abord.
+                let premier = sujet.disques[0].as_str();
+                let octets = copies
+                    .get(premier)
+                    .and_then(derniere)
+                    .map_or(0, |c| c.octets);
+                let tot = s.sauvegarde.as_ref().filter(|_| !sujet.base);
+                let tot = tot.map_or(&[][..], |r| &r.demarrer_apres);
+                l["reprise"] = self.essais.estimer(&nom, premier, octets, tot);
             }
             [l["reste"], l["manques"]] = self.reste_json(&nom);
             lignes.push(l);

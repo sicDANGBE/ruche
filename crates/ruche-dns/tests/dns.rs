@@ -188,6 +188,32 @@ async fn nxdomain_for_external_without_envol() {
     );
 }
 
+/// Un projet à l'essai ne pose aucune question dehors, même pour un domaine de son `envol`.
+#[tokio::test]
+async fn closed_zone_forwards_nothing() {
+    let up = upstream().await;
+    let ici = Ipv4Addr::new(10, 88, 1, 9);
+    let services = [
+        ("app".parse().unwrap(), vec![ici]),
+        ("pg".parse().unwrap(), vec![]),
+    ];
+    let zone = Zone::fermee(&ns("equipe/web"), &services.into_iter().collect());
+    assert_eq!(zone.search_domain(), "web.equipe.ruche.internal");
+    let (srv, _tx) = serve(zone, &up).await;
+    let r = ask(srv, "app.web.equipe.ruche.internal.").await;
+    assert_eq!(a_records(&r), vec![ici]);
+    let r = ask(srv, "pg.web.equipe.ruche.internal.").await;
+    assert_eq!(
+        (r.metadata.response_code, a_records(&r).len()),
+        (ResponseCode::NoError, 0),
+        "connu, pas encore prêt"
+    );
+    for dehors in ["api.example.com.", "x.cdn.example.net."] {
+        let r = ask(srv, dehors).await;
+        assert_eq!(r.metadata.response_code, ResponseCode::NXDomain, "{dehors}");
+    }
+}
+
 #[tokio::test]
 async fn external_resolved_when_listed_in_envol() {
     let up = upstream().await;

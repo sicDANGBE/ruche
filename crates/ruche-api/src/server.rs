@@ -627,6 +627,12 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             };
             crate::sauvegarde::essayer(ctx, id, ns, name, req).await
         }
+        (Method::POST, ["sauvegarde", "essayer-projet", ns @ ..]) if !ns.is_empty() => {
+            let Ok(ns) = ns.join("/").parse() else {
+                return error(StatusCode::BAD_REQUEST, "namespace invalide", None);
+            };
+            crate::sauvegarde::essayer_projet(ctx, id, ns).await
+        }
         (Method::GET, ["sauvegarde"]) => crate::restaurer::table(ctx, id),
         (Method::GET, ["sauvegarde", "copies", ns @ .., name]) if !ns.is_empty() => {
             let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
@@ -775,7 +781,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/quota[/<namespace>], /v1/mesures, /v1/alerte[/essai], /v1/apply, /v1/ensemble, /v1/depots[/<nom>/accepter|pause|reprendre], /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/lancer/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/sauvegarde/accepter/…, /v1/sauvegarde/essayer/…, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
+                "chemins : /v1/status, /v1/sante, /v1/quota[/<namespace>], /v1/mesures, /v1/alerte[/essai], /v1/apply, /v1/ensemble, /v1/depots[/<nom>/accepter|pause|reprendre], /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/lancer/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/sauvegarde/accepter/…, /v1/sauvegarde/essayer/…, /v1/sauvegarde/essayer-projet/…, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
             ),
         ),
     }

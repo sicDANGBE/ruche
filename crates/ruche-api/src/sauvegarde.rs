@@ -222,6 +222,16 @@ pub trait Sauvegardes: Send + Sync {
         service: ObjectKey,
         depuis: Option<Name>,
     ) -> BoxFuture<'static, Result<Value, Value>>;
+    /// Relance à part tout un projet, avec ses dernières copies, sans réseau vers l'extérieur.
+    /// Rend `resultat` (`pret`, `echec` ou `reporte`), `mauvais`, `raison` et `services`. Rien
+    /// de ce que les services écrivent n'y est. L'erreur, rien à essayer : `code`, `erreur` et
+    /// `aide`.
+    fn mettre_un_projet_a_l_essai(
+        self: Arc<Self>,
+        projet: NamespacePath,
+    ) -> BoxFuture<'static, Result<Value, Value>>;
+    /// Le dernier essai de chaque projet.
+    fn projets(&self) -> Vec<Value>;
     /// Ce que `ruche status` doit dire des volumes d'un service, par `projet/service`.
     fn alertes(&self) -> BTreeMap<String, Vec<String>>;
     /// Vrai si un disque de sauvegarde dit que ce serveur a été remonté ailleurs.
@@ -517,6 +527,16 @@ impl Sauvegardes for SansSauvegardes {
     ) -> BoxFuture<'static, Result<Value, Value>> {
         let e = json!({ "code": "R1724", "erreur": "pas de copies sur ce serveur" });
         Box::pin(async { Err(e) })
+    }
+    fn mettre_un_projet_a_l_essai(
+        self: Arc<Self>,
+        _: NamespacePath,
+    ) -> BoxFuture<'static, Result<Value, Value>> {
+        let e = json!({ "code": "R1724", "erreur": "pas de copies sur ce serveur" });
+        Box::pin(async { Err(e) })
+    }
+    fn projets(&self) -> Vec<Value> {
+        vec![]
     }
     fn alertes(&self) -> BTreeMap<String, Vec<String>> {
         BTreeMap::new()
@@ -821,6 +841,29 @@ pub(crate) async fn essayer(
         return unavailable(&e);
     }
     let essai = ctx.sauvegardes.clone().mettre_a_l_essai(k, depuis);
+    match tokio::spawn(essai).await {
+        Ok(Ok(v)) => json_body(StatusCode::OK, v),
+        Ok(Err(e)) => json_body(StatusCode::CONFLICT, e),
+        Err(e) => echec(format!("essai interrompu : {e}")),
+    }
+}
+
+/// `POST /v1/sauvegarde/essayer-projet/<namespace>` : relance à part tout un projet, avec ses
+/// copies. Un client qui coupe n'arrête pas l'essai.
+pub(crate) async fn essayer_projet(
+    ctx: &ApiContext,
+    id: &Identity,
+    projet: NamespacePath,
+) -> Response<Body> {
+    const ACTION: &str = "sauvegarde-essayer-projet";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let cible = format!("projet/{projet}");
+    if let Err(e) = commit(ctx, id, ACTION, &cible, Outcome::Ok, None).await {
+        return unavailable(&e);
+    }
+    let essai = ctx.sauvegardes.clone().mettre_un_projet_a_l_essai(projet);
     match tokio::spawn(essai).await {
         Ok(Ok(v)) => json_body(StatusCode::OK, v),
         Ok(Err(e)) => json_body(StatusCode::CONFLICT, e),
