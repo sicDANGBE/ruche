@@ -267,10 +267,10 @@ Dès qu'un disque de sauvegarde est déclaré. `ruche sauvegarde`, `ruche status
 - `W1689` : la copie d'un service n'a pas été essayée depuis deux semaines. Le détail dit pourquoi : mémoire ou
   disque trop pleins, copies trop fréquentes, Ruche verrouillé.
 - `W1690` : un disque a [abîmé des copies](reference-sauvegarde.md#un-disque-qui-abîme-ses-copies), et aucun
-  autre disque n'a pu les réparer. Le détail nomme les services et les copies touchés. Sur la machine qui
+  autre disque n'a pu les réparer, ou pas encore. Le détail nomme les services et les copies touchés. Sur la machine qui
   prête son disque, il dit seulement combien de fichiers, et de quelle machine.
 - `W1691` : un dépôt n'est plus relu depuis 30 jours, souvent parce que son disque n'est jamais branché assez
-  longtemps. Une copie abîmée ne se verrait pas.
+  longtemps, ou qu'il ne rend plus rien. Le détail dit la dernière cause. Une copie abîmée ne se verrait pas.
 
 ## Réseau
 

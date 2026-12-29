@@ -297,8 +297,10 @@ point 4.
   dans l'heure quand le disque n'est plus déclaré. Effacer ce dossier est sans danger.
 - **Coût de la vérification** : tout relire serait facturé. Chaque nuit, Ruche contrôle donc par la liste
   que chaque fichier est là, avec sa taille, et n'en relit que 64 Mio tirés au sort : 2 Go par mois et par
-  machine au plus, et 64 Mio de plus par service et par semaine. Une vingtaine de requêtes par nuit pour un
-  petit dépôt, plus une par copie gardée. Un fichier abîmé à taille égale peut donc rester longtemps
+  machine au plus, et 64 Mio de plus par service et par semaine, listes de dossiers comprises. S'y ajoute la
+  liste de tout le dépôt, relue chaque nuit : 3 Mo environ pour 60 000 petits fichiers. Une vingtaine de
+  requêtes par nuit pour un petit dépôt, plus une par copie gardée, et jusqu'à 2 000 par essai de la semaine.
+  Après un échec, Ruche attend la nuit suivante, et un tirage n'est payé qu'une fois par jour. Un fichier abîmé à taille égale peut donc rester longtemps
   inconnu : gardez une copie ailleurs. Voir [La vérification des copies](#la-vérification-des-copies).
 - **Ce cache ne cache pas une panne** : la taille de chaque fichier est comparée à chaque copie, et trois fichiers,
   les plus anciennement relus, sont redemandés au stockage. Vérifier, restaurer et ranger ne s'en servent
@@ -586,12 +588,20 @@ ou plus tard si la machine était éteinte. Rien à régler, et rien ne tourne s
 | dans un S3 | présence et taille de tout, et 64 Mio relus au hasard ([coût](#dans-un-stockage-s3)) |
 
 - **Chaque semaine**, au moment de [son essai](#lessai-de-chaque-semaine), pour chaque service et chaque disque, des fichiers tirés au sort sont récupérés de la
-  dernière copie et comparés à ce qu'elle annonce : 3 % de la copie au plus, et jamais plus de 1 Gio
-  (256 Mio depuis une autre machine, 64 Mio depuis un S3). Vos fichiers d'aujourd'hui ne servent pas : ils ont
+  dernière copie et comparés à ce qu'elle annonce : 3 % de la copie au plus, 2 000 fichiers au plus, et jamais
+  plus de 1 Gio lu (256 Mio depuis une autre machine, 64 Mio depuis un S3). Vos fichiers d'aujourd'hui ne servent pas : ils ont
   le droit d'avoir changé. Un export de base n'est pas concerné.
+- **Un gros fichier peut n'être jamais tiré au sort** : sous 270 Mio de copie environ, un seul de ses blocs peut
+  dépasser les 3 %. Un petit fichier est alors pris à sa place. La relecture de nuit couvre ce gros fichier, sauf dans
+  un S3, où seul le tirage de 64 Mio peut le voir abîmé.
+- **Un bloc qui a disparu** ne se voit pas en relisant ceux qui restent : une fois par semaine, Ruche compare aussi
+  la liste de ses blocs à ce qui est sur le disque.
+- **Une erreur de lecture** est relue avant d'être dite. Un fichier que le disque refuse n'arrête pas les
+  autres ; si plus rien ne se lit, Ruche ne dit pas les copies abîmées, il réessaie la nuit suivante.
 - **Vos services d'abord** : 32 Mio par seconde au plus, et jamais plus de la moitié du temps du disque. Une
   copie, un ménage, une restauration ou un essai l'arrêtent en une seconde environ ; elle reprend où elle en était, même après un
   redémarrage. À ce débit, 80 To tiennent en 30 jours.
+- Une machine qui se sert de ses copies chez vous n'en suspend que la relecture, une heure par jour au plus.
 - **Les anciens dépôts**, d'avant `cle --renouveler`, sont relus aussi, mais jamais réparés.
 - Verrouillé, Ruche relit quand même. Comparer des fichiers et réparer attendent `ruche unlock`.
 
@@ -601,6 +611,9 @@ Ruche répare seul, la nuit suivante, si le service est copié sur deux disques.
 manque, et ne l'accepte que si c'est exactement le même contenu. Il écrit le bon bloc, le relit, et
 seulement ensuite le ménage passe l'ancien à la [corbeille](#la-corbeille). Rien n'est effacé avant, et une
 coupure ne fait rien perdre.
+
+Une nuit répare 4 Gio au plus sur un disque de la machine, 256 Mio ailleurs. S'il en reste, `W1690` le dit et
+la nuit suivante continue, chaque bloc à son tour.
 
 Ce qui ne se répare pas est dit (`W1690`), avec les services et les copies touchés :
 
@@ -612,6 +625,8 @@ Ce qui ne se répare pas est dit (`W1690`), avec les services et les copies touc
 - Un **dossier** abîmé, c'est-à-dire la liste de ses fichiers, ne se reprend de l'autre disque que si sa
   liste y est identique. Avec un fichier de plus de 512 Kio dedans, elle ne l'est pas : c'est la prochaine copie
   qui la récrit. L'autre disque, lui, restaure toujours tout.
+- **Le fichier d'une copie** (`snapshots/…`) ne se reprend pas d'un autre disque : `W1690` dit combien de copies
+  ne s'ouvrent plus. Les autres copies restent bonnes.
 - **Un index ou une clé** : `restic repair index` refait un index. Une clé perdue ne se refait pas.
 - La machine qui prête son disque dit seulement combien de fichiers sont abîmés, et de quelle machine.
 - `W1691` : un dépôt n'est plus relu depuis 30 jours. Laissez le disque branché quelques heures de suite.

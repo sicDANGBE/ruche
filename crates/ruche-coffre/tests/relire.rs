@@ -10,7 +10,7 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -19,6 +19,7 @@ use ruche_coffre::{
     Bilan, Bornes, Calendrier, CoffreError, Depot, Dossier, Empreinte, Manque, NUITS, Regle, Relu,
     Soin, Sorte, Support, lire_relus, noter_relus, paquets, relire,
 };
+use rustix::io::Errno;
 use volume::{choix, copier, hasard, volume};
 
 const VITE: u64 = u64::MAX;
@@ -37,6 +38,7 @@ fn nuit(support: &dyn Support, relu: &mut Relu, jour: i64) {
 /// Un vrai dossier, qui note ce qui est relu, et tombe en panne sur demande.
 struct Faux {
     vrai: Dossier,
+    racine: PathBuf,
     relus: Mutex<Vec<String>>,
     /// Écriture, renommage ou effacement qui échoue, et tous les suivants avec lui.
     coupe: usize,
@@ -46,6 +48,12 @@ struct Faux {
     mort: AtomicBool,
     /// Plus rien ne se lit.
     secteurs: AtomicBool,
+    /// Fichiers que le disque refuse, avec quelle erreur, et encore combien de fois.
+    refus: Mutex<BTreeMap<String, (Errno, usize)>>,
+    /// Lectures dans `data/`, et leurs octets.
+    lectures: (AtomicU64, AtomicU64),
+    /// Il écrit de travers, sans le dire.
+    ment: AtomicBool,
 }
 
 impl Faux {
@@ -56,13 +64,47 @@ impl Faux {
     fn coupe(d: &Path, coupe: usize, apres: bool) -> Self {
         Faux {
             vrai: Dossier::ouvrir(d).unwrap(),
+            racine: d.to_owned(),
             relus: Mutex::default(),
             coupe,
             apres,
             faits: AtomicUsize::new(0),
             mort: AtomicBool::new(false),
             secteurs: AtomicBool::new(false),
+            refus: Mutex::default(),
+            lectures: Default::default(),
+            ment: AtomicBool::new(false),
         }
+    }
+
+    fn refuser(&self, f: &Path, e: Errno, fois: usize) {
+        let nom = f.strip_prefix(&self.racine).unwrap();
+        let nom = nom.to_str().unwrap().to_owned();
+        self.refus.lock().unwrap().insert(nom, (e, fois));
+    }
+
+    /// Ce que le disque répond avant de lire.
+    fn avant(&self, nom: &str, octets: usize) -> io::Result<()> {
+        if nom.starts_with("data/") {
+            self.lectures.0.fetch_add(1, Ordering::SeqCst);
+            self.lectures.1.fetch_add(octets as u64, Ordering::SeqCst);
+        }
+        if self.secteurs.load(Ordering::SeqCst) {
+            return Err(Errno::IO.into());
+        }
+        match self.refus.lock().unwrap().get_mut(nom) {
+            Some((e, n)) if *n > 0 => {
+                *n -= 1;
+                Err((*e).into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Lectures et octets depuis la dernière fois.
+    fn lus(&self) -> (u64, u64) {
+        let pris = |n: &AtomicU64| n.swap(0, Ordering::SeqCst);
+        (pris(&self.lectures.0), pris(&self.lectures.1))
     }
 
     fn relus(&self) -> Vec<String> {
@@ -87,21 +129,24 @@ impl Faux {
 
 impl Support for Faux {
     fn ecrire(&self, nom: &str, octets: &[u8]) -> io::Result<()> {
-        self.changer(|| self.vrai.ecrire(nom, octets))
+        let mut octets = octets.to_vec();
+        if self.ment.load(Ordering::SeqCst) && nom.starts_with("data/") {
+            octets[10] ^= 1;
+        }
+        self.changer(|| self.vrai.ecrire(nom, &octets))
     }
     fn ecrire_neuf(&self, nom: &str, octets: &[u8]) -> io::Result<()> {
         self.changer(|| self.vrai.ecrire_neuf(nom, octets))
     }
     fn lire(&self, nom: &str, debut: u64, taille: usize) -> io::Result<Vec<u8>> {
+        self.avant(nom, taille)?;
         self.vrai.lire(nom, debut, taille)
     }
     fn lire_tout(&self, nom: &str, max: usize) -> io::Result<Vec<u8>> {
         self.vrai.lire_tout(nom, max)
     }
     fn derouler(&self, nom: &str, vu: &mut dyn FnMut(&[u8]) -> ControlFlow<()>) -> io::Result<()> {
-        if self.secteurs.load(Ordering::SeqCst) {
-            return Err(rustix::io::Errno::IO.into());
-        }
+        self.avant(nom, 0)?;
         self.relus.lock().unwrap().push(nom.to_owned());
         self.vrai.derouler(nom, vu)
     }
@@ -321,7 +366,7 @@ fn soigner(
         Some(c) => c.trouver(m),
         None => Ok(None),
     };
-    depot.soigner(suspects, GIO, &mut chercher, &mut encore)
+    depot.soigner(suspects, (GIO, None), &mut chercher, &mut encore)
 }
 
 /// Le même volume sur deux disques, chacun avec sa clé et sa découpe.
@@ -495,7 +540,7 @@ fn a_lying_source_changes_nothing() {
     let mut depot = d.essai.ouvrir().unwrap();
     let mut chercher = |m: &Manque| Ok(Some(hasard(m.taille as usize, 9)));
     let soin = depot
-        .soigner(&suspects, GIO, &mut chercher, &mut encore)
+        .soigner(&suspects, (GIO, None), &mut chercher, &mut encore)
         .unwrap();
     assert_eq!((soin.repris, soin.restent.len()), (0, 1));
     let apres: BTreeSet<_> = d.essai.fichiers("data").into_iter().collect();
@@ -509,7 +554,7 @@ fn a_lying_source_changes_nothing() {
     let noms = autre.fichiers("data").into_iter();
     let tous = noms.map(|f| Empreinte::lire(f.file_name().unwrap().to_str().unwrap()).unwrap());
     let soin = depot
-        .soigner(&tous.collect(), GIO, &mut |_| panic!(), &mut encore)
+        .soigner(&tous.collect(), (GIO, None), &mut |_| panic!(), &mut encore)
         .unwrap();
     assert_eq!(soin, Soin::default());
     assert!(!autre.depot().join("corbeille").exists());
@@ -656,7 +701,7 @@ fn sampled_files_match() {
     // Tout change après la copie : ce n'est pas une erreur.
     fs::remove_dir_all(&v).unwrap();
     let max = copie.octets * 3 / 100;
-    let tirer = |graine, max| depot.prelever(&id, graine, max, &[], &mut |_, _| encore());
+    let tirer = |graine, max| depot.prelever(&id, graine, max, &[], &mut |_, _, _| encore());
     let (mut differents, mut nombreux) = (BTreeSet::new(), 0);
     for semaine in 0..5 {
         let p = tirer(semaine, GIO).unwrap();
@@ -707,7 +752,7 @@ fn tiny_copy_still_gets_one_file_read() {
     let copie = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
     let id = copie.id.to_string();
     let p = depot
-        .prelever(&id, 1, GIO, &[], &mut |_, _| encore())
+        .prelever(&id, 1, GIO, &[], &mut |_, _, _| encore())
         .unwrap();
     assert_eq!((p.fichiers, p.octets, p.sur), (1, 7, (2, 14)));
     let vide = Essai::new();
@@ -715,7 +760,7 @@ fn tiny_copy_still_gets_one_file_read() {
     fs::write(v.join("vide"), "").unwrap();
     let mut depot = vide.creer();
     let id = copier(&mut depot, &v, &choix(&[], &[])).unwrap().id;
-    let r = depot.prelever(&id.to_string(), 1, GIO, &[], &mut |_, _| encore());
+    let r = depot.prelever(&id.to_string(), 1, GIO, &[], &mut |_, _, _| encore());
     assert_eq!(r.unwrap().fichiers, 0);
 }
 
@@ -729,4 +774,312 @@ fn unused_damage_is_not_reported() {
     gater(&essai);
     let soin = soigner(&mut depot, &suspects(&essai), None).unwrap();
     assert_eq!((soin.paquets, soin.restent.len()), (1, 0));
+}
+
+/// Six copies, chacune avec un fichier de plus : un paquet de données par fichier.
+fn six() -> (Essai, Vec<Vec<u8>>, Vec<PathBuf>) {
+    let essai = Essai::new();
+    let v = volume(&essai);
+    drop(essai.creer());
+    let contenus: Vec<Vec<u8>> = (1..7).map(|g| hasard(9_000, g)).collect();
+    for (n, c) in contenus.iter().enumerate() {
+        fs::write(v.join(format!("f{n}")), c).unwrap();
+        copier(&mut essai.ouvrir().unwrap(), &v, &choix(&[], &[])).unwrap();
+    }
+    let gros = |f: &PathBuf| fs::metadata(f).unwrap().len() > 9_000;
+    let paquets: Vec<_> = essai.fichiers("data").into_iter().filter(gros).collect();
+    assert_eq!(paquets.len(), 6);
+    (essai, contenus, paquets)
+}
+
+fn casser(f: &Path) {
+    let mut octets = fs::read(f).unwrap();
+    octets.iter_mut().step_by(1000).for_each(|o| *o ^= 1);
+    fs::write(f, octets).unwrap();
+}
+
+/// Trois paquets par nuit.
+const TROIS: u64 = 28_000;
+
+/// Cinq paquets perdus pour toujours, un que l'autre disque rend : il a son tour, quelle que
+/// soit sa place, et les perdus sont tous dits chaque nuit une fois vus.
+#[test]
+fn lost_packs_never_hide_a_repairable_one() {
+    let (modele, contenus, paquets) = six();
+    paquets.iter().for_each(|f| casser(f));
+    let suspects: BTreeSet<_> = paquets.iter().map(|f| nom(f)).collect();
+    for c in &contenus {
+        let essai = Essai::new();
+        cp(&modele.depot(), &essai.depot());
+        let mut chercher = |m: &Manque| Ok((m.id == Empreinte::de(c)).then(|| c.clone()));
+        let (mut apres, mut repris) = (None, 0);
+        for n in 0..3 {
+            let mut depot = essai.ouvrir().unwrap();
+            let soin = depot.soigner(&suspects, (TROIS, apres), &mut chercher, &mut encore);
+            let soin = soin.unwrap();
+            (apres, repris) = (soin.vu, repris + soin.repris);
+            assert!(soin.reste && soin.vu.is_some(), "{soin:?}");
+            let blocs = soin.restent.iter().map(|a| a.blocs.len()).sum::<usize>();
+            assert!(blocs >= 2 && (n == 0 || blocs == 5), "{n} : {soin:?}");
+        }
+        assert_eq!(repris, 1);
+        let mut depot = essai.ouvrir().unwrap();
+        assert!(depot.prendre(&Empreinte::de(c)).unwrap() == *c);
+        // Tout regardé d'un coup : plus rien à reprendre, et les mêmes perdus.
+        let soin = depot.soigner(
+            &BTreeSet::new(),
+            (GIO, apres),
+            &mut |_| Ok(None),
+            &mut encore,
+        );
+        let soin = soin.unwrap();
+        assert_eq!(
+            (soin.reste, soin.vu, soin.restent[0].blocs.len()),
+            (false, None, 5)
+        );
+    }
+}
+
+/// Une nuit écourtée lit ce qu'elle a annoncé, et n'oublie pas ceux qu'elle n'a pas vus.
+#[test]
+fn short_night_reads_its_share_and_forgets_nothing() {
+    let (essai, _, paquets) = six();
+    paquets.iter().for_each(|f| casser(f));
+    let tous = paquets.iter().map(|f| nom(f)).collect();
+    let support = Arc::new(Faux::new(&essai.depot()));
+    let mut depot = Depot::ouvrir(support.clone(), MOT_DE_PASSE).unwrap();
+    let soin = |depot: &mut Depot, suspects: &BTreeSet<_>, max| {
+        let r = depot.soigner(suspects, (max, None), &mut |_| Ok(None), &mut encore);
+        r.unwrap()
+    };
+    let tout = soin(&mut depot, &tous, GIO);
+    assert_eq!((tout.paquets, tout.reste), (6, false));
+    support.lus();
+    let peu = soin(&mut depot, &BTreeSet::new(), 10_000);
+    assert_eq!((peu.paquets, peu.reste), (1, true));
+    // Un paquet, lu deux fois : la première a pu être une panne passagère.
+    let (_, octets) = support.lus();
+    assert!(octets < 40_000, "{octets}");
+    drop(depot);
+    let mut depot = essai.ouvrir().unwrap();
+    assert_eq!(soin(&mut depot, &BTreeSet::new(), GIO).paquets, 6);
+}
+
+/// Ce qui est remis en une nuit a sa limite, même si le paquet abîmé était tout petit.
+#[test]
+fn what_is_put_back_has_its_limit() {
+    let essai = Essai::new();
+    let v = volume(&essai);
+    let texte = |n: usize| format!("ligne {n}\n").repeat(10_000).into_bytes();
+    let contenus: BTreeMap<_, _> = (0..10)
+        .map(|n| (Empreinte::de(&texte(n)), texte(n)))
+        .collect();
+    for n in 0..10 {
+        fs::write(v.join(format!("f{n}")), texte(n)).unwrap();
+    }
+    copier(&mut essai.creer(), &v, &choix(&[], &[])).unwrap();
+    let mut chercher = |m: &Manque| Ok(contenus.get(&m.id).cloned());
+    let mut data = essai.fichiers("data");
+    data.sort_by_key(|f| fs::metadata(f).unwrap().len());
+    let abime = data.pop().unwrap();
+    // Et de même si le paquet est coupé juste au bout : tout s'y lit encore.
+    for coupe in [false, true] {
+        let ici = Essai::new();
+        cp(&essai.depot(), &ici.depot());
+        let f = ici.depot().join(abime.strip_prefix(essai.depot()).unwrap());
+        let mut o = fs::read(&f).unwrap();
+        match coupe {
+            true => drop(o.pop()),
+            false => o.iter_mut().step_by(20).for_each(|o| *o ^= 1),
+        }
+        fs::write(&f, o).unwrap();
+        let suspects = BTreeSet::from([nom(&abime)]);
+        let mut depot = ici.ouvrir().unwrap();
+        let mut repris = 0;
+        for nuit in 0.. {
+            let soin = depot.soigner(&suspects, (250_000, None), &mut chercher, &mut encore);
+            let soin = soin.unwrap();
+            assert!(
+                soin.octets <= 250_000 && soin.repris > 0,
+                "{coupe} : {soin:?}"
+            );
+            repris += soin.repris;
+            if !soin.reste {
+                break;
+            }
+            assert!(nuit < 9);
+        }
+        assert_eq!(repris, 10);
+    }
+}
+
+/// Le disque écrit de travers ce qui répare : ce n'est pas dit réparé.
+#[test]
+fn a_repair_written_wrong_is_not_a_repair() {
+    let (essai, contenus, paquets) = six();
+    casser(&paquets[0]);
+    let support = Arc::new(Faux::new(&essai.depot()));
+    let mut depot = Depot::ouvrir(support.clone(), MOT_DE_PASSE).unwrap();
+    let mut chercher = |m: &Manque| {
+        let bon = contenus.iter().find(|c| Empreinte::de(c) == m.id);
+        Ok(bon.cloned())
+    };
+    support.ment.store(true, Ordering::SeqCst);
+    let suspects = BTreeSet::from([nom(&paquets[0])]);
+    let r = depot.soigner(&suspects, (GIO, None), &mut chercher, &mut encore);
+    assert!(matches!(r, Err(CoffreError::Altere(_))), "{r:?}");
+}
+
+/// Un ménage a déplacé des paquets depuis que ce dépôt est ouvert : rien ne manque.
+#[test]
+fn packs_moved_by_a_cleanup_are_not_missing() {
+    let (essai, _, paquets) = six();
+    casser(&paquets[0]);
+    let mut ancien = essai.ouvrir().unwrap();
+    let autre = contenu_de_six(&essai);
+    let mut depot = essai.ouvrir().unwrap();
+    let suspects = BTreeSet::from([nom(&paquets[0])]);
+    let mut chercher = |m: &Manque| Ok(autre.get(&m.id).cloned());
+    depot
+        .soigner(&suspects, (GIO, None), &mut chercher, &mut encore)
+        .unwrap();
+    menage(&mut depot);
+    assert!(!paquets[0].exists());
+    drop(depot);
+    let soin = ancien.soigner(
+        &BTreeSet::new(),
+        (GIO, None),
+        &mut |_| panic!(),
+        &mut encore,
+    );
+    assert_eq!(soin.unwrap(), Soin::default());
+}
+
+fn contenu_de_six(essai: &Essai) -> BTreeMap<Empreinte, Vec<u8>> {
+    let lire = |n| fs::read(essai.0.join(format!("volume/f{n}"))).unwrap();
+    (0..6).map(|n| (Empreinte::de(&lire(n)), lire(n))).collect()
+}
+
+/// Un fichier que le disque refuse pour toujours n'arrête ni la relecture, ni la réparation
+/// des autres.
+#[test]
+fn one_refused_file_does_not_stop_the_others() {
+    let (essai, _, paquets) = six();
+    let autre = contenu_de_six(&essai);
+    for e in [Errno::UCLEAN, Errno::BADMSG, Errno::IO, Errno::ACCESS] {
+        let ici = Essai::new();
+        cp(&essai.depot(), &ici.depot());
+        let la = |f: &Path| ici.depot().join(f.strip_prefix(essai.depot()).unwrap());
+        casser(&la(&paquets[5]));
+        let support = Arc::new(Faux::new(&ici.depot()));
+        let mut relu = Relu::default();
+        nuit(&*support, &mut relu, 1);
+        support.relus();
+        support.refuser(&la(&paquets[0]), e, usize::MAX);
+        nuit(&*support, &mut relu, 100);
+        let total = ["data", "index", "snapshots", "keys"].map(|d| ici.fichiers(d).len());
+        let lus: BTreeSet<_> = support.relus().into_iter().collect();
+        assert_eq!(lus.len(), total.iter().sum::<usize>() - 1, "{e}");
+        assert_eq!(relu.abimes.len(), 2, "{e} : {:?}", relu.abimes);
+        let mut depot = Depot::ouvrir(support, MOT_DE_PASSE).unwrap();
+        let mut chercher = |m: &Manque| Ok(autre.get(&m.id).cloned());
+        let suspects = paquets.iter().map(|f| nom(f)).collect();
+        let soin = depot.soigner(&suspects, (GIO, None), &mut chercher, &mut encore);
+        let soin = soin.unwrap();
+        // Une erreur qui n'est pas du disque ne dit pas que le contenu est perdu.
+        let droits = e == Errno::ACCESS;
+        assert_eq!(
+            (soin.repris, soin.reste),
+            (2 - u64::from(droits), droits),
+            "{e}"
+        );
+        let lus = autre.keys().filter(|id| depot.prendre(id).is_ok()).count();
+        assert_eq!(lus, 6 - usize::from(droits), "{e}");
+    }
+}
+
+/// Une panne qui passe n'est pas un fichier abîmé, et un disque muet non plus.
+#[test]
+fn passing_errors_are_not_damage() {
+    let (essai, _, paquets) = six();
+    let support = Arc::new(Faux::new(&essai.depot()));
+    let mut relu = Relu::default();
+    nuit(&*support, &mut relu, 1);
+    for f in &paquets {
+        support.refuser(f, Errno::IO, 1);
+    }
+    nuit(&*support, &mut relu, 100);
+    assert!(relu.abimes.is_empty(), "{:?}", relu.abimes);
+    let suspects: BTreeSet<_> = paquets.iter().map(|f| nom(f)).collect();
+    let mut depot = Depot::ouvrir(support.clone(), MOT_DE_PASSE).unwrap();
+    for f in &paquets {
+        support.refuser(f, Errno::IO, 1);
+    }
+    let r = depot.soigner(&suspects, (GIO, None), &mut |_| panic!(), &mut encore);
+    assert_eq!(r.unwrap(), Soin::default());
+    // Muet pendant tout le soin : une erreur, et rien n'est noté perdu.
+    for f in essai.fichiers("data") {
+        support.refuser(&f, Errno::IO, usize::MAX);
+    }
+    let r = depot.soigner(&suspects, (GIO, None), &mut |_| panic!(), &mut encore);
+    assert!(r.is_err(), "{r:?}");
+    assert!(!essai.depot().join("corbeille").exists());
+}
+
+/// Souvent dérangée, la relecture avance quand même : les abîmés connus passent à la fin.
+#[test]
+fn known_damage_does_not_eat_the_night() {
+    let (essai, _, paquets) = six();
+    paquets.iter().for_each(|f| casser(f));
+    let support = Faux::new(&essai.depot());
+    let mut relu = Relu::default();
+    nuit(&support, &mut relu, 1);
+    nuit(&support, &mut relu, 100);
+    assert_eq!(relu.abimes.len(), 6);
+    let neuf = paquet(&essai.depot(), 77);
+    support.relus();
+    for _ in 0..40 {
+        let mut pas = 0;
+        relire(&support, &mut relu, 200, VITE, &mut |_| {
+            pas += 1;
+            match pas > 4 {
+                true => ControlFlow::Break(()),
+                false => encore(),
+            }
+        })
+        .unwrap();
+    }
+    assert!(support.relus().contains(&neuf));
+    assert!(!relu.ronde.due(200));
+}
+
+/// Mille petits fichiers épars ne font pas relire tous les paquets.
+#[test]
+fn sampling_reads_no_more_than_its_share() {
+    let essai = Essai::new();
+    let v = volume(&essai);
+    let texte = hasard(20_000 * 600, 5);
+    for (n, c) in texte.chunks(600).enumerate() {
+        let d = v.join(format!("d{}", n % 100));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join(format!("f{n}")), c).unwrap();
+    }
+    let id = copier(&mut essai.creer(), &v, &choix(&[], &[])).unwrap().id;
+    let support = Arc::new(Faux::new(&essai.depot()));
+    let depot = Depot::ouvrir(support.clone(), MOT_DE_PASSE).unwrap();
+    for max in [GIO, 3 << 20, 200_000] {
+        support.lus();
+        let p = depot
+            .prelever(&id.to_string(), 3, max, &[], &mut |_, _, _| encore())
+            .unwrap();
+        let (requetes, octets) = support.lus();
+        println!(
+            "{max} : {} fichiers, {octets} octets, {requetes} requêtes",
+            p.fichiers
+        );
+        assert!(p.fichiers > 10 && p.differents.is_empty(), "{p:?}");
+        // Les listes de dossiers comptent aussi.
+        assert!(octets <= max.min(6_000_000), "{max} : {octets}");
+        assert!(requetes < 700, "{max} : {requetes}");
+    }
 }

@@ -14,6 +14,7 @@ use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 
 use crate::depot::{CLES, INSTANTANES};
+use crate::fichier::refuse;
 use crate::{Dossier, Empreinte, Support, index};
 
 /// Nuits pour relire tout un dépôt.
@@ -24,6 +25,10 @@ const RELUS: [&str; 4] = ["data", index::DOSSIER, INSTANTANES, CLES];
 const RETENUS: usize = 1000;
 /// Autant de fichiers de suite illisibles : c'est le disque qui ne répond plus.
 const DE_SUITE: u32 = 3;
+/// Avant de relire ce qui ne s'est pas lu : une panne passagère n'est pas un fichier abîmé.
+pub(crate) const REPOS: Duration = Duration::from_millis(500);
+/// Fichiers essayés pour savoir si le disque répond encore.
+const TEMOINS: usize = 3;
 /// Plus longue pause entre deux tranches : un disque très lent n'en demande pas plus.
 const PAUSE: Duration = Duration::from_secs(1);
 /// Où celui qui tient le dépôt d'une autre machine note ce qui ne se relit pas : un
@@ -113,8 +118,12 @@ enum Etat {
 }
 
 /// Relit ce qui est dû le jour `jour`, compté depuis 1970, à `debit` octets par seconde au
-/// plus. `relu` vient avec l'avancée de la dernière fois et les abîmés connus, relus
-/// d'abord ; il est juste même après une erreur. `suivi` : appelé souvent, il arrête.
+/// plus. `relu` vient avec l'avancée de la dernière fois et les abîmés connus, relus à la
+/// fin : souvent dérangée, la relecture avance quand même. Il est juste même après une
+/// erreur. `suivi` : appelé souvent, il arrête.
+///
+/// Un fichier qui ne se lit pas n'arrête pas les autres, sauf si le disque ne rend plus
+/// rien.
 pub fn relire(
     support: &dyn Support,
     relu: &mut Relu,
@@ -127,17 +136,7 @@ pub fn relire(
     let mut frein = Frein { debit, depuis };
     relu.ronde.caler(jour);
     relu.fini = false;
-    for nom in relu.abimes.clone() {
-        match un(support, &nom, relu, &mut frein, suivi) {
-            Ok(Etat::Abime) => {}
-            Ok(Etat::Arrete) => return Ok(()),
-            Ok(Etat::Bon | Etat::Parti) => {
-                relu.abimes.remove(&nom);
-            }
-            Err(e) if illisible(&e) => {}
-            Err(e) => return Err(e),
-        }
-    }
+    let connus = relu.abimes.clone();
     let mut noms: Vec<(Empreinte, String)> = Vec::new();
     for dossier in RELUS {
         for (nom, _) in support.lister(dossier)? {
@@ -157,21 +156,33 @@ pub fn relire(
                     .is_some_and(|a| part(id) == ici && *id <= a)
         });
         for (id, nom) in noms[debut..].iter().take_while(|(id, _)| part(id) == ici) {
-            let abime = match un(support, nom, relu, &mut frein, suivi) {
+            let mut lu = un(support, nom, relu, &mut frein, suivi);
+            if !matches!(lu, Ok(Etat::Bon | Etat::Parti | Etat::Arrete)) {
+                std::thread::sleep(REPOS);
+                lu = un(support, nom, relu, &mut frein, suivi);
+            }
+            let abime = match lu {
                 Ok(Etat::Arrete) => return Ok(()),
                 Ok(e) => {
                     de_suite = 0;
                     matches!(e, Etat::Abime)
                 }
-                Err(e) if illisible(&e) => {
+                Err(e) => {
                     de_suite += 1;
                     if de_suite >= DE_SUITE {
-                        return Err(e);
+                        // Loin de là : des fichiers voisins peuvent s'abîmer ensemble.
+                        let pas = noms.len().div_ceil(TEMOINS);
+                        let temoins = noms.iter().map(|n| &n.1);
+                        let temoins = temoins.filter(|n| !relu.abimes.contains(*n) && *n != nom);
+                        if !repond(support, temoins.step_by(pas)) {
+                            return Err(e);
+                        }
+                        de_suite = 0;
                     }
                     true
                 }
-                Err(e) => return Err(e),
             };
+            relu.fichiers += 1;
             if abime && relu.abimes.len() < RETENUS {
                 relu.abimes.insert(nom.clone());
             }
@@ -182,13 +193,39 @@ pub fn relire(
             return Ok(());
         }
     }
+    let mut de_suite = 0;
+    for nom in connus {
+        match un(support, &nom, relu, &mut frein, suivi) {
+            Ok(Etat::Arrete) => return Ok(()),
+            Ok(Etat::Bon | Etat::Parti) => {
+                relu.abimes.remove(&nom);
+                de_suite = 0;
+            }
+            Ok(Etat::Abime) => de_suite = 0,
+            Err(_) => de_suite += 1,
+        }
+        // Le disque ne répond plus : ils restent connus.
+        if de_suite >= DE_SUITE {
+            break;
+        }
+    }
     relu.fini = true;
     Ok(())
 }
 
-/// Secteur mort.
-fn illisible(e: &io::Error) -> bool {
-    e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error())
+/// Vrai si le disque rend encore au moins un de ces fichiers. Aucun à essayer : dans le
+/// doute, il ne répond plus.
+pub(crate) fn repond(
+    support: &dyn Support,
+    temoins: impl Iterator<Item = impl AsRef<str>>,
+) -> bool {
+    temoins.take(TEMOINS).any(|nom| {
+        match support.derouler(nom.as_ref(), &mut |_| ControlFlow::Break(())) {
+            Ok(()) => true,
+            // Absent, ou coupé : c'est une réponse.
+            Err(e) => e.kind() == ErrorKind::NotFound || abime(&e),
+        }
+    })
 }
 
 fn un(
@@ -213,7 +250,6 @@ fn un(
         Err(e) if abime(&e) => false,
         lue => nom.ends_with(&lue?.to_string()),
     };
-    relu.fichiers += 1;
     Ok(if bon { Etat::Bon } else { Etat::Abime })
 }
 
@@ -268,7 +304,7 @@ pub fn sonder(
         match empreinte(support, &nom, &mut |_| ControlFlow::Continue(())) {
             Ok(lue) if lue == id => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) if !abime(&e) => return Err(e),
+            Err(e) if !abime(&e) && !refuse(&e) => return Err(e),
             _ => drop(abimes.insert(id)),
         }
     }

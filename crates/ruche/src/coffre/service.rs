@@ -102,6 +102,10 @@ pub struct Delais {
     pub relecture_debit: u64,
     /// Temps passé d'affilée sur un dépôt, avant de regarder les autres.
     pub relecture_temps: Duration,
+    /// Octets lus, puis remis, par nuit dans un dépôt à réparer : ici, et ailleurs.
+    pub soin: (u64, u64),
+    /// Ce qu'une autre machine peut faire attendre par jour à la relecture de ses copies.
+    pub visite: Duration,
 }
 
 impl Default for Delais {
@@ -122,6 +126,8 @@ impl Default for Delais {
             menage_temps: Duration::from_secs(30 * 60),
             relecture_debit: 32 << 20,
             relecture_temps: Duration::from_secs(3 * 3600),
+            soin: (4 << 30, 256 << 20),
+            visite: Duration::from_secs(3600),
             oisive: Duration::from_secs(30 * 60),
             suite: Duration::from_secs(30),
             suite_fin: Duration::from_secs(60),
@@ -242,7 +248,10 @@ pub struct Fait {
 }
 
 /// Une copie en cours, tant qu'on la garde.
-pub(super) struct Occupe(Arc<AtomicUsize>, #[allow(dead_code)] super::essai::Appel);
+pub(super) struct Occupe(
+    Arc<AtomicUsize>,
+    #[allow(dead_code)] Option<super::essai::Appel>,
+);
 
 impl Drop for Occupe {
     fn drop(&mut self) {
@@ -289,6 +298,8 @@ pub struct Coffre {
     pub(super) visites: super::recevoir::Visites,
     /// Copies et passages en cours.
     pub(super) copies: Arc<AtomicUsize>,
+    /// Visites d'autres machines. Elles n'arrêtent que la relecture de leurs copies.
+    recues: Arc<AtomicUsize>,
     /// Débit vers chaque autre machine.
     debits: Mutex<BTreeMap<u64, Arc<super::debit::Debit>>>,
 }
@@ -332,6 +343,7 @@ impl Coffre {
             route: OnceLock::new(),
             visites: super::recevoir::Visites::default(),
             copies: Arc::default(),
+            recues: Arc::default(),
             debits: Mutex::default(),
         })
     }
@@ -352,7 +364,19 @@ impl Coffre {
     pub(super) fn occuper(&self) -> Occupe {
         self.copies.fetch_add(1, Ordering::SeqCst);
         // Un essai de restauration attendra.
-        Occupe(self.copies.clone(), self.essais.appeler())
+        Occupe(self.copies.clone(), Some(self.essais.appeler()))
+    }
+
+    /// Compte une visite d'une autre machine. Un essai continue : elle pourrait rester
+    /// des jours.
+    pub(super) fn recevoir(&self) -> Occupe {
+        self.recues.fetch_add(1, Ordering::SeqCst);
+        Occupe(self.recues.clone(), None)
+    }
+
+    /// Vrai si cette machine copie ou restaure.
+    pub(super) fn occupee(&self) -> bool {
+        !self.reprises.aucune() || self.copies.load(Ordering::SeqCst) > 0
     }
 
     /// Ce qu'un arrêt de Ruche couperait : `copie` ou `restauration`.
@@ -360,7 +384,9 @@ impl Coffre {
         if !self.reprises.aucune() {
             return Some("restauration");
         }
-        (self.copies.load(Ordering::SeqCst) > 0).then_some("copie")
+        let copies = [&self.copies, &self.recues];
+        let une = copies.iter().any(|c| c.load(Ordering::SeqCst) > 0);
+        une.then_some("copie")
     }
 
     /// Copie un service vers chacun de ses disques. L'échec de l'un n'arrête

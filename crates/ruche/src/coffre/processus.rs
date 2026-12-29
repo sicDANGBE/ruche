@@ -448,6 +448,8 @@ pub enum Nouvelle {
     Introuvable,
     /// Le dépôt est soigné.
     Soin(Box<ruche_coffre::Soin>),
+    /// Paquets qu'un tirage a trouvés abîmés dans un S3 : payés, ils ne se perdent pas.
+    Tires(std::collections::BTreeSet<ruche_coffre::Empreinte>),
     /// Ce que donne [`Ordre::Prelever`], et le temps passé à lire.
     Preleve(Box<ruche_coffre::Preleve>, Duration),
     /// Contenu de `ruche.cle`, vide s'il est absent ou trop long.

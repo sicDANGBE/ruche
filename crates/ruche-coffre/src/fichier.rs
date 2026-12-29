@@ -31,6 +31,15 @@ pub(crate) fn lu(fichier: &str) -> impl FnOnce(io::Error) -> CoffreError {
     }
 }
 
+/// Vrai si c'est ce fichier que le disque refuse : secteur mort, ou structure abîmée que le
+/// système de fichiers ne veut plus suivre.
+pub(crate) fn refuse(e: &io::Error) -> bool {
+    use rustix::io::Errno;
+    let abimes = [Errno::IO, Errno::UCLEAN, Errno::BADMSG];
+    e.raw_os_error()
+        .is_some_and(|n| abimes.contains(&Errno::from_raw_os_error(n)))
+}
+
 /// Écrit `json` dans `dossier` et rend son nom.
 pub(crate) fn ranger(
     support: &dyn Support,

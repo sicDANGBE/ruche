@@ -13,6 +13,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use rustix::fs::{Advice, fadvise};
 
 use crate::distant::MAX_FICHIER;
+use crate::fichier::refuse;
 
 /// Ouvrir un lien est une erreur, ouvrir un tube n'attend pas. Ces nombres
 /// viennent du noyau et changent avec le processeur.
@@ -58,7 +59,7 @@ pub trait Support: Send + Sync {
         Ok(())
     }
     /// Fichiers sous `dossier`, sous-dossiers compris : nom relatif à
-    /// `dossier`, et taille. Un dossier absent est vide.
+    /// `dossier`, et taille, zéro si elle ne se lit plus. Un dossier absent est vide.
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>>;
     /// Quand ce fichier a été écrit, à l'horloge du support.
     fn date(&self, nom: &str) -> io::Result<SystemTime>;
@@ -306,8 +307,8 @@ fn lier(neuf: &Path, cible: &Path, octets: &[u8], avance: &Avance) -> io::Result
     }
 }
 
-/// Reçoit le nom et l'état d'un fichier.
-pub(crate) type Vu<'a> = dyn FnMut(&str, &fs::Metadata) -> io::Result<()> + 'a;
+/// Reçoit le nom et l'état d'un fichier ; rien si le disque ne sait plus le dire.
+pub(crate) type Vu<'a> = dyn FnMut(&str, Option<&fs::Metadata>) -> io::Result<()> + 'a;
 
 fn parcourir(dossier: &Path, avant: &str, vu: &mut Vu<'_>, avance: &Avance) -> io::Result<()> {
     let entrees = match fs::read_dir(dossier) {
@@ -323,13 +324,18 @@ fn parcourir(dossier: &Path, avant: &str, vu: &mut Vu<'_>, avance: &Avance) -> i
         let meta = match entree.metadata() {
             // Effacé pendant le parcours, un verrou par exemple.
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            // Un fichier que le disque refuse ne cache pas les autres.
+            Err(e) if refuse(&e) => {
+                vu(&format!("{avant}{nom}"), None)?;
+                continue;
+            }
             autre => autre?,
         };
         avance.pas();
         if meta.is_dir() {
             parcourir(&entree.path(), &format!("{avant}{nom}/"), vu, avance)?;
         } else if meta.is_file() {
-            vu(&format!("{avant}{nom}"), &meta)?;
+            vu(&format!("{avant}{nom}"), Some(&meta))?;
         }
     }
     Ok(())
@@ -416,8 +422,8 @@ impl Support for Dossier {
         let chemin = self.chemin(dossier)?;
         let mut liste = Vec::new();
         if vrai_dossier(&chemin)? {
-            let vu = &mut |nom: &str, m: &fs::Metadata| {
-                liste.push((nom.to_owned(), m.len()));
+            let vu = &mut |nom: &str, m: Option<&fs::Metadata>| {
+                liste.push((nom.to_owned(), m.map_or(0, fs::Metadata::len)));
                 Ok(())
             };
             parcourir(&chemin, "", vu, &self.avance)?;

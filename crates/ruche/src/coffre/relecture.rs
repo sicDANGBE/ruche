@@ -56,9 +56,12 @@ const TRANCHE: usize = 1 << 20;
 const ESSAI: u64 = 1 << 30;
 const ESSAI_LOIN: u64 = 256 << 20;
 const ESSAI_S3: u64 = 64 << 20;
-/// Lu, puis remis, par nuit dans un dépôt à soigner : ici, et ailleurs.
-const SOIN: u64 = 4 << 30;
-const SOIN_LOIN: u64 = 256 << 20;
+/// Ouvertures d'un dépôt par jour pour le soigner. Chacune relit son index : dérangé plus
+/// souvent, le reste attend la nuit suivante, comme après un échec.
+const OUVERTURES: u8 = 3;
+/// Jours entre deux regards à un dépôt d'ici où rien ne semble abîmé : un paquet absent ne
+/// se voit pas en relisant ceux qui sont là.
+const CONTROLE: i64 = 7;
 /// Relu au hasard chaque nuit dans un S3 : 2 Go par mois.
 const HASARD_S3: u64 = 64 << 20;
 /// Jours sans que la relecture avance, avant de le dire.
@@ -88,6 +91,8 @@ pub struct ASoigner {
     notes: bool,
     /// Tirage, et octets relus au hasard.
     hasard: (u64, u64),
+    /// Dernier paquet regardé la fois d'avant.
+    apres: Option<Empreinte>,
 }
 
 /// Fichiers à récupérer et à comparer.
@@ -224,12 +229,16 @@ pub(super) fn soigner(
     };
     let rate = |e| rate(&place.nom, e);
     let mut suspects = ordre.suspects;
+    // Le verrou d'abord : sans lui, rien de ce qui suit ne servirait.
+    depot.verrouiller().map_err(|e| echec(&e))?;
     if ordre.notes {
         suspects.extend(paquets(&lire_relus(&*support).map_err(rate)?).0);
     }
     let (graine, octets) = ordre.hasard;
     if octets > 0 {
-        suspects.extend(sonder(&*support, graine, octets, &mut { suivi }).map_err(rate)?);
+        let tires = sonder(&*support, graine, octets, &mut { suivi }).map_err(rate)?;
+        voix.dire(&Nouvelle::Tires(tires.clone()))?;
+        suspects.extend(tires);
     }
     let mut chercher = |m: &Manque| {
         let demande = voix.dire(&Nouvelle::Cherche(Box::new(m.clone())));
@@ -248,7 +257,9 @@ pub(super) fn soigner(
             }
         }
     };
-    let fait = depot.soigner(&suspects, ordre.max, &mut chercher, &mut { suivi });
+    let fait = depot.soigner(&suspects, (ordre.max, ordre.apres), &mut chercher, &mut {
+        suivi
+    });
     let mut fait = fait.map_err(|e| coupure(&e).unwrap_or_else(|| echec(&e)))?;
     // Tout doit tenir dans une trame ; le reste se dira une fois ceci réglé.
     let mut reste = BLOCS;
@@ -294,6 +305,16 @@ struct Suivi {
     reste: bool,
     /// Disques qui n'ont pas pu être regardés.
     muets: BTreeSet<String>,
+    /// Dernier paquet regardé, s'il en restait après lui.
+    vu: Option<Empreinte>,
+    /// Dernier jour où la relecture a échoué en route.
+    rate: i64,
+    /// Dernier jour où tout le dépôt a été comparé à son index.
+    controle: i64,
+    /// Dernier jour où un tirage a été payé dans un S3.
+    tire: i64,
+    /// Jour du dernier soin, et combien de fois le dépôt a été ouvert ce jour-là.
+    ouvert: (i64, u8),
 }
 
 /// Fichiers d'un service récupérés d'une copie, et comparés à ce qu'elle annonce.
@@ -324,6 +345,9 @@ struct Carnet {
     essais: BTreeMap<String, BTreeMap<String, EssaiFichiers>>,
     /// Dernier jour où un disque n'a plus rien eu à faire.
     finis: BTreeMap<String, i64>,
+    /// Essais de fichiers commencés et pas finis sur un disque d'ailleurs : par
+    /// `disque/service`, le jour.
+    entames: BTreeMap<String, i64>,
 }
 
 /// Relectures de cette machine.
@@ -331,6 +355,8 @@ struct Carnet {
 pub(super) struct Relectures {
     local: Arc<Local>,
     carnet: Mutex<Carnet>,
+    /// Depuis quand une visite fait attendre la relecture de chaque dépôt, et quel jour.
+    attentes: Mutex<BTreeMap<String, (i64, Instant)>>,
 }
 
 impl Relectures {
@@ -341,6 +367,7 @@ impl Relectures {
         Relectures {
             local,
             carnet: Mutex::new(carnet.unwrap_or_default()),
+            attentes: Mutex::default(),
         }
     }
 
@@ -367,6 +394,15 @@ impl Relectures {
 
     fn noter(&self, depot: &str, f: impl FnOnce(&mut Suivi)) {
         self.changer(|c| f(c.depots.entry(depot.to_owned()).or_default()));
+    }
+
+    /// Vrai si une visite peut encore faire attendre ce dépôt aujourd'hui.
+    fn patiente(&self, depot: &str, jour: i64, max: Duration) -> bool {
+        let attentes = self.attentes.lock();
+        let mut attentes = attentes.unwrap_or_else(PoisonError::into_inner);
+        attentes.retain(|_, (j, _)| *j == jour);
+        let debut = attentes.entry(depot.to_owned());
+        debut.or_insert((jour, Instant::now())).1.elapsed() < max
     }
 
     /// Un essai de ce disque a trouvé des fichiers abîmés.
@@ -483,6 +519,7 @@ impl Coffre {
                 .retain(|k, _| k.split_once('/').is_some_and(|(d, _)| sien(d)));
             c.essais.retain(|d, _| sien(d));
             c.finis.retain(|d, _| sien(d));
+            c.entames.retain(|_, j| *j == jour);
         });
         let mut tout = Etape::Finie;
         for d in disques.iter().filter_map(|(_, d)| d.as_ref()) {
@@ -549,7 +586,7 @@ impl Coffre {
     async fn depots_a_relire(
         &self,
         d: &DisqueSpec,
-    ) -> Result<Vec<(String, Option<String>)>, Echec> {
+    ) -> Result<Vec<(String, Option<(u64, String)>)>, Echec> {
         let ici = self.ici_id()?;
         let mut depots = vec![];
         for n in self.presents_ici(d, ici).await? {
@@ -563,7 +600,7 @@ impl Coffre {
                     continue;
                 }
                 for n in self.presents_ici(d, m.id).await? {
-                    depots.push((nom_depot(m.id, n), Some(m.nom.to_string())));
+                    depots.push((nom_depot(m.id, n), Some((m.id, m.nom.to_string()))));
                 }
             }
         }
@@ -573,6 +610,8 @@ impl Coffre {
     /// Rend la main quand quelqu'un a besoin de ce disque, ou que Ruche s'arrête. Un essai de
     /// restauration passe avant la nuit, même sans lire : il occupe déjà la machine. `permis` :
     /// lectures qui sont les nôtres ; seul un essai en a. `menage` : le regarder aussi.
+    ///
+    /// Une autre machine en visite n'arrête rien ici : elle pourrait rester des jours.
     async fn derange(&self, disque: &str, permis: usize, menage: bool) {
         let acces = self.menages.acces(disque);
         let mut arret = self.arret.subscribe();
@@ -582,7 +621,7 @@ impl Coffre {
             let pris = *arret.borrow_and_update()
                 || *veulent.borrow_and_update() > permis
                 || (menage && *range.borrow_and_update())
-                || self.occupation().is_some()
+                || self.occupee()
                 || (permis == 0 && self.essais.en_cours());
             if pris {
                 return;
@@ -596,10 +635,29 @@ impl Coffre {
         }
     }
 
-    async fn est_pris(&self, disque: &str) -> bool {
+    /// De même, et quand la machine à qui sont ces copies s'en sert, un temps par jour.
+    async fn derange_chez(&self, disque: &str, cle: &str, de: Option<u64>, jour: i64) {
+        let visite = async {
+            let Some(de) = de else {
+                return std::future::pending().await;
+            };
+            while !self.visites.chez(disque, de)
+                || !self.relectures.patiente(cle, jour, self.delais.visite)
+            {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
         tokio::select! {
             biased;
-            () = self.derange(disque, 0, true) => true,
+            () = self.derange(disque, 0, true) => {}
+            () = visite => {}
+        }
+    }
+
+    async fn est_pris(&self, occupe: impl Future<Output = ()>) -> bool {
+        tokio::select! {
+            biased;
+            () = occupe => true,
             () = std::future::ready(()) => false,
         }
     }
@@ -608,11 +666,12 @@ impl Coffre {
         &self,
         d: &DisqueSpec,
         depot: &str,
-        de: Option<String>,
+        de: Option<(u64, String)>,
         jour: i64,
     ) -> Etape {
         let disque = d.name.as_str();
         let cle = format!("{disque}/{depot}");
+        let (qui, de) = de.unzip();
         self.relectures.noter(&cle, |s| {
             s.de = de;
             if s.a_jour == 0 {
@@ -621,13 +680,19 @@ impl Coffre {
         });
         let suivi = self.relectures.suivi(&cle);
         if !suivi.relu.ronde.due(jour) {
+            self.relectures.noter(&cle, |s| s.a_jour = jour);
             return Etape::Finie;
         }
-        if self.est_pris(disque).await {
+        // Après un échec en route, la nuit suivante.
+        if suivi.rate == jour {
+            return Etape::Finie;
+        }
+        let occupe = self.derange_chez(disque, &cle, qui, jour);
+        if self.est_pris(occupe).await {
             return Etape::Remise;
         }
         let avant = suivi.relu.abimes.clone();
-        let (etape, echec) = match self.relire_un(d, depot, suivi, jour).await {
+        let (etape, echec) = match self.relire_un(d, depot, (suivi, qui), jour).await {
             Ok(true) => (Etape::Finie, None),
             Ok(false) => (Etape::Remise, None),
             Err(e) => {
@@ -656,7 +721,7 @@ impl Coffre {
         &self,
         d: &DisqueSpec,
         depot: &str,
-        suivi: Suivi,
+        (suivi, qui): (Suivi, Option<u64>),
         jour: i64,
     ) -> Result<bool, Echec> {
         let disque = d.name.as_str();
@@ -692,7 +757,7 @@ impl Coffre {
         };
         let fini = tokio::select! {
             r = lire => Some(r),
-            () = self.derange(disque, 0, true) => None,
+            () = self.derange_chez(disque, &cle, qui, jour) => None,
             () = tokio::time::sleep(self.delais.relecture_temps) => None,
         };
         let fini = match fini {
@@ -708,13 +773,17 @@ impl Coffre {
             }
         };
         let Ok(Nouvelle::Relu(r)) = fini else {
+            self.relectures.noter(&cle, |s| s.rate = jour);
             return Err(refus(fini));
         };
         let tout = r.fini;
         self.relectures.noter(&cle, |s| s.relu = *r);
         // Il dit ensuite si le disque a lâché, ou rien.
         let suite = match e.lire().await {
-            Ok(Nouvelle::Echec(x)) => Err(x),
+            Ok(Nouvelle::Echec(x)) => {
+                self.relectures.noter(&cle, |s| s.rate = jour);
+                Err(x)
+            }
             _ => Ok(tout),
         };
         e.sortir().await;
@@ -741,6 +810,20 @@ impl Coffre {
             (_, true) => ESSAI,
             (_, false) => ESSAI_LOIN,
         };
+        // Lire ailleurs coûte : ce qui n'est pas allé au bout n'est pas repayé le jour même.
+        let entame = (max < ESSAI).then(|| format!("{}/{service}", d.name));
+        let jour = jour(maintenant);
+        if let Some(cle) = &entame
+            && self.relectures.carnet().entames.get(cle) == Some(&jour)
+        {
+            return Err(Echec::new(
+                "R1720",
+                format!(
+                    "la lecture de « {} » a été coupée aujourd'hui : elle reprendra demain",
+                    d.name
+                ),
+            ));
+        }
         let depuis = Depuis {
             disque: d.clone(),
             depot: Ou::Ici,
@@ -777,6 +860,10 @@ impl Coffre {
                 debit: self.delais.relecture_debit,
                 dossiers: dossiers.to_vec(),
             };
+            if let Some(cle) = &entame {
+                self.relectures
+                    .changer(|c| c.entames.extend([(cle.clone(), jour)]));
+            }
             e.dire(&Ordre::Prelever(ordre)).await?;
             loop {
                 match e.lire().await {
@@ -784,8 +871,14 @@ impl Coffre {
                     Ok(Nouvelle::Preleve(p, lu)) => {
                         self.essais.mesurer(service, |m| {
                             m.noter(d.name.as_str(), Mesuree::new(p.octets, lu, false));
-                            m.noter_premiers(dossiers, p.dedans);
+                            if let Some(dedans) = p.dedans {
+                                m.noter_premiers(dossiers, dedans);
+                            }
                         });
+                        if let Some(cle) = &entame {
+                            self.relectures
+                                .changer(|c| c.entames.retain(|c, _| c != cle));
+                        }
                         (essai.fichiers, essai.octets) = (p.fichiers, p.octets);
                         essai.differents = p.differents.len() as u64;
                         essai.sur = p.sur.1;
@@ -813,28 +906,41 @@ impl Coffre {
         suspects.extend(&suivi.suspects);
         // Ce qu'une autre machine a noté, ou ce qu'un S3 a perdu, ne se sait que là-bas.
         let malade = !suspects.is_empty()
+            || !suivi.relu.abimes.is_empty()
             || !suivi.restent.is_empty()
             || suivi.copies > 0
             || suivi.reste
             || self.relectures.differe(disque)
             || self.menages.abimes(disque).0;
-        if dossier && !malade {
+        let controle = (0..CONTROLE).contains(&(jour - suivi.controle));
+        if dossier && !malade && controle {
             return Etape::Finie;
         }
         if !dossier && suivi.a_jour == 0 {
             self.relectures.noter(&cle, |s| s.a_jour = jour);
         }
-        let r = self.soigner_un(d, suspects, ici).await;
+        if suivi.ouvert.0 == jour && suivi.ouvert.1 >= OUVERTURES {
+            return Etape::Finie;
+        }
+        let ouvert = |n: u8| self.relectures.noter(&cle, |s| s.ouvert = (jour, n));
+        let r = self.soigner_un(d, (&cle, suspects), ici, jour).await;
         let (soin, muets) = match r {
             Ok(Some(s)) => s,
             Ok(None) => return Etape::Finie,
-            Err(e) if [&interrompue().code, "R1740"].contains(&&*e.code) => {
+            Err(e) if e.code == interrompue().code => {
+                // Ailleurs la prochaine fois : une suite de coupures finit par tout voir.
+                let vu = Empreinte::de(&hasard().to_be_bytes());
+                self.relectures.noter(&cle, |s| s.vu = Some(vu));
                 return Etape::Remise;
             }
             Err(e) => {
                 ruche_journal::warn!("réparation des copies sur « {disque} » : {e}");
                 self.relectures
                     .noter(&cle, |s| s.echec = Some(e.sans_detail()));
+                // Le disque ne s'est pas ouvert : rien n'a été lu, il peut revenir.
+                if self.relectures.suivi(&cle).ouvert.0 == jour {
+                    ouvert(OUVERTURES);
+                }
                 return Etape::Ratee;
             }
         };
@@ -858,6 +964,10 @@ impl Coffre {
                 s.a_jour = jour;
             }
             s.reste = soin.reste;
+            s.vu = soin.vu;
+            if !soin.reste {
+                s.controle = jour;
+            }
             s.copies = soin.copies.len() as u64;
             s.muets = muets;
             s.restent = restent;
@@ -886,36 +996,64 @@ impl Coffre {
     async fn soigner_un(
         &self,
         d: &DisqueSpec,
-        suspects: BTreeSet<Empreinte>,
+        (cle, suspects): (&str, BTreeSet<Empreinte>),
         ici: bool,
+        jour: i64,
     ) -> Result<Option<(Soin, BTreeSet<String>)>, Echec> {
         let disque = d.name.as_str();
         let Ok(tour) = self.file(&format!("disque {disque}")).try_lock_owned() else {
             return Err(interrompue());
         };
-        if self.est_pris(disque).await {
+        if self.est_pris(self.derange(disque, 0, true)).await {
             return Err(interrompue());
         }
         let acces = self.menages.acces(disque);
         // Qui arrive maintenant attendra la fin, comme pour un ménage.
         acces.menage.send_replace(true);
         let _actif = EnCours(acces.menage);
-        let Some((mut e, _)) = self.ouvrir_le_sien(d, Usage::Soigner, tour).await? else {
+        // Compté avant de lire : coupé n'importe où, ce qui est payé l'est une fois.
+        let compter = || {
+            self.relectures.noter(cle, |s| {
+                let deja = if s.ouvert.0 == jour { s.ouvert.1 } else { 0 };
+                s.ouvert = (jour, deja + 1);
+            });
+        };
+        let siens = self.ouvrir_le_sien(d, Usage::Soigner, tour, compter);
+        let Some((mut e, _)) = siens.await? else {
             return Ok(None);
         };
         let s3 = matches!(d.lieu, Lieu::S3 { .. });
+        let suivi = self.relectures.suivi(cle);
+        let tirer = s3 && suivi.tire != jour;
+        if tirer {
+            self.relectures.noter(cle, |s| s.tire = jour);
+        }
         let ordre = Ordre::Soigner(ASoigner {
             suspects,
-            max: if ici && !s3 { SOIN } else { SOIN_LOIN },
+            max: if ici && !s3 {
+                self.delais.soin.0
+            } else {
+                self.delais.soin.1
+            },
             notes: !ici,
-            hasard: (hasard(), if s3 { HASARD_S3 } else { 0 }),
+            hasard: (hasard(), if tirer { HASARD_S3 } else { 0 }),
+            apres: suivi.vu,
         });
         let mut sources = self.sources(d);
+        // Un S3 a déjà dit qu'il n'a pas ces blocs : le lui redemander se paie. Une fois par
+        // semaine suffit, une copie a pu les y mettre.
+        let demandes = suivi.restent.iter().flat_map(|a| &a.blocs);
+        let refuses: BTreeSet<_> = demandes
+            .filter(|_| jour % 7 != 0 && suivi.muets.is_empty())
+            .collect();
         let mener = async {
             e.dire(&ordre).await?;
             loop {
                 match e.lire().await {
-                    Ok(Nouvelle::Cherche(m)) => match self.trouver(&mut sources, &m).await? {
+                    Ok(Nouvelle::Cherche(m)) => match self
+                        .trouver(&mut sources, &m, refuses.contains(&m.id))
+                        .await?
+                    {
                         Some(tranches) => {
                             let fin = tranches.len();
                             for (n, t) in (1..).zip(tranches) {
@@ -924,6 +1062,9 @@ impl Coffre {
                         }
                         None => e.dire(&Ordre::Introuvable).await?,
                     },
+                    Ok(Nouvelle::Tires(p)) => {
+                        self.relectures.noter(cle, |s| s.suspects.extend(p));
+                    }
                     Ok(Nouvelle::Soin(s)) => return Ok(*s),
                     r => return Err(refus(r)),
                 }
@@ -970,13 +1111,18 @@ impl Coffre {
     }
 
     /// Demande ce morceau à chaque autre disque. Le processus qui le remet en vérifie
-    /// l'empreinte : un disque qui ment n'y gagne rien.
+    /// l'empreinte : un disque qui ment n'y gagne rien. `refuse` : pas aux S3, qui ne l'ont
+    /// pas.
     async fn trouver(
         &self,
         sources: &mut [Source],
         m: &Manque,
+        refuse: bool,
     ) -> Result<Option<Vec<Vec<u8>>>, Echec> {
         for s in sources.iter_mut().filter(|s| !s.muette) {
+            if refuse && matches!(s.disque.lieu, Lieu::S3 { .. }) {
+                continue;
+            }
             let nom = s.disque.name.as_str();
             // Une restauration ou un ménage y passe d'abord.
             let acces = self.menages.acces(nom);
@@ -1043,8 +1189,7 @@ impl Coffre {
             if !disques.contains(disque) {
                 continue;
             }
-            let (siens, autres) = paquets(&s.relu.abimes);
-            let fichiers = siens.len() + autres.len();
+            let fichiers = s.relu.abimes.len();
             if let Some(de) = &s.de {
                 if fichiers > 0 {
                     tous.push(Souci {
@@ -1064,7 +1209,7 @@ impl Coffre {
                     });
                 }
             } else {
-                tous.extend(self.abime_ici(disque, s, &autres));
+                tous.extend(self.abime_ici(disque, s));
             }
             let retard = jour - s.a_jour;
             if s.a_jour > 0 && retard >= RETARD {
@@ -1114,8 +1259,10 @@ impl Coffre {
         })
     }
 
-    fn abime_ici(&self, disque: &str, s: &Suivi, autres: &[String]) -> Vec<Souci> {
+    fn abime_ici(&self, disque: &str, s: &Suivi) -> Vec<Souci> {
         let mut tous = vec![];
+        let autres = paquets(&s.relu.abimes).1;
+        let suite_demain = " ; tout n'a pas encore été regardé, la suite la nuit prochaine";
         let renonces = self.menages.abimes(disque).1;
         let (mut dits, mut services) = (vec![], vec![]);
         for a in &s.restent {
@@ -1161,18 +1308,30 @@ impl Coffre {
                     [seul] => format!("{seul} : copies abîmées sur « {disque} »"),
                     _ => format!("copies abîmées sur « {disque} »"),
                 },
-                detail: format!("{}{suite} ; aucun autre disque ne les a à l'identique{muets}", dits.join(" ; ")),
+                detail: format!(
+                    "{}{suite} ; aucun autre disque ne les a à l'identique{muets}{}",
+                    dits.join(" ; "),
+                    if s.reste { suite_demain } else { "" }
+                ),
                 remede: "`ruche sauvegarde lancer` renvoie ce que le service a encore ; voir « Un disque qui abîme ses copies » dans docs/reference-sauvegarde.md",
             });
         }
+        if dits.is_empty() && s.reste {
+            tous.push(Souci {
+                code: "W1690",
+                titre: format!("copies abîmées sur « {disque} », réparation en cours"),
+                detail: format!("des blocs ne se lisent plus{suite_demain}"),
+                remede: "rien à faire si la suite se répare ; ce disque s'use peut-être : `smartctl -a` le dit",
+            });
+        }
+        let copies = s.relu.abimes.iter().filter(|n| n.starts_with("snapshots/"));
+        // La relecture en trouve avant le soin.
+        let copies = s.copies.max(copies.count() as u64);
         let index = autres.len() as u64;
-        if s.copies + index > 0 {
+        if copies + index > 0 {
             let mut quoi = vec![];
-            if s.copies > 0 {
-                quoi.push(format!(
-                    "{} copie(s) que rien ne peut plus ouvrir",
-                    s.copies
-                ));
+            if copies > 0 {
+                quoi.push(format!("{copies} copie(s) que rien ne peut plus ouvrir"));
             }
             if index > 0 {
                 quoi.push(format!("{index} fichier(s) d'index ou de clé"));

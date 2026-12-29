@@ -671,6 +671,7 @@ impl Coffre {
         d: &DisqueSpec,
         usage: Usage,
         tour: super::service::Tour,
+        lit: impl FnOnce(),
     ) -> Result<Option<(Enfant, String)>, Echec> {
         super::serveur::copies_permises(&self.ici.local)?;
         let ici = self.ici_id()?;
@@ -713,6 +714,7 @@ impl Coffre {
             Ok(Nouvelle::Disque) => e.muet = self.delais.muet,
             r => return Err(refus(r)),
         }
+        lit();
         let ouvrir = Ordre::Ouvrir(Ouvrir {
             mot_de_passe: acces.mot_de_passe.to_string(),
             cle: acces.fichier.clone(),
@@ -736,7 +738,7 @@ impl Coffre {
         tour: super::service::Tour,
     ) -> Result<Option<(Enfant, String)>, Echec> {
         // Un autre dépôt a une autre corbeille.
-        let Some((mut e, depot)) = self.ouvrir_le_sien(d, Usage::Menage, tour).await? else {
+        let Some((mut e, depot)) = self.ouvrir_le_sien(d, Usage::Menage, tour, || {}).await? else {
             return Ok(None);
         };
         let ici = self.ici_id()?;

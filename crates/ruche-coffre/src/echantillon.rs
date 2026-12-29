@@ -8,14 +8,19 @@ use std::ops::ControlFlow;
 use serde::{Deserialize, Serialize};
 
 use crate::arbre::{Genre, nom_lu};
+use crate::index::Place;
 use crate::lecteur::Lecteur;
 use crate::menage::est_abime;
+use crate::relecture::REPOS;
 use crate::{CoffreError, Depot, Empreinte, NonCopie, Sorte};
 
 /// Un fichier ne prend pas plus que cette part de ce qui est lu : il en faut plusieurs.
 const PART: u64 = 8;
-/// Fichiers tirés, au plus.
-const TIRES: usize = 10_000;
+/// Fichiers tirés, au plus : chacun peut coûter une lecture à part.
+const TIRES: usize = 2_000;
+/// Deux morceaux aussi proches se lisent d'un coup, et autant au plus.
+const ECART: u64 = 16 << 10;
+const TRANCHE: u64 = 4 << 20;
 /// Ce qui ne va pas, nommé au plus.
 const NOMMES: usize = 100;
 /// Dossiers l'un dans l'autre, au plus.
@@ -28,10 +33,13 @@ pub struct Preleve {
     pub fichiers: u64,
     /// Octets récupérés.
     pub octets: u64,
-    /// Fichiers de la copie, et leur taille.
+    /// Fichiers vus dans la copie, et taille de tous.
     pub sur: (u64, u64),
-    /// Taille de ceux des dossiers demandés.
-    pub dedans: u64,
+    /// Taille de ceux des dossiers demandés. Rien : la copie a trop de dossiers pour les
+    /// parcourir tous.
+    pub dedans: Option<u64>,
+    /// Octets lus pour cela, dossiers compris.
+    pub lus: u64,
     /// Ce qui ne correspond pas à ce que la copie annonce.
     pub differents: Vec<NonCopie>,
     /// Paquets à regarder de près.
@@ -49,19 +57,22 @@ struct Tire {
 
 impl Depot {
     /// Récupère des fichiers de la copie `id` tirés au sort par `graine`, et les compare à
-    /// ses arbres : empreintes et tailles. `max` octets ou 3 % de la copie au plus ; si rien
-    /// n'est aussi petit, un seul morceau. D'un gros fichier, une part suffit. Mesure en
-    /// passant ces `dossiers`, `volume/chemin`.
+    /// ses arbres : empreintes et tailles. 3 % de la copie au plus, et jamais plus de `max`
+    /// octets lus en tout ; si rien n'est aussi petit, un seul morceau. D'un gros fichier,
+    /// une part suffit. Mesure en passant ces `dossiers`, `volume/chemin`. `suivi` : octets
+    /// récupérés, sur combien, et lus.
     pub fn prelever(
         &self,
         id: &str,
         graine: u64,
         max: u64,
         dossiers: &[String],
-        suivi: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
+        suivi: &mut dyn FnMut(u64, u64, u64) -> ControlFlow<()>,
     ) -> Result<Preleve, CoffreError> {
         let mut lecteur = Lecteur::new(self)?;
         let (instantane, racine) = self.instantane(id)?;
+        lecteur.serrer(max);
+        let permis = max;
         let max = max.min(instantane.octets / 100 * 3 + instantane.octets % 100 * 3 / 100);
         let mut p = Preleve::default();
         // Les plus petits tirages gagnent ; le dernier part quand il y en a trop.
@@ -70,24 +81,39 @@ impl Depot {
         // Plus gros que tout ce qui est permis : il ne sert que s'il n'y a rien d'autre.
         let mut trop_gros: Option<(u64, Tire)> = None;
         let mut pile = vec![(racine, Vec::new(), 1)];
+        let (mut tout, mut dedans) = (true, 0);
+        // Une pause par paquet qui se lit mal, et une pour tous les dossiers.
+        let mut repose = None;
         while let Some((arbre, chemin, niveau)) = pile.pop() {
-            if suivi(0, max).is_break() {
+            if suivi(0, max, lecteur.lus()).is_break() {
                 return Err(CoffreError::Annule);
             }
-            let mut lecture = match lecteur.arbre(Some(arbre)) {
+            // Les listes de dossiers prennent la moitié au plus.
+            if lecteur.lus() >= permis / 2 && p.sur.0 > 0 {
+                tout = false;
+                break;
+            }
+            let lu = lecteur.arbre(Some(arbre)).or_else(|_| {
+                if repose.replace(u32::MAX).is_none() {
+                    std::thread::sleep(REPOS);
+                }
+                lecteur.arbre(Some(arbre))
+            });
+            let mut lecture = match lu {
                 Ok(l) => l,
                 Err(e) => {
-                    p.differe(&lecteur, &chemin, &arbre, Sorte::Arbre, e)?;
+                    p.differe(&lecteur, Some(&chemin), &arbre, Sorte::Arbre, e)?;
                     continue;
                 }
             };
+            let mut sous_dossiers = Vec::new();
             while let Ok(Some(noeud)) = lecture.suivant() {
                 let nom = nom_lu(&noeud.name).unwrap_or_else(|| noeud.name.clone().into_bytes());
                 let ici = [&chemin[..], b"/", &nom].concat();
                 if let Some(sous) = noeud.subtree
                     && niveau < PROFONDEUR
                 {
-                    pile.push((sous, ici, niveau + 1));
+                    sous_dossiers.push((sous, ici, niveau + 1));
                     continue;
                 }
                 let contenu = noeud.content.unwrap_or_default();
@@ -97,7 +123,7 @@ impl Depot {
                 p.sur.0 += 1;
                 p.sur.1 += noeud.size;
                 if dossiers.iter().any(|d| dans(&ici, d)) {
-                    p.dedans += noeud.size;
+                    dedans += noeud.size;
                 }
                 let tirage = tirer(graine, &ici);
                 let trop = |t: &BTreeMap<_, _>, total| t.len() >= TIRES || total >= max;
@@ -118,36 +144,123 @@ impl Depot {
                     total -= tires.pop_last().map_or(0, |(_, t)| t.octets);
                 }
             }
+            // S'il faut s'arrêter avant la fin, ce ne sera pas toujours aux mêmes.
+            if !sous_dossiers.is_empty() {
+                let debut = tirer(graine, &chemin) % sous_dossiers.len() as u64;
+                sous_dossiers.rotate_left(debut as usize);
+            }
+            pile.extend(sous_dossiers);
+        }
+        p.dedans = tout.then_some(dedans);
+        if !tout {
+            p.sur.1 = instantane.octets;
         }
         let seul = trop_gros.filter(|_| tires.is_empty()).map(|(_, t)| t);
-        total += seul.as_ref().map_or(0, |t| t.octets);
-        for t in tires.into_values().chain(seul) {
-            let mut lus = 0;
-            for m in &t.morceaux {
-                if suivi(p.octets, total).is_break() {
-                    return Err(CoffreError::Annule);
-                }
-                lecteur.tenir();
-                match lecteur.morceau(m) {
-                    Ok(octets) => lus += octets.len() as u64,
+        let mut tires: Vec<Tire> = tires.into_values().chain(seul).collect();
+        // Du plus petit tirage au plus grand : les derniers laissent la place.
+        let permis = permis.saturating_sub(lecteur.lus());
+        let mut lectures = ranger(&lecteur, &tires);
+        while tires.len() > 1 && lectures.iter().map(|l| l.fin - l.debut).sum::<u64>() > permis {
+            tires.truncate(tires.len() - tires.len().div_ceil(10));
+            lectures = ranger(&lecteur, &tires);
+        }
+        let total = tires.iter().map(|t| t.octets).sum();
+        // Pour chaque fichier : ce qui en est lu, et si tout va bien.
+        let mut etats = vec![(0, true); tires.len()];
+        for l in lectures {
+            if suivi(p.octets, total, lecteur.lus()).is_break() {
+                return Err(CoffreError::Annule);
+            }
+            lecteur.tenir();
+            let tranche = match l.fin {
+                0 => None,
+                fin => lecteur.tranche(l.paquet, l.debut, fin - l.debut).ok(),
+            };
+            for (n, id, place) in l.morceaux {
+                let lu = tranche.as_ref().zip(place).and_then(|(t, place)| {
+                    let ici = (Sorte::Donnees, place);
+                    lecteur.dans_la_tranche(&id, ici, (t, l.debut)).ok()
+                });
+                let lu = match lu {
+                    Some(clair) => Ok(clair.len()),
+                    // Une panne passagère ne compte pas, et il est peut-être rangé ailleurs.
+                    None => {
+                        if place.is_some() && repose.replace(l.paquet) != Some(l.paquet) {
+                            std::thread::sleep(REPOS);
+                        }
+                        lecteur.morceau(&id).map(<[u8]>::len)
+                    }
+                };
+                match lu {
+                    Ok(octets) => {
+                        etats[n].0 += octets as u64;
+                        p.octets += octets as u64;
+                    }
                     Err(e) => {
-                        p.differe(&lecteur, &t.chemin, m, Sorte::Donnees, e)?;
-                        break;
+                        let chemin = etats[n].1.then_some(&tires[n].chemin[..]);
+                        etats[n].1 = false;
+                        p.differe(&lecteur, chemin, &id, Sorte::Donnees, e)?;
                     }
                 }
             }
-            p.fichiers += 1;
-            p.octets += lus;
-            let bon = p
-                .differents
-                .last()
-                .is_none_or(|d| d.chemin != texte(&t.chemin));
+        }
+        for (t, (lus, bon)) in tires.iter().zip(etats) {
             if bon && t.entier.is_some_and(|taille| taille != lus) {
                 p.dire(&t.chemin, "le contenu n'a pas la taille annoncée".into());
             }
         }
+        p.fichiers = tires.len() as u64;
+        p.lus = lecteur.lus();
         Ok(p)
     }
+}
+
+/// Un bout de paquet à lire d'un coup ; `fin` à zéro : rien, l'index ne connaît pas ses
+/// morceaux.
+struct Tranche {
+    paquet: u32,
+    debut: u64,
+    fin: u64,
+    /// Rang du fichier, puis le morceau et sa place.
+    morceaux: Vec<(usize, Empreinte, Option<Place>)>,
+}
+
+/// Ce qu'il faut lire pour ces fichiers, dans l'ordre du disque : lus un par un, ils
+/// feraient relire cent fois les mêmes paquets.
+fn ranger(lecteur: &Lecteur<'_>, tires: &[Tire]) -> Vec<Tranche> {
+    let index = lecteur.index();
+    let mut voulus = Vec::new();
+    for (n, t) in tires.iter().enumerate() {
+        for id in &t.morceaux {
+            let place = index.places(id).find(|(s, _)| *s == Sorte::Donnees);
+            voulus.push((n, *id, place.map(|p| p.1)));
+        }
+    }
+    voulus.sort_by_key(|(_, _, p)| p.map(|p| (p.paquet, p.debut)));
+    let mut tranches: Vec<Tranche> = Vec::new();
+    for v in voulus {
+        let (paquet, debut, fin) = v.2.map_or((u32::MAX, 0, 0), |p| {
+            let debut = u64::from(p.debut);
+            (p.paquet, debut, debut + u64::from(p.taille))
+        });
+        match tranches.last_mut() {
+            Some(t)
+                if t.paquet == paquet
+                    && debut <= t.fin + ECART
+                    && (fin <= t.fin || fin - t.debut <= TRANCHE) =>
+            {
+                t.fin = t.fin.max(fin);
+                t.morceaux.push(v);
+            }
+            _ => tranches.push(Tranche {
+                paquet,
+                debut,
+                fin,
+                morceaux: vec![v],
+            }),
+        }
+    }
+    tranches
 }
 
 fn texte(chemin: &[u8]) -> String {
@@ -165,11 +278,11 @@ impl Preleve {
         }
     }
 
-    /// Un morceau abîmé ou absent. Toute autre erreur vient du disque, et arrête.
+    /// Un morceau abîmé ou absent. Sans `chemin`, ce fichier est déjà dit. Toute autre erreur vient du disque, et arrête.
     fn differe(
         &mut self,
         lecteur: &Lecteur<'_>,
-        chemin: &[u8],
+        chemin: Option<&[u8]>,
         id: &Empreinte,
         sorte: Sorte,
         e: CoffreError,
@@ -191,7 +304,9 @@ impl Preleve {
                 self.paquets.push(p);
             }
         }
-        self.dire(chemin, e.to_string());
+        if let Some(chemin) = chemin {
+            self.dire(chemin, e.to_string());
+        }
         Ok(())
     }
 }

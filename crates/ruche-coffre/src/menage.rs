@@ -23,7 +23,7 @@ use crate::corbeille::{
     CORBEILLE, Calendrier, Jete, Mauvais, contenu, ecrire_mauvais, jour, lire_mauvais, vider,
 };
 use crate::depot::INSTANTANES;
-use crate::fichier::{NIVEAU, noms, sur};
+use crate::fichier::{NIVEAU, noms, refuse, sur};
 use crate::index::{self, FichierIndex, MorceauEcrit, PAR_FICHIER, PaquetEcrit, Place, presents};
 use crate::instantane::Vue;
 use crate::lecteur::Lecteur;
@@ -240,10 +240,7 @@ fn sauf_plein<T>(r: Result<T, CoffreError>) -> Result<Option<T>, CoffreError> {
 pub(crate) fn est_abime(e: &CoffreError) -> bool {
     match e {
         CoffreError::Altere(_) => true,
-        // Secteur mort.
-        CoffreError::Support { cause, .. } => {
-            cause.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error())
-        }
+        CoffreError::Support { cause, .. } => refuse(cause),
         _ => false,
     }
 }
