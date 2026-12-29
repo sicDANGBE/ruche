@@ -70,15 +70,16 @@ impl Essai {
             std::fs::read_dir(&neufs).map_or(0, |d| d.count()) == 0
         });
         let a_part = PathBuf::from(format!("{CGROUP}-reprise"));
-        let restees = std::fs::read_dir(a_part).into_iter().flatten().flatten();
-        // Le groupe des essais, vide, peut rester : lui seul a un point dans son nom.
-        let groupe = |e: &std::fs::DirEntry| e.file_name().to_string_lossy().contains('.');
-        let dedans = |e: std::fs::DirEntry| match groupe(&e) {
-            true => std::fs::read_dir(e.path()).unwrap().flatten().collect(),
-            false => vec![e],
+        let dossiers = |d: PathBuf| {
+            let l = std::fs::read_dir(d).into_iter().flatten().flatten();
+            l.map(|e| e.path()).filter(|p| p.is_dir())
         };
-        let restees = restees.flat_map(dedans);
-        let restees: Vec<_> = restees.filter(|e| e.path().is_dir()).collect();
+        // Le groupe des essais, vide, peut rester : lui seul a un point dans son nom.
+        let restees = dossiers(a_part).flat_map(|d| match d.extension() {
+            Some(_) => dossiers(d).collect(),
+            None => vec![d],
+        });
+        let restees: Vec<_> = restees.collect();
         assert!(restees.is_empty(), "{restees:?}");
     }
 }
