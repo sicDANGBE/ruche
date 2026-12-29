@@ -123,10 +123,10 @@ impl Coffre {
         // Lus avant d'ouvrir l'état : ils le lisent eux-mêmes.
         let (voulus, noms) = (self.horaires_voulus(), self.noms_ici());
         let suivis = self.suivis.lire();
-        let bases = self.bases().unwrap_or_default();
+        let sujets = self.sujets().unwrap_or_default();
         let heure = i64::try_from(maintenant).unwrap_or(i64::MAX);
         let verrouille = self.keyring.is_locked();
-        let essais = self.essais.soucis(&bases, verrouille, heure);
+        let essais = self.essais.soucis(&sujets, verrouille, heure);
         let abimes = self.abimes(&noms, maintenant);
         let machine = self.ici_id().ok();
         let seule = !self.state.en_cluster();
@@ -274,7 +274,7 @@ impl Coffre {
         );
         dire(
             "W1689",
-            "bases sans essai de restauration depuis deux semaines",
+            "copies sans essai de restauration depuis deux semaines",
             &essais.sans,
             "",
             "réglez ce qui est dit, ou lancez-en un : `ruche sauvegarde essayer <service> -n <namespace>`",

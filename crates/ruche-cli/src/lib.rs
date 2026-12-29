@@ -1252,14 +1252,15 @@ pub enum SauvegardeAction {
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: String,
     },
-    /// Recharge la dernière copie d'une base, à part, et compare.
+    /// Essaie la dernière copie d'un service, à part.
     ///
-    /// La base est relancée sans réseau, sur des volumes neufs, avec l'export de la copie ;
-    /// puis exportée à nouveau. Le service et ses volumes ne sont pas touchés, et tout est
-    /// effacé à la fin. Ruche le fait seul une fois par semaine : `ruche sauvegarde` montre
-    /// le dernier. Une copie ou une restauration qui commence l'arrête.
+    /// Une base (un `export` dans `[sauvegarde]`, et un `[load]`) est relancée sans réseau,
+    /// sur des volumes neufs, avec l'export de la copie, puis exportée à nouveau et comparée.
+    /// Pour un service copié par ses fichiers, une part en est relue et comparée.
     ///
-    /// Il faut un `export` dans `[sauvegarde]`, et un `[load]`.
+    /// Le service et ses volumes ne sont pas touchés, et tout est effacé à la fin. Ruche le
+    /// fait seul une fois par semaine : `ruche sauvegarde` montre le dernier. Une copie ou
+    /// une restauration qui commence l'arrête.
     #[command(after_help = "Exemples :
   sudo ruche sauvegarde essayer base -n maison/site
   sudo ruche sauvegarde essayer base -n maison/site --depuis usb")]

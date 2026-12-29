@@ -7,8 +7,9 @@
 //! pas dans le dépôt.
 //!
 //! Chaque semaine, une part des fichiers de chaque service est récupérée et comparée à ce
-//! que la copie annonce. Ce qui est abîmé est repris d'un autre disque, puis le ménage
-//! range l'ancien. Copies, ménage et restaurations passent toujours devant.
+//! que la copie annonce : [`super::essai`] en choisit le moment. Ce qui est abîmé est repris
+//! d'un autre disque, puis le ménage range l'ancien. Copies, ménage, restaurations et essais
+//! passent toujours devant.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -304,10 +305,10 @@ pub(super) struct EssaiFichiers {
     /// Fichiers et octets comparés ; aucun : la copie est un export.
     pub(super) fichiers: u64,
     pub(super) octets: u64,
+    /// Taille de tous les fichiers de la copie.
+    pub(super) sur: u64,
     /// Ceux qui ne correspondent pas. Leurs noms n'en sortent pas.
     pub(super) differents: u64,
-    /// Semaine de cet essai.
-    semaine: i64,
 }
 
 /// Gardé d'une nuit à l'autre.
@@ -372,16 +373,37 @@ impl Relectures {
         siens.into_iter().any(|(_, e)| e.differents > 0)
     }
 
-    /// Semaine du dernier essai de ce service.
-    fn essaye(&self, disque: &str, service: &str) -> Option<i64> {
-        let c = self.carnet();
-        Some(c.essais.get(disque)?.get(service)?.semaine)
-    }
-
     /// Dernier essai des fichiers de chaque service, par disque.
-    #[allow(dead_code)] // Pour la colonne ESSAI.
     pub(super) fn essais(&self) -> BTreeMap<String, BTreeMap<String, EssaiFichiers>> {
         self.carnet().essais.clone()
+    }
+
+    /// Retient un essai, et ce que la nuit suivante doit réparer.
+    pub(super) fn garder_essai(
+        &self,
+        disque: &str,
+        depot: Option<String>,
+        service: &str,
+        essai: EssaiFichiers,
+        suspects: Vec<Empreinte>,
+    ) {
+        self.changer(|c| {
+            if let Some(depot) = depot.filter(|_| !suspects.is_empty()) {
+                let suivi = c.depots.entry(format!("{disque}/{depot}"));
+                suivi.or_default().suspects.extend(suspects);
+            }
+            let siens = c.essais.entry(disque.to_owned()).or_default();
+            siens.insert(service.to_owned(), essai);
+        });
+    }
+
+    /// Oublie les essais des services qui n'ont plus de fichiers à essayer ici.
+    pub(super) fn oublier_essais(&self, garder: impl Fn(&str) -> bool) {
+        self.changer(|c| {
+            for siens in c.essais.values_mut() {
+                siens.retain(|s, _| garder(s));
+            }
+        });
     }
 }
 
@@ -407,12 +429,6 @@ pub(super) enum Etape {
 /// Jour d'une nuit, compté depuis 1970. Une machine éteinte à cette heure rattrape ensuite.
 fn jour(maintenant: i64) -> i64 {
     (maintenant - DEBUT).div_euclid(JOUR)
-}
-
-/// Semaine de l'essai d'un service : tous ne tombent pas le même jour.
-pub(super) fn semaine(jour: i64, disque: &str, service: &str) -> i64 {
-    let e = Empreinte::de(format!("{disque} {service}").as_bytes());
-    (jour + i64::from(e.octets()[0] % 7)).div_euclid(7)
 }
 
 /// Personne ne peut deviner ce qui sera regardé.
@@ -515,13 +531,11 @@ impl Coffre {
         if ruche_api::Sealer::is_locked(&*self.keyring) {
             return tout.max(Etape::Ratee);
         }
-        let essais = self.essayer_les_fichiers(d, &sien, ici, jour).await;
-        tout.max(essais)
-            .max(self.soigner(d, &sien, ici, jour).await)
+        tout.max(self.soigner(d, &sien, ici, jour).await)
     }
 
     /// Dépôt où cette machine copie sur ce disque, s'il est déjà écrit.
-    fn depot_soigne(&self, d: &DisqueSpec) -> Option<String> {
+    pub(super) fn depot_soigne(&self, d: &DisqueSpec) -> Option<String> {
         let ici = self.ici_id().ok()?;
         let f = Fiche::de(&self.state.read(), d, ici);
         (f.id.is_some() && f.machine == ici).then(|| nom_depot(ici, f.numero))
@@ -553,8 +567,9 @@ impl Coffre {
         Ok(depots)
     }
 
-    /// Rend la main quand quelqu'un a besoin de ce disque, ou que Ruche s'arrête.
-    /// `permis` : lectures qui sont les nôtres. `menage` : le regarder aussi.
+    /// Rend la main quand quelqu'un a besoin de ce disque, ou que Ruche s'arrête. Un essai de
+    /// restauration passe avant la nuit, même sans lire : il occupe déjà la machine. `permis` :
+    /// lectures qui sont les nôtres ; seul un essai en a. `menage` : le regarder aussi.
     async fn derange(&self, disque: &str, permis: usize, menage: bool) {
         let acces = self.menages.acces(disque);
         let mut arret = self.arret.subscribe();
@@ -564,7 +579,8 @@ impl Coffre {
             let pris = *arret.borrow_and_update()
                 || *veulent.borrow_and_update() > permis
                 || (menage && *range.borrow_and_update())
-                || self.occupation().is_some();
+                || self.occupation().is_some()
+                || (permis == 0 && self.essais.en_cours());
             if pris {
                 return;
             }
@@ -702,97 +718,43 @@ impl Coffre {
         suite
     }
 
-    /// Une fois par semaine, une part des fichiers de chaque service copié sur ce disque.
-    async fn essayer_les_fichiers(
-        &self,
-        d: &DisqueSpec,
-        depot: &str,
-        ici: bool,
-        jour: i64,
-    ) -> Etape {
-        let disque = d.name.as_str();
-        let suivis = self.suivis.lire();
-        let copies = suivis.iter().filter(|(_, s)| {
-            let sien = s.get(disque);
-            sien.is_some_and(|s| s.bonne.is_some())
-        });
-        let services: Vec<String> = copies.map(|(s, _)| s.clone()).collect();
-        self.relectures.changer(|c| {
-            if let Some(e) = c.essais.get_mut(disque) {
-                e.retain(|s, _| services.contains(s));
-            }
-        });
-        let max = match (&d.lieu, ici) {
-            (Lieu::S3 { .. }, _) => ESSAI_S3,
-            (_, true) => ESSAI,
-            (_, false) => ESSAI_LOIN,
-        };
-        for s in services {
-            let semaine = semaine(jour, disque, &s);
-            if self.relectures.essaye(disque, &s) == Some(semaine) {
-                continue;
-            }
-            if self.est_pris(disque).await {
-                return Etape::Remise;
-            }
-            match self.essayer_fichiers(d, &s, max).await {
-                Ok((mut essai, suspects)) => {
-                    essai.semaine = semaine;
-                    if essai.differents > 0 {
-                        ruche_journal::warn!(
-                            "{s} : {} fichier(s) récupéré(s) de « {disque} » ne sont pas ceux que la copie annonce",
-                            essai.differents
-                        );
-                    }
-                    self.relectures.changer(|c| {
-                        let suivi = c.depots.entry(format!("{disque}/{depot}"));
-                        suivi.or_default().suspects.extend(suspects);
-                        let siens = c.essais.entry(disque.to_owned()).or_default();
-                        siens.insert(s, essai);
-                    });
-                }
-                Err(e) if e.code == interrompue().code => return Etape::Remise,
-                Err(e) => {
-                    ruche_journal::warn!("{s} : fichiers de « {disque} » pas comparés : {e}");
-                    if e.passager() || e.code != "R1728" {
-                        return Etape::Ratee;
-                    }
-                    // La copie elle-même ne se lit pas : à soigner, et à dire.
-                    let essai = EssaiFichiers {
-                        fait: secondes(std::time::SystemTime::now()),
-                        differents: 1,
-                        semaine,
-                        ..EssaiFichiers::default()
-                    };
-                    self.relectures.changer(|c| {
-                        let siens = c.essais.entry(disque.to_owned()).or_default();
-                        siens.insert(s, essai);
-                    });
-                }
-            }
-        }
-        Etape::Finie
-    }
-
     /// Récupère une part des fichiers de la dernière copie d'un service sur ce disque, et
-    /// les compare à ce que la copie annonce, jamais au volume. `max` octets ou 3 % au plus.
-    /// Rend aussi les paquets à regarder de près. Laisse la place dès que quelqu'un la veut.
+    /// les compare à ce que la copie annonce, jamais au volume. 3 % au plus, et moins s'il
+    /// est loin. Rend aussi les paquets à regarder de près. Laisse la place dès que quelqu'un
+    /// la veut. Sans copie de fichiers, `copie` est vide.
     pub(super) async fn essayer_fichiers(
         &self,
         d: &DisqueSpec,
         service: &str,
-        max: u64,
+        maintenant: i64,
     ) -> Result<(EssaiFichiers, Vec<Empreinte>), Echec> {
+        let max = match (
+            &d.lieu,
+            self.disques_ici().iter().any(|(n, _)| *n == d.name),
+        ) {
+            (Lieu::S3 { .. }, _) => ESSAI_S3,
+            (_, true) => ESSAI,
+            (_, false) => ESSAI_LOIN,
+        };
         let depuis = Depuis {
             disque: d.clone(),
             depot: Ou::Ici,
             avant: None,
         };
         let mut essai = EssaiFichiers {
-            fait: secondes(std::time::SystemTime::now()),
+            fait: u64::try_from(maintenant).unwrap_or(0),
             ..EssaiFichiers::default()
         };
-        let mut e = self.relire(&depuis, Usage::Lire, vec![], None).await?;
+        let ceder = async || {
+            tokio::select! {
+                () = self.derange(d.name.as_str(), 1, false) => interrompue(),
+                pourquoi = self.ceder() => Echec::new(&interrompue().code, pourquoi),
+            }
+        };
+        let mut e = tokio::select! {
+            r = self.relire(&depuis, Usage::Lire, vec![], None) => r?,
+            pourquoi = ceder() => return Err(pourquoi),
+        };
         let mener = async {
             let copies = lister(&mut e, service).await?.0;
             // Un export est rechargé à part : ce ne sont pas des fichiers.
@@ -816,6 +778,7 @@ impl Coffre {
                     Ok(Nouvelle::Preleve(p)) => {
                         (essai.fichiers, essai.octets) = (p.fichiers, p.octets);
                         essai.differents = p.differents.len() as u64;
+                        essai.sur = p.sur.1;
                         return Ok(p.paquets);
                     }
                     r => return Err(refus(r)),
@@ -824,7 +787,7 @@ impl Coffre {
         };
         let fait = tokio::select! {
             r = mener => r,
-            () = self.derange(d.name.as_str(), 1, false) => Err(interrompue()),
+            pourquoi = ceder() => Err(pourquoi),
         };
         e.sortir().await;
         fait.map(|suspects| (essai, suspects))
@@ -874,6 +837,7 @@ impl Coffre {
         }
         let restent: Vec<Abimee> = soin.restent.into_iter().map(Abimee::from).collect();
         let change = restent != suivi.restent;
+        let mut refaire = vec![];
         self.relectures.changer(|c| {
             let s = c.depots.entry(cle).or_default();
             if !soin.reste {
@@ -893,9 +857,13 @@ impl Coffre {
                 && (soin.repris > 0 || !suivi.suspects.is_empty())
                 && let Some(e) = c.essais.get_mut(disque)
             {
-                e.retain(|_, e| e.differents == 0);
+                let repares = e.extract_if(.., |_, e| e.differents > 0);
+                refaire.extend(repares.map(|(service, _)| service));
             }
         });
+        for service in &refaire {
+            self.essais.refaire(service);
+        }
         // Il range l'ancien paquet, ou cesse d'effacer les copies d'avant.
         if soin.repris > 0 || change {
             self.demander_menage(&d.name, true);

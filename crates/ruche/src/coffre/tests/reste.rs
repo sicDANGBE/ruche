@@ -119,6 +119,9 @@ impl Essais {
     /// Tout est là, et rien ne traîne.
     async fn tout(&self) {
         self.arrivee().await;
+        // La note oublie le reste d'abord, puis l'atelier s'efface, sous le même tour : une
+        // coupure entre les deux ne perd rien. Qui prend le tour ensuite ne voit plus rien.
+        let _tour = self.coffre.file("service m/site").lock_owned().await;
         assert_eq!(self.videos(), VIDEOS);
         assert!(!self.hote.volumes.join("m_site/.suite").exists());
         let note = Notes::new(self.local.clone()).lire("m/site").unwrap();

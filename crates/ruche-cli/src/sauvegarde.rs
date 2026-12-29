@@ -107,17 +107,44 @@ fn case(c: &Value) -> String {
     format!("{quoi} ({})", printable(text(&c["disque"])))
 }
 
+/// Au-delà, un essai réussi ne dit plus que la copie d'aujourd'hui est bonne.
+const RECENT: u64 = 8 * 24 * 3600;
+
+/// « ✓ hier 03:00 », sans le signe s'il a plus de 8 jours.
+fn reussi(e: &Value, maintenant: &jiff::Zoned) -> String {
+    let a = e["a"].as_u64().unwrap_or_default();
+    let limite = a.saturating_add(RECENT);
+    let recent = maintenant.timestamp().as_second() < limite.cast_signed();
+    format!(
+        "{}{}",
+        if recent { "✓ " } else { "" },
+        moment(a, maintenant)
+    )
+}
+
 /// Le dernier essai de restauration dans sa case. Rien pour ce qui ne s'essaie pas.
 fn essai(e: &Value) -> String {
-    let quand = e["a"].as_u64().unwrap_or_default();
-    let quand = moment(quand, &jiff::Zoned::now());
+    let maintenant = jiff::Zoned::now();
+    let quand = moment(e["a"].as_u64().unwrap_or_default(), &maintenant);
+    let bon = reussi(e, &maintenant);
     match text(&e["resultat"]) {
         "" => "-".into(),
-        "identique" => format!("✓ {quand}, contenu identique"),
+        "identique" => format!("{bon}, contenu identique"),
         "different" if e["mauvais"] == true => format!("⚠ {quand}, contenu différent"),
-        "different" => format!("✓ {quand}, rechargée"),
+        "different" => format!("{bon}, rechargée"),
         "echec" => format!("✗ {quand}, échec"),
+        "fichiers" if e["mauvais"] == true => format!("⚠ {quand}, fichiers abîmés"),
+        "fichiers" => format!("{bon}, {}", part(e)),
         _ => "pas encore".into(),
+    }
+}
+
+/// « 7 Gio sur 212 Gio » : ce qui a été relu dans une copie de fichiers.
+fn part(e: &Value) -> String {
+    let taille = |n: &str| e[n].as_u64().unwrap_or_default();
+    match (taille("octets"), taille("sur")) {
+        (_, 0) => "aucun fichier dans la copie".into(),
+        (o, sur) => format!("{} sur {}", human(o), human(sur)),
     }
 }
 
@@ -510,7 +537,7 @@ pub(crate) async fn essayer(
     projet: &str,
     depuis: Option<&Name>,
 ) -> ExitCode {
-    eprintln!("Recharge de la copie à part, sans réseau : le service n'est pas touché…");
+    eprintln!("Essai de la copie à part : le service n'est pas touché…");
     let chemin = format!("/v1/sauvegarde/essayer/{projet}/{service}");
     match call(api, "POST", &chemin, json!({ "depuis": depuis })).await {
         Ok(v) => {
@@ -532,6 +559,29 @@ fn essaye(v: &Value) -> (String, bool) {
     let raison = mot("raison");
     if v["resultat"] == "reporte" {
         return (format!("↳ {service} : pas essayée : {raison}\n"), false);
+    }
+    if v["resultat"] == "fichiers" {
+        let disques = v["disques"].as_array().into_iter().flatten();
+        let dits = disques.map(|d| {
+            let ou = printable(text(&d["disque"]));
+            let quoi = match d["prise"].as_u64() {
+                Some(t @ 1..) => format!("copie du {} (« {ou} »)", jour(t)),
+                _ => format!("copie de « {ou} »"),
+            };
+            let n = d["fichiers"].as_u64().unwrap_or_default();
+            match (d["mauvais"] == true, n) {
+                (false, _) => format!(
+                    "✓ {service} : {quoi} relue, {n} fichier(s) comparés, {}\n",
+                    part(d)
+                ),
+                (true, 0) => format!("✗ {service} : la {quoi} ne se lit pas\n"),
+                (true, _) => format!(
+                    "⚠ {service} : {quoi} abîmée, {} fichier(s) sur {n} comparés\n  ↳ la prochaine nuit la répare, si un autre disque a ce qui manque\n",
+                    d["differents"]
+                ),
+            }
+        });
+        return (dits.collect(), v["mauvais"] == false);
     }
     let quoi = match v["prise"].as_u64() {
         Some(t @ 1..) => format!("copie du {} (« {} »)", jour(t), mot("disque")),
@@ -787,6 +837,19 @@ mod tests {
             "{t}"
         );
         assert!(ligne(vu("echec", true)).ends_with("échec"));
+        let fichiers = |mauvais: bool, a: i64| {
+            json!({ "resultat": "fichiers", "a": a, "octets": 7u64 << 30,
+            "sur": 212u64 << 30, "mauvais": mauvais })
+        };
+        let t = ligne(fichiers(false, maintenant));
+        assert!(
+            t.contains("  ✓ ") && t.ends_with(", 7 Gio sur 212 Gio"),
+            "{t}"
+        );
+        assert!(ligne(fichiers(true, maintenant)).contains("⚠"));
+        // Réussi, mais il y a plus de 8 jours : il ne rassure plus.
+        let jours = |n: i64| ligne(fichiers(false, maintenant - n * 86_400 + 60));
+        assert!(jours(8).contains('✓') && !jours(9).contains('✓'));
         let t = ligne(json!({ "resultat": "jamais", "prochain": 1_800_000_000 }));
         assert!(
             t.contains("pas encore (coffre)  -") && t.contains("  pas encore\n"),
@@ -825,6 +888,22 @@ mod tests {
             assert!(t.starts_with(signe) && t.contains("pourquoi"), "{t}");
             assert_eq!(bon, voulu, "{t}");
         }
+        let f = |mauvais: bool, n: u64| {
+            json!({ "disque": "usb", "prise": 1_800_000_000, "fichiers": n, "octets": 2048,
+                "sur": 4096, "differents": 1, "mauvais": mauvais })
+        };
+        let v = |disques: Vec<Value>| {
+            let mauvais = disques.iter().any(|d| d["mauvais"] == true);
+            json!({ "service": "m/site", "resultat": "fichiers", "mauvais": mauvais, "disques": disques })
+        };
+        let (t, bon) = essaye(&v(vec![f(false, 3)]));
+        assert!(
+            bon && t.ends_with("3 fichier(s) comparés, 2 Kio sur 4 Kio\n"),
+            "{t}"
+        );
+        let (t, bon) = essaye(&v(vec![f(false, 3), f(true, 3), f(true, 0)]));
+        let signes: String = t.lines().filter_map(|l| l.chars().next()).collect();
+        assert!(!bon && signes == "✓⚠ ✗", "{t}");
     }
 
     #[test]

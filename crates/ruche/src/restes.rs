@@ -216,6 +216,11 @@ mod tests {
             "lost+found/x",
             "sauvegarde/data",
             "b_site_base/.efface-data-1",
+            // Restaurations et essais : en préparation, remplacés, à effacer, en route.
+            "_neufs/b_site_base/3/data",
+            "_gardes/b_site_base/1/data",
+            "_corbeille/17-0/data",
+            "b_site_base/.suite/1/data",
         ] {
             std::fs::create_dir_all(d.path().join(p)).unwrap();
         }
@@ -227,6 +232,10 @@ mod tests {
             .iter()
             .map(|v| format!("{}:{}:{}", v.namespace, v.service, v.volume));
         assert_eq!(vus.collect::<Vec<_>>(), ["b:seul:deux", "b/site:base:data"]);
+        finir(d.path());
+        for reste in ["_neufs/b_site_base/3/data", "b_site_base/.suite/1/data"] {
+            assert!(d.path().join(reste).is_dir());
+        }
     }
 
     #[test]

@@ -2314,7 +2314,8 @@ impl Coffre {
     pub fn tableau(&self) -> Vec<Value> {
         let suivi = self.suivis.lire();
         // Lues avant d'ouvrir l'état : elles le lisent elles-mêmes.
-        let bases = self.bases().unwrap_or_default();
+        let sujets = self.sujets().unwrap_or_default();
+        let fichiers = self.relectures.essais();
         let maintenant = i64::try_from(secondes(SystemTime::now())).unwrap_or(i64::MAX);
         let voulues = self.horaires_voulus();
         let quand = |service: &str, l: &mut Value| {
@@ -2379,8 +2380,8 @@ impl Coffre {
             l["sur"] = json!(porteur.nom.filter(|_| !porteur.ici));
             l["perdue"] = json!(porteur.perdue);
             l["restaurable"] = json!(self.annulable(&nom));
-            if let Some((_, disques)) = bases.get(&nom) {
-                l["essai"] = self.essais.montrer(&nom, disques, maintenant);
+            if let Some(sujet) = sujets.get(&nom) {
+                l["essai"] = self.essais.montrer(&nom, sujet, &fichiers, maintenant);
             }
             [l["reste"], l["manques"]] = self.reste_json(&nom);
             lignes.push(l);

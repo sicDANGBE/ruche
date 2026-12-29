@@ -35,9 +35,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   absent, Ruche recommence après 15 min, 30 min, 1 h, puis toutes les 2 h, et dès que le disque est
   remonté. Un service à `arret = true` n'est jamais arrêté pour un disque absent.
   [Référence](docs/reference-sauvegarde.md#à-heure-fixe).
-- **Ruche essaie seul les copies de vos bases** : une fois par semaine, la dernière copie de chaque base qui a
+- **Ruche essaie seul vos copies** : une fois par semaine, la dernière copie de chaque base qui a
   un `export` et un `[load]` est rechargée dans une instance à part, sans réseau, exportée à nouveau et
-  comparée. Le service n'est pas touché. Colonne ESSAI de `ruche sauvegarde` ; `R1687`, `W1688` et
+  comparée ; d'un service copié par ses fichiers, une part est relue. Le service n'est pas touché. Colonne ESSAI de `ruche sauvegarde` ; `R1687`, `W1688` et
   `W1689` disent une copie qui ne se recharge pas, qui diffère, ou pas essayée depuis deux semaines.
   `ruche sauvegarde essayer <service>` en lance un tout de suite.
   [Référence](docs/reference-sauvegarde.md#lessai-de-chaque-semaine).

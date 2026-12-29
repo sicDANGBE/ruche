@@ -1,6 +1,6 @@
 //! La relecture de nuit vue du démon : ce qui est relu, réparé, dit, et qui passe devant.
 
-use super::super::relecture::{Etape, semaine};
+use super::super::relecture::Etape;
 use super::super::service::{Coffre, Delais, Lanceur};
 use super::horaire::Fausse;
 use super::loin::Deux;
@@ -34,7 +34,7 @@ fn abimer(octets: &mut [u8]) {
 }
 
 /// Un secteur change sous le plus gros paquet.
-fn gater(depot: &Path) -> PathBuf {
+pub(super) fn gater(depot: &Path) -> PathBuf {
     let f = donnees(depot).pop().unwrap();
     let mut o = std::fs::read(&f).unwrap();
     abimer(&mut o);
@@ -42,7 +42,7 @@ fn gater(depot: &Path) -> PathBuf {
     f
 }
 
-fn codes(c: &Coffre, code: &str) -> Vec<String> {
+pub(super) fn codes(c: &Coffre, code: &str) -> Vec<String> {
     let siens = c.problemes().into_iter().filter(|p| p["code"] == code);
     siens
         .map(|p| format!("{} : {}", p["titre"], p["detail"]))
@@ -57,7 +57,7 @@ async fn mois(c: &Coffre, de: i64) {
 }
 
 /// Un ménage, demandé par une réparation, passe devant : la nuit reprend après.
-async fn attendre_nuit(c: &Coffre, jour: i64) {
+pub(super) async fn attendre_nuit(c: &Coffre, jour: i64) {
     for _ in 0..200 {
         if c.nuit(jour).await == Etape::Finie {
             return;
@@ -79,24 +79,24 @@ async fn range(f: &Path) {
 }
 
 impl Essais {
-    fn page(&self) -> PathBuf {
+    pub(super) fn page(&self) -> PathBuf {
         self.hote.volumes.join("m_site/v/page")
     }
 
-    async fn remplir(&self, sauvegarde: &str, taille: usize) {
+    pub(super) async fn remplir(&self, sauvegarde: &str, taille: usize) {
         self.service("site", "exemple.org/site", sauvegarde).await;
         std::fs::create_dir_all(self.page().parent().unwrap()).unwrap();
         std::fs::write(self.page(), hasard(taille)).unwrap();
         self.tout_copier().await;
     }
 
-    async fn tout_copier(&self) {
+    pub(super) async fn tout_copier(&self) {
         for f in self.coffre.copier(&cle_de("site")).await.unwrap() {
             f.resultat.unwrap();
         }
     }
 
-    fn regle(&self, delais: Delais) -> Arc<Coffre> {
+    pub(super) fn regle(&self, delais: Delais) -> Arc<Coffre> {
         let ici = ici(&self.env, &self.local, &self.audit);
         let hote = Box::new(self.hote.clone());
         let (state, ring) = (self.env.state.clone(), self.env.ring.clone());
@@ -162,10 +162,7 @@ async fn receiver_rereads_and_the_source_repairs() {
     d.a.service("site", "exemple.org/site", vers).await;
     std::fs::write(d.page(), hasard(9_000_000)).unwrap();
     d.a.tout_copier().await;
-    // Deux nuits d'une même semaine : l'essai des fichiers n'y est pour rien.
-    let semaine = |j| semaine(j, "loin", "m/site");
-    let nuit = (JOUR..).find(|j| semaine(*j) == semaine(*j + 1)).unwrap();
-    attendre_nuit(&d.a.coffre, nuit).await;
+    attendre_nuit(&d.a.coffre, JOUR).await;
     let f = gater(&d.depot());
     let nom = f.file_name().unwrap().to_str().unwrap().to_owned();
     let avant = donnees(&d.depot()).len();
@@ -182,7 +179,7 @@ async fn receiver_rereads_and_the_source_repairs() {
             .join(format!("corbeille/.relus/data/{}/{nom}", &nom[..2]))
             .exists()
     );
-    attendre_nuit(&d.a.coffre, nuit + 1).await;
+    attendre_nuit(&d.a.coffre, JOUR + 1).await;
     assert_eq!(codes(&d.a.coffre, "W1690"), [""; 0]);
     assert!(donnees(&d.depot()).len() > avant);
     range(&f).await;
@@ -269,12 +266,10 @@ async fn s3_is_sampled_and_repaired() {
     let l = Loin::new().await;
     let vers = "[sauvegarde]\nvers = [\"coffre\", \"loin\"]\n";
     l.e.remplir(vers, 5_000_000).await;
-    let semaine = |j| semaine(j, "loin", "m/site");
-    let nuit = (JOUR..).find(|j| semaine(*j) == semaine(*j + 1)).unwrap();
-    attendre_nuit(&l.e.coffre, nuit).await;
-    // Une nuit sans essai des fichiers : ce que la référence annonce.
+    attendre_nuit(&l.e.coffre, JOUR).await;
+    // Ce que la référence annonce.
     l.faux.recues();
-    attendre_nuit(&l.e.coffre, nuit + 1).await;
+    attendre_nuit(&l.e.coffre, JOUR + 1).await;
     let requetes = l.faux.recues();
     let combien = |m: &str| requetes.iter().filter(|r| r.methode == m).count();
     // Le verrou : posé, puis rendu.
@@ -292,7 +287,7 @@ async fn s3_is_sampled_and_repaired() {
         let v = gros.unwrap().1.last_mut().unwrap();
         abimer(v.octets.as_mut().unwrap());
     }
-    attendre_nuit(&l.e.coffre, nuit + 2).await;
+    attendre_nuit(&l.e.coffre, JOUR + 2).await;
     assert_eq!(codes(&l.e.coffre, "W1690"), [""; 0]);
     let d = tempfile::tempdir().unwrap();
     l.faux
@@ -302,33 +297,35 @@ async fn s3_is_sampled_and_repaired() {
     assert_eq!(lu, std::fs::read(l.e.page()).unwrap());
 }
 
-/// Chaque semaine, des fichiers sont comparés à ce que la copie annonce : le volume, lui, a
-/// changé, et ce n'est pas une erreur. Un export n'en est pas.
+/// Un essai de restauration occupe déjà la machine : la nuit attend, et celle en cours lui
+/// laisse la place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn files_are_sampled_every_week() {
+async fn trial_goes_before_the_night() {
     let e = Essais::new().await;
-    e.remplir("[sauvegarde]\nvers = [\"coffre\"]\n", 100_000)
+    let [dedans, va] = e.lente().await;
+    e.remplir("[sauvegarde]\nvers = [\"coffre\"]\n", 40_000_000)
         .await;
-    e.export("base", "echo données").await;
-    e.copier("base").await.unwrap();
-    std::fs::write(e.page(), "modifié").unwrap();
-    attendre_nuit(&e.coffre, JOUR).await;
-    let essais = |c: &Coffre| c.relectures.essais()["coffre"].clone();
-    let premier = essais(&e.coffre);
-    let site = &premier["m/site"];
-    assert_eq!(
-        (site.fichiers, site.octets, site.differents),
-        (1, 100_000, 0)
-    );
-    assert_eq!(premier["m/base"].fichiers, 0);
-    // Le lendemain ou la semaine d'après.
-    e.tout_copier().await;
-    attendre_nuit(&e.coffre, JOUR).await;
-    assert_eq!(essais(&e.coffre), premier);
-    attendre_nuit(&e.coffre, JOUR + 7).await;
-    let second = essais(&e.coffre);
-    assert_ne!(second["m/site"].copie, site.copie);
-    assert_eq!(codes(&e.coffre, "W1690"), [""; 0]);
+    e.coffre.nuit(JOUR).await;
+    let c = e.regle(Delais {
+        relecture_debit: 10_000_000,
+        ..delais()
+    });
+    let nuit = tokio::spawn({
+        let c = c.clone();
+        async move { c.nuit(JOUR + 30).await }
+    });
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(!nuit.is_finished());
+    let base = cle_de("base");
+    let (r, ()) = tokio::join!(c.essayer_base(&base, None, 1), async {
+        attendre(|| dedans.exists()).await;
+        assert_eq!(nuit.await.unwrap(), Etape::Remise);
+        assert_eq!(c.nuit(JOUR + 30).await, Etape::Remise);
+        std::fs::write(va, "").unwrap();
+    });
+    assert_eq!(r.unwrap().json()["resultat"], "identique");
+    let c = e.regle(delais());
+    attendre_nuit(&c, JOUR + 30).await;
 }
 
 /// L'heure est celle de l'horloge donnée : une nuit par jour, et trente jours sans relire

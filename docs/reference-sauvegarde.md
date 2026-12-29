@@ -445,6 +445,7 @@ $ sudo ruche sauvegarde
 SERVICE           COPIE LOCALE                 COPIE AILLEURS  ESSAI
 ruche/machine     2026-12-28 à 03:00 (coffre)  -               -
 maison/site/base  2026-12-28 à 03:01 (coffre)  -               ✓ hier 11:42, contenu identique
+maison/site/docs  2026-12-28 à 03:02 (coffre)  -               ✓ hier 16:05, 1 Gio sur 42 Gio
 maison/site/web   -                            -               -
   ⚠ aucune sauvegarde : ses données ne sont copiées nulle part
 ```
@@ -453,7 +454,8 @@ maison/site/web   -                            -               -
   un stockage S3 ou un serveur NFS. Les disques ne sont pas lus : c'est ce que Ruche sait de ses dernières copies.
 - `⚠ incomplète`, `⚠ échec` : la dernière copie n'est pas sûre ; la ligne dit de quand date la
   dernière bonne, et la suite dit pourquoi. « Nouvel essai » : Ruche recommencera seul à cette heure.
-- « Essai » : la dernière fois que la copie d'une base a été [rechargée à part](#lessai-de-chaque-semaine).
+- « Essai » : la dernière fois que la copie d'une base a été [rechargée à part](#lessai-de-chaque-semaine), ou
+  qu'une part des fichiers a été relue et comparée. `✓` seulement si c'est bon, et depuis moins de 8 jours.
 - **`⚠ aucune sauvegarde`** : ce service a des données, et rien ne les copie. `ruche apply`
   (`W0245`) et `ruche status` le disent aussi. Déclarez un disque avec `defaut = true`, ou
   `[sauvegarde]` dans le service ; si ces données ne comptent pas, `ephemere = true` sur le volume.
@@ -578,19 +580,19 @@ ou plus tard si la machine était éteinte. Rien à régler, et rien ne tourne s
 | sur une autre machine | c'est elle qui relit, sans la clé, et qui laisse à la vôtre le nom des fichiers abîmés |
 | dans un S3 | présence et taille de tout, et 64 Mio relus au hasard ([coût](#dans-un-stockage-s3)) |
 
-- **Chaque semaine**, pour chaque service et chaque disque, des fichiers tirés au sort sont récupérés de la
+- **Chaque semaine**, au moment de [son essai](#lessai-de-chaque-semaine), pour chaque service et chaque disque, des fichiers tirés au sort sont récupérés de la
   dernière copie et comparés à ce qu'elle annonce : 3 % de la copie au plus, et jamais plus de 1 Gio
   (256 Mio depuis une autre machine, 64 Mio depuis un S3). Vos fichiers d'aujourd'hui ne servent pas : ils ont
   le droit d'avoir changé. Un export de base n'est pas concerné.
 - **Vos services d'abord** : 32 Mio par seconde au plus, et jamais plus de la moitié du temps du disque. Une
-  copie, un ménage ou une restauration l'arrêtent en une seconde environ ; elle reprend où elle en était, même après un
+  copie, un ménage, une restauration ou un essai l'arrêtent en une seconde environ ; elle reprend où elle en était, même après un
   redémarrage. À ce débit, 80 To tiennent en 30 jours.
 - **Les anciens dépôts**, d'avant `cle --renouveler`, sont relus aussi, mais jamais réparés.
 - Verrouillé, Ruche relit quand même. Comparer des fichiers et réparer attendent `ruche unlock`.
 
 ### Un disque qui abîme ses copies
 
-Ruche répare seul, la même nuit, si le service est copié sur deux disques. Il reprend de l'autre ce qui
+Ruche répare seul, la nuit suivante, si le service est copié sur deux disques. Il reprend de l'autre ce qui
 manque, et ne l'accepte que si c'est exactement le même contenu. Il écrit le bon bloc, le relit, et
 seulement ensuite le ménage passe l'ancien à la [corbeille](#la-corbeille). Rien n'est effacé avant, et une
 coupure ne fait rien perdre.
@@ -753,14 +755,18 @@ de chaque base qui a un `export` et un `[load]`, et fait la première moitié de
 instance à part, sans réseau, volumes neufs, nouvel export, comparaison. Puis il efface tout. Ni le
 service ni ses volumes ne sont touchés, rien n'est lu ni écrit dans la base en service.
 
+Un service copié par ses fichiers suit le même calendrier : une part en est relue sur chacun de ses
+disques et comparée à ce que la copie annonce ([combien](#la-vérification-des-copies)). Une différence est
+réparée la nuit suivante, puis essayée de nouveau ; sinon, `W1690`.
+
 - **Quand** : toujours au même moment de la semaine, tiré du nom du service. Machine éteinte : au
-  retour, une seule fois. Une base neuve attend son premier moment.
-- **Une base à la fois**, chaque machine pour les siennes. Une copie, une restauration, un arrêt ou une
+  retour, une seule fois. Un service neuf attend son premier moment.
+- **Un service à la fois**, chaque machine pour les siennes. Une copie, une restauration, un arrêt ou une
   mise à jour de Ruche passe devant : l'essai s'arrête et reprend plus tard.
 - **Reporté** s'il ne resterait pas 10 % de la mémoire libre, ou pas assez de disque pour la base une
   seconde fois ; ou si le disque de sauvegarde n'est pas là. Il est retenté après 1 h, puis de moins en
   moins souvent, au moins une fois par jour. Deux semaines sans essai : `W1689`.
-- **Plusieurs disques** : chacun son tour, et d'abord celui dont la copie était mauvaise. Une mauvaise
+- **Une base sur plusieurs disques** : chacun son tour, et d'abord celui dont la copie était mauvaise. Une mauvaise
   copie reste dite tant qu'une autre du même disque n'est pas passée.
 - **Le résultat reste sur cette machine**, avec la durée, pour les 10 derniers. Aucune donnée : des
   tailles et des nombres de lignes.

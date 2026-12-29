@@ -199,10 +199,11 @@ le dit dans `ruche status`. Vérifiez ses données, puis, si c'est voulu :
 ### La copie se recharge-t-elle ?
 
 Une fois par semaine, Ruche recharge la dernière copie de chaque base dans une instance à part, sans
-réseau, l'exporte à nouveau et compare. Il faut un `export` et un `[load]`. Le service n'est pas
-touché. `ruche sauvegarde` montre le résultat, et un échec part dans les alertes.
+réseau, l'exporte à nouveau et compare. Il faut un `export` et un `[load]`. D'un service copié par ses
+fichiers, il en relit une part sur chaque disque. Le service n'est pas touché. `ruche sauvegarde` montre
+le résultat, et un échec part dans les alertes.
 
-Pour ne pas attendre une semaine, après avoir écrit `export` et `[load]` :
+Pour ne pas attendre une semaine :
 
 ```sh
 sudo ruche sauvegarde essayer base -n maison/site
@@ -375,8 +376,8 @@ n'abîme pas celles d'avant.
 
 ## 7. Limites
 
-**Pas encore là** : les essais de restauration automatiques des fichiers. Seules les bases
-[s'essaient](#la-copie-se-recharge-t-elle-), chaque semaine.
+**L'essai de chaque semaine ne lance pas vos applications** : il recharge les bases, et relit une part des
+fichiers.
 
 **Un pirate devenu root efface aussi le disque branché** : gardez-en un débranché, ou copiez aussi
 [sur une autre machine](reference-sauvegarde.md#sur-le-disque-dune-autre-machine).

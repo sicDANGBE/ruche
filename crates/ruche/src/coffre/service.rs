@@ -1273,8 +1273,10 @@ impl Sauvegardes for Coffre {
     ) -> BoxFuture<'static, Result<Value, Value>> {
         Box::pin(async move {
             let maintenant = i64::try_from(secondes(SystemTime::now())).unwrap_or(i64::MAX);
-            let r = Coffre::essayer_base(&self, &service, depuis.as_ref(), maintenant).await;
-            r.map(|e| e.json()).map_err(|e| refusee(&e))
+            let r = self
+                .essayer_service(&service, depuis.as_ref(), maintenant)
+                .await;
+            r.map_err(|e| refusee(&e))
         })
     }
 

@@ -28,8 +28,12 @@ impl Essais {
     }
 
     fn essai_dit(&self) -> Value {
+        self.montre("m/base")
+    }
+
+    fn montre(&self, service: &str) -> Value {
         let l = self.coffre.tableau().into_iter();
-        l.filter(|l| l["service"] == "m/base").collect::<Vec<_>>()[0]["essai"].clone()
+        l.filter(|l| l["service"] == service).collect::<Vec<_>>()[0]["essai"].clone()
     }
 
     /// Le service et son volume n'ont pas bougé, et rien ne traîne.
@@ -42,7 +46,7 @@ impl Essais {
     }
 
     /// Une base dont la recharge attend `va` ; elle dit `dedans`.
-    async fn lente(&self) -> [PathBuf; 2] {
+    pub(super) async fn lente(&self) -> [PathBuf; 2] {
         let f = ["dedans", "va"].map(|n| self.env.dir.path().join(n));
         let load = format!(
             "cat > base; touch {}; while ! test -e {}; do sleep 0.05; done",
@@ -336,8 +340,8 @@ async fn two_weeks_without_a_trial_is_a_warning() {
     base(&e, FIDELE).await;
     e.hote.memoire.store(99, SeqCst);
     let sans = |a: i64| {
-        let bases = e.coffre.bases().unwrap();
-        e.coffre.essais.soucis(&bases, false, a).sans
+        let sujets = e.coffre.sujets().unwrap();
+        e.coffre.essais.soucis(&sujets, false, a).sans
     };
     let h = Fausse::new(NUIT);
     let boucle = e.suivre_essais(&h);
@@ -398,6 +402,9 @@ async fn nothing_to_try() {
         async move { code(coffre.essayer_base(&cle_de(k), None, NUIT).await) }
     };
     assert_eq!(essai("site").await, "R1724");
+    let site = cle_de("site");
+    let sans = e.coffre.essayer_service(&site, None, NUIT);
+    assert_eq!(code(sans.await), "R1726", "pas encore copié");
     assert_eq!(essai("absent").await, "R1726");
     base(&e, FIDELE).await;
     e.mise(NUIT).await;
@@ -410,4 +417,115 @@ async fn nothing_to_try() {
     })
     .await;
     boucle.abort();
+}
+
+/// Des fichiers : une part, comparée à ce que chaque copie annonce, au même calendrier que
+/// les bases. Le volume, lui, a changé, et ce n'est pas une erreur.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_follow_the_same_calendar() {
+    let e = Essais::new().await;
+    let usb = tempfile::tempdir_in("/dev/shm").unwrap();
+    e.declarer_disque("usb", usb.path()).await;
+    let deux = "[sauvegarde]\nvers = [\"coffre\", \"usb\"]\n";
+    e.remplir(deux, 100_000).await;
+    std::fs::write(e.page(), "modifié").unwrap();
+    let h = Fausse::new(NUIT);
+    let boucle = e.suivre_essais(&h);
+    attendre(|| e.local.lire("coffre/essai/m/site").unwrap().is_some()).await;
+    let moment = e.montre("m/site")["prochain"].as_i64();
+    let moment = NUIT + (moment.unwrap() - NUIT).rem_euclid(SEMAINE);
+    h.passe(moment - 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(e.montre("m/site")["resultat"], "jamais");
+    h.passe(moment);
+    attendre(|| e.coffre.relectures.essais().len() == 2).await;
+    attendre(|| e.inscrits() == 1).await;
+    let v = e.montre("m/site");
+    assert_eq!(v["resultat"], "fichiers");
+    assert_eq!(
+        (v["a"].as_i64(), &v["mauvais"]),
+        (Some(moment), &json!(false))
+    );
+    assert_eq!(
+        (&v["octets"], &v["sur"]),
+        (&json!(100_000), &json!(100_000))
+    );
+    h.passe(moment + SEMAINE);
+    attendre(|| e.montre("m/site")["a"] == moment + SEMAINE).await;
+    assert_eq!((e.lances(), e.inscrits()), (0, 2));
+    // Effacé : plus rien à en dire.
+    e.supprimer("site", false).await;
+    attendre(|| e.coffre.relectures.essais().values().all(|s| s.is_empty())).await;
+    boucle.abort();
+}
+
+/// À la demande : chaque disque répond. Abîmée, la copie est réparée la nuit suivante, puis
+/// essayée de nouveau.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damaged_files_are_repaired_then_tried_again() {
+    use super::relecture::{attendre_nuit, codes, gater};
+    let e = Essais::avec_menage().await;
+    let usb = tempfile::tempdir_in("/dev/shm").unwrap();
+    e.declarer_disque("usb", usb.path()).await;
+    let deux = "[sauvegarde]\nvers = [\"coffre\", \"usb\"]\n";
+    e.remplir(deux, 100_000).await;
+    gater(&e.depot());
+    let site = cle_de("site");
+    let v = e.coffre.essayer_service(&site, None, NUIT).await.unwrap();
+    assert_eq!(
+        (&v["resultat"], &v["mauvais"]),
+        (&json!("fichiers"), &json!(true))
+    );
+    let disques = v["disques"].as_array().unwrap();
+    let mauvais = disques.iter().filter(|d| d["mauvais"] == true);
+    assert_eq!(
+        mauvais.map(|d| &d["disque"]).collect::<Vec<_>>(),
+        ["coffre"]
+    );
+    assert_eq!(disques.len(), 2);
+    assert_eq!(e.montre("m/site")["disque"], "coffre", "le mauvais d'abord");
+    assert_eq!(codes(&e.coffre, "W1690").len(), 1);
+    attendre_nuit(&e.coffre, NUIT / JOUR).await;
+    assert!(codes(&e.coffre, "W1690").is_empty());
+    let h = Fausse::new(NUIT + 100);
+    let boucle = e.suivre_essais(&h);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.passe(NUIT + 400);
+    let bon = |d: &str| {
+        let tous = e.coffre.relectures.essais();
+        tous.get(d)
+            .and_then(|s| Some(s.get("m/site")?.differents == 0))
+            == Some(true)
+    };
+    attendre(|| bon("coffre") && bon("usb")).await;
+    boucle.abort();
+}
+
+/// Une copie qui commence passe avant : ce qui n'a pas été comparé le sera ensuite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_trial_gives_way_to_a_copy() {
+    let e = Essais::new().await;
+    e.remplir("[sauvegarde]\nvers = [\"coffre\"]\n", 1000).await;
+    for n in 0..300 {
+        let gros = e.page().with_file_name(n.to_string());
+        std::fs::write(gros, format!("{n}").repeat(40_000)).unwrap();
+    }
+    e.tout_copier().await;
+    let c = e.regle(Delais {
+        relecture_debit: 1000,
+        ..delais()
+    });
+    let site = cle_de("site");
+    let (v, ()) = tokio::join!(c.essayer_service(&site, None, NUIT), async {
+        attendre(|| c.essais.en_cours()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _copie = c.occuper();
+        attendre(|| !c.essais.en_cours()).await;
+        let r = c.essayer_service(&site, None, NUIT).await.unwrap();
+        assert_eq!(r["resultat"], "reporte");
+    });
+    let v = v.unwrap();
+    assert_eq!(v["resultat"], "reporte");
+    assert!(v["raison"].as_str().unwrap().contains("passe avant"), "{v}");
+    assert!(c.relectures.essais().values().all(|s| s.is_empty()));
 }
