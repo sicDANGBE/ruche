@@ -31,9 +31,10 @@ fn empreinte(s: Snapshot) -> String {
         .collect()
 }
 
-const JOURNAUX: [&str; 2] = [
+const JOURNAUX: [&str; 3] = [
     include_str!("niveaux/1.journal"),
     include_str!("niveaux/2.journal"),
+    include_str!("niveaux/3.journal"),
 ];
 
 #[test]
@@ -71,6 +72,7 @@ fn state_from_level_1_is_still_read() {
     let etats = [
         include_str!("niveaux/1.etat.json"),
         include_str!("niveaux/2.etat.json"),
+        include_str!("niveaux/3.etat.json"),
     ];
     for (etat, journal) in etats.into_iter().zip(JOURNAUX) {
         let lu = Snapshot::importer(etat.as_bytes()).unwrap();
@@ -91,7 +93,7 @@ fn write_the_reference_export() {
 }
 
 fn exemple() -> Value {
-    serde_json::from_slice(&rejouer(JOURNAUX[1]).0.snapshot().exporter()).unwrap()
+    serde_json::from_slice(&rejouer(JOURNAUX[2]).0.snapshot().exporter()).unwrap()
 }
 
 fn lire(v: &Value) -> Result<Snapshot, StateError> {
@@ -179,7 +181,7 @@ fn audit_heads_of_one_machine_can_be_forgotten() {
 
 /// L'état de référence, qui accepte encore des ordres non signés.
 fn sans_signature() -> Store {
-    let mut s = rejouer(JOURNAUX[1]).0;
+    let mut s = rejouer(JOURNAUX[2]).0;
     let mut e = s.snapshot();
     e.poser("cluster/signe", None);
     s.restore(e);

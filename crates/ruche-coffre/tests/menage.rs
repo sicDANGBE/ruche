@@ -339,6 +339,8 @@ struct Coupe {
     /// Coupé juste après l'avoir faite, au lieu de juste avant.
     apres: bool,
     mort: AtomicBool,
+    /// Listé, et pourtant introuvable.
+    absent: Option<String>,
 }
 
 impl Coupe {
@@ -350,6 +352,7 @@ impl Coupe {
             seule: None,
             apres: false,
             mort: AtomicBool::new(false),
+            absent: None,
         }
     }
 
@@ -383,6 +386,9 @@ impl Support for Coupe {
         self.vrai.lire(nom, debut, taille)
     }
     fn lire_tout(&self, nom: &str, max: usize) -> io::Result<Vec<u8>> {
+        if self.absent.as_deref() == Some(nom) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         self.vrai.lire_tout(nom, max)
     }
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>> {
@@ -783,6 +789,32 @@ fn anything_unreadable_stops_everything() {
 }
 
 /// Un morceau rangé deux fois : celui qui reste a été relu.
+/// Ce dont une copie a besoin ne se sait pas si elle est listée mais introuvable.
+#[test]
+fn listed_but_missing_snapshot_stops_cleanup() {
+    let essai = Essai::new();
+    let c = Contenus::new();
+    let mut depot = Depot::creer(essai.support(), MOT_DE_PASSE).unwrap();
+    let ids = [
+        Faite::new("m/a", 20, &c.ancienne()).poser(&mut depot),
+        Faite::new("m/b", 1, &c.neuve()).poser(&mut depot),
+    ];
+    depot.cloturer().unwrap();
+    for (n, id) in ids.iter().enumerate() {
+        let avant = photo(&essai.depot());
+        let mut support = Coupe::new(&essai.depot(), usize::MAX);
+        support.absent = Some(format!("snapshots/{id}"));
+        let mut depot = Depot::ouvrir(Arc::new(support), MOT_DE_PASSE).unwrap();
+        let r = menage(&mut depot);
+        assert!(
+            matches!(r, Err(CoffreError::MenageImpossible(_))),
+            "{n} : {r:?}"
+        );
+        drop(depot);
+        assert_eq!(photo(&essai.depot()), avant, "{n}");
+    }
+}
+
 #[test]
 fn surviving_duplicate_is_read_first() {
     for abimer in [false, true] {

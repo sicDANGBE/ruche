@@ -24,6 +24,9 @@
 //! Pour relire une copie ([`Usage`]), après Disque : Cle donne `ruche.cle`, puis,
 //! après Pret, viennent les ordres de [`super::lecture`].
 //!
+//! Si le disque est un stockage S3 ([`super::s3`]), sa clé d'accès suit la mission, et le
+//! processus ne la lit qu'une fois enfermé ; il ne joint le stockage qu'ensuite.
+//!
 //! Le mot de passe n'arrive qu'une fois le processus enfermé. Si la paire se
 //! ferme, le démon est mort ou n'en veut plus : le processus s'arrête.
 
@@ -40,7 +43,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ruche_coffre::{
     Choix, CoffreError, Copie, Depot, Instantane, Jeton, NonCopie, Origine, Support,
 };
-use ruche_runtime::coffre::{DEPOT, VOLUMES, Vue, enfermer, preparer, tube};
+use ruche_runtime::coffre::{CACHE, DEPOT, VOLUMES, Vue, enfermer, filtrer, preparer, tube};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::net::{
@@ -52,9 +55,11 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::generation::{self, Lue};
+use super::nfs::{self, Distant};
+use super::s3::{Attente, Ouvert};
 use super::service::nom_depot;
 use super::veille::{Battement, Surveille};
-use super::{Echec, cle, lecture, menage, recevoir};
+use super::{Echec, cle, lecture, menage, mesure, recevoir};
 
 /// Numéro de génération, à la racine du dépôt.
 pub const GENERATION: &str = "ruche.generation";
@@ -80,8 +85,51 @@ pub enum Usage {
     Rendre,
     /// Dire quels dépôts de cette machine sont sur le disque, sans en ouvrir un.
     Chercher(u64),
+    /// Mesurer un disque du réseau, et dire ce qu'il garantit.
+    Sonder,
+    /// Dire quels dépôts sont sur un disque du réseau, toutes machines ensemble.
+    Voir,
+    /// Écrire ce numéro de génération dans les dépôts d'une machine, sur un disque du réseau.
+    Marquer(Marque),
     /// Tenir le dépôt d'une autre machine, qui y vient pour cela.
     Recevoir(But),
+}
+
+/// Numéro de génération à écrire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Marque {
+    /// À qui sont les dépôts.
+    pub machine: u64,
+    /// Seulement à la place de celui-ci.
+    pub de: Option<u64>,
+    /// Le numéro.
+    pub vers: u64,
+}
+
+impl Marque {
+    /// S'il faut l'écrire dans un dépôt qui porte celui-ci ; rien si un autre serveur l'a
+    /// repris.
+    pub(super) fn ecrire(&self, ici: Lue) -> Option<bool> {
+        match (ici, self.de) {
+            (Lue::Numero(n), de) if n > de.unwrap_or(self.vers) => None,
+            (Lue::Numero(n), Some(de)) => Some(n == de),
+            (Lue::Numero(n), None) => Some(n != self.vers),
+            (_, de) => Some(de.is_none()),
+        }
+    }
+}
+
+/// Un dépôt vu sur un disque du réseau.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vu {
+    /// Machine qui l'a écrit.
+    pub machine: u64,
+    /// Son numéro.
+    pub numero: u64,
+    /// Quand son `ruche.cle` a été écrit.
+    pub servait: Option<u64>,
+    /// Son numéro de génération.
+    pub generation: Lue,
 }
 
 /// Ce qu'une machine vient faire dans le dépôt qu'une autre tient pour elle.
@@ -138,9 +186,41 @@ pub struct Mission {
     pub loin: Option<Loin>,
     /// Pour [`Usage::Recevoir`].
     pub tenir: Tenir,
+    /// Où garder ce que chaque copie vers un stockage S3 relit.
+    pub cache: Option<PathBuf>,
 }
 
 impl Mission {
+    /// Celle d'une question sur un disque déjà connu, sans volume ni autre machine.
+    pub(super) fn seule(
+        usage: Usage,
+        nom: &str,
+        dossier: PathBuf,
+        distant: Option<Distant>,
+        depot: String,
+    ) -> Mission {
+        Mission {
+            usage,
+            cgroup: None,
+            disque: Disque {
+                nom: nom.to_owned(),
+                dossier,
+                distant,
+                depot,
+                connu: true,
+                precedent: None,
+                accepte: true,
+                generation: 0,
+            },
+            volumes: vec![],
+            donnees: vec![],
+            battement: super::service::BATTEMENT,
+            loin: None,
+            tenir: Tenir::default(),
+            cache: None,
+        }
+    }
+
     /// Tout ce dont la copie doit être séparée.
     pub fn a_part(&self) -> Vec<PathBuf> {
         let volumes = self.volumes.iter().map(|(_, p)| p);
@@ -161,9 +241,13 @@ impl Mission {
             // Un dépôt de trop, déposé un jour par cette autre machine, ne la bloque pas.
             // Celui où elle va dit encore, une fois ouvert, s'il a été repris ailleurs.
             Usage::Recevoir(But::Copier) => self.disque.ouvrir(&self.a_part()),
-            Usage::Lire | Usage::Rendre | Usage::Chercher(_) | Usage::Recevoir(_) => {
-                self.disque.relire()
-            }
+            Usage::Lire
+            | Usage::Rendre
+            | Usage::Chercher(_)
+            | Usage::Sonder
+            | Usage::Voir
+            | Usage::Marquer(_)
+            | Usage::Recevoir(_) => self.disque.relire(),
         }
     }
 }
@@ -175,6 +259,8 @@ pub struct Disque {
     pub nom: String,
     /// Son dossier.
     pub dossier: PathBuf,
+    /// Il est là, et pas dans un dossier d'ici.
+    pub distant: Option<Distant>,
     /// Dépôt voulu, dans ce dossier.
     pub depot: String,
     /// Un dépôt y a déjà été écrit : il doit y être.
@@ -283,6 +369,12 @@ pub enum Nouvelle {
     /// Jours comptés par le ménage, ou par la corbeille d'une autre machine, à garder pour
     /// le suivant.
     Jours(ruche_coffre::Calendrier),
+    /// Réponse à [`Usage::Voir`].
+    Vus(Vec<Vu>),
+    /// [`Usage::Marquer`] est fait, sauf dans ces dépôts, repris par un autre serveur.
+    Marques(Vec<u64>),
+    /// Ce que donne [`Usage::Sonder`].
+    Mesure(Box<mesure::Mesure>),
     /// L'autre machine s'en est allée ; ce qu'elle a déposé.
     Recu(ruche_coffre::Recu),
     /// Le ménage est fait.
@@ -415,18 +507,41 @@ pub fn coffre_main() -> ExitCode {
 }
 
 fn mener(canal: &UnixStream) -> Result<(), Echec> {
-    let m: Mission = lire(canal).map_err(interne)?;
+    let mut m: Mission = lire(canal).map_err(interne)?;
     preparer(m.cgroup.as_deref()).map_err(interne)?;
-    if let Usage::Chercher(machine) = m.usage {
+    let s3 = m.disque.distant.as_ref().and_then(Distant::s3).cloned();
+    let monte = matches!(m.disque.distant, Some(Distant::Nfs(_)));
+    if let Some(Distant::Nfs(c)) = &m.disque.distant {
+        m.disque.dossier = nfs::monter(&m.disque.nom, c)?;
+        let question = matches!(m.usage, Usage::Sonder | Usage::Voir | Usage::Marquer(_));
+        if question {
+            filtrer().map_err(interne)?;
+        }
+        if nfs::repondre(canal, &m)? {
+            return Ok(());
+        }
+    }
+    if let (Usage::Chercher(machine), None) = (m.usage, &s3) {
         return chercher(canal, &m, machine);
     }
-    let prise = match m.loin.is_some() || matches!(m.usage, Usage::Recevoir(_)) {
+    let avec = m.loin.is_some() || s3.is_some() || matches!(m.usage, Usage::Recevoir(_));
+    let prise = match avec {
         true => Some(recevoir_prise(canal).map_err(interne)?),
         false => None,
     };
-    let depot = match m.loin {
-        Some(_) => None,
-        None => Some(m.ouvrir()?),
+    let (prise, lieu) = match (s3, prise) {
+        (Some(c), Some(p)) => {
+            let cache = m.cache.as_ref().map(|_| CACHE.into());
+            (
+                None,
+                Lieu::Attendu(Box::new(Attente::preparer(&m, c, p, cache)?)),
+            )
+        }
+        (_, prise) => (prise, Lieu::Dossier),
+    };
+    let depot = match (&lieu, m.loin) {
+        (Lieu::Dossier, None) => Some(m.ouvrir()?),
+        _ => None,
     };
     let tenu = match m.usage {
         Usage::Recevoir(but) => Some(recevoir::avant(canal, &m, but)?),
@@ -445,9 +560,12 @@ fn mener(canal: &UnixStream) -> Result<(), Echec> {
         coupe: || std::process::exit(1),
         loin: prise.map(|p| (p, m.loin.unwrap_or_default())),
         tenu,
+        lieu,
     };
     let vue = Vue {
         depot,
+        distant: monte,
+        cache: m.cache,
         volumes: m.volumes,
         rendre: m.usage == Usage::Rendre,
     };
@@ -471,22 +589,30 @@ pub(super) fn passer_prise(canal: impl AsFd, prise: impl AsFd) -> io::Result<()>
 
 /// Le canal que [`passer_prise`] a donné.
 pub(super) fn recevoir_prise(canal: &UnixStream) -> io::Result<UnixStream> {
+    let recu = recevoir_fd(canal)?.1;
+    recu.map(UnixStream::from)
+        .ok_or_else(|| io::Error::other("canal absent"))
+}
+
+/// Un octet, et le fichier ouvert qui vient peut-être avec.
+pub(super) fn recevoir_fd(canal: &UnixStream) -> io::Result<(u8, Option<OwnedFd>)> {
     let mut place = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut avec = RecvAncillaryBuffer::new(&mut place);
     let mut octet = [0];
-    recvmsg(
+    let lu = recvmsg(
         canal,
         &mut [IoSliceMut::new(&mut octet)],
         &mut avec,
         RecvFlags::CMSG_CLOEXEC,
     )?;
-    let recus = avec.drain().find_map(|m| match m {
+    if lu.bytes == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let recu = avec.drain().find_map(|m| match m {
         RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
         _ => None,
     });
-    recus
-        .map(UnixStream::from)
-        .ok_or_else(|| io::Error::other("canal absent"))
+    Ok((octet[0], recu))
 }
 
 /// Répond à [`Usage::Chercher`] : seuls des noms de dossiers sont lus.
@@ -498,22 +624,30 @@ pub fn chercher(canal: &UnixStream, m: &Mission, machine: u64) -> Result<(), Ech
 
 /// Numéros des dépôts d'une machine sur ce disque, du plus récent au plus ancien.
 pub(super) fn presents(racine: &OwnedFd, machine: u64) -> rustix::io::Result<Vec<u64>> {
-    let mut siens = vec![];
+    let mut noms = vec![];
     for e in rustix::fs::Dir::read_from(racine)? {
-        let e = e?;
-        let nom = e.file_name().to_str().unwrap_or_default();
-        let n = nom.rsplit_once('-').and_then(|(_, n)| n.parse().ok());
-        // Un nombre énorme n'est pas de nous, et ne laisserait plus de place au suivant.
-        let n = n.filter(|n| *n <= generation::MAX && nom == nom_depot(machine, *n));
-        if let Some(n) = n
-            && disque_present(racine, nom)?
-        {
+        noms.push(e?.file_name().to_string_lossy().into_owned());
+    }
+    let mut siens = vec![];
+    for n in numeros(noms.iter().map(String::as_str), machine) {
+        if disque_present(racine, &nom_depot(machine, n))? {
             siens.push(n);
         }
     }
+    Ok(siens)
+}
+
+/// Numéros des dossiers d'une machine, du plus récent au plus ancien.
+pub(super) fn numeros<'a>(noms: impl Iterator<Item = &'a str>, machine: u64) -> Vec<u64> {
+    let siens = noms.filter_map(|nom| {
+        let n = nom.rsplit_once('-')?.1.parse().ok()?;
+        // Un nombre énorme n'est pas de nous, et ne laisserait plus de place au suivant.
+        (n <= generation::MAX && nom == nom_depot(machine, n)).then_some(n)
+    });
+    let mut siens: Vec<u64> = siens.collect();
     siens.sort_unstable_by_key(|n| std::cmp::Reverse(*n));
     siens.truncate(PRESENTS);
-    Ok(siens)
+    siens
 }
 
 /// Ces copies ont été reprises par un autre serveur.
@@ -533,20 +667,35 @@ impl Disque {
     }
 
     pub(super) fn injoignable(&self, e: rustix::io::Errno) -> Echec {
-        let ou = self.dossier.display();
         Echec::new(
             "R1720",
-            format!("disque « {} » introuvable : {ou} : {e}", self.nom),
+            format!("disque « {} » introuvable : {} : {e}", self.nom, self.ou()),
         )
+    }
+
+    /// Son endroit, tel qu'il se montre.
+    pub(super) fn ou(&self) -> String {
+        match &self.distant {
+            Some(d) => d.to_string(),
+            None => self.dossier.display().to_string(),
+        }
+    }
+
+    /// Machine à qui est le dépôt voulu.
+    pub(super) fn machine(&self) -> Option<u64> {
+        let d = self.depot.strip_prefix("machine-")?;
+        d.split_once('-')?.0.parse().ok()
+    }
+
+    pub(super) fn remplacee(&self, n: u64) -> Echec {
+        remplacee(&self.nom, n, self.generation)
     }
 
     /// Refuse si un autre dépôt de cette machine, ici, a été repris ailleurs : celui où
     /// l'on va écrire est peut-être neuf, et n'en sait rien. Un ménage aussi : ces copies
     /// ne sont plus à lui.
     fn a_nous(&self) -> Result<(), Echec> {
-        let machine = self.depot.strip_prefix("machine-");
-        let machine = machine.and_then(|d| d.split_once('-')?.0.parse().ok());
-        let Some(machine) = machine else {
+        let Some(machine) = self.machine() else {
             return Ok(());
         };
         let siens = self.racine().and_then(|r| presents(&r, machine));
@@ -558,7 +707,7 @@ impl Disque {
                 && let Ok(Lue::Numero(n)) = generation::lire_dans(&self.dossier, &nom)
                 && n > self.generation
             {
-                return Err(remplacee(&self.nom, n, self.generation));
+                return Err(self.remplacee(n));
             }
         }
         Ok(())
@@ -588,7 +737,7 @@ impl Disque {
                 "R1721",
                 format!(
                     "{} est sur le même système de fichiers que le système ou les données : le disque « {} » n'est sans doute pas monté",
-                    self.dossier.display(),
+                    self.ou(),
                     self.nom
                 ),
             ));
@@ -619,10 +768,10 @@ impl Disque {
     fn dans(&self, racine: &OwnedFd) -> Result<OwnedFd, Echec> {
         let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
         rustix::fs::openat(racine, &self.depot, flags, Mode::empty())
-            .map_err(|e| Echec::new("R1720", format!("{} : {e}", self.dossier.display())))
+            .map_err(|e| Echec::new("R1720", format!("{} : {e}", self.ou())))
     }
 
-    fn mauvais(&self) -> Echec {
+    pub(super) fn mauvais(&self) -> Echec {
         mauvais_disque(&self.nom)
     }
 }
@@ -670,23 +819,40 @@ pub struct Place {
     pub loin: Option<(UnixStream, Loin)>,
     /// Pour [`Usage::Recevoir`].
     pub tenu: Option<recevoir::Tenu>,
+    /// Comment le dépôt se joint.
+    pub lieu: Lieu,
+}
+
+/// Comment le dépôt se joint, s'il n'est pas chez une autre machine.
+pub enum Lieu {
+    /// Il est dans un dossier.
+    Dossier,
+    /// Dans un stockage S3 qui n'est pas encore joint.
+    Attendu(Box<Attente>),
+    /// Dans celui-ci.
+    S3(Arc<ruche_coffre::s3::S3>),
 }
 
 /// Ouvre le dépôt, copie ou relit, et rend compte.
-pub fn servir(canal: &UnixStream, place: Place) -> Result<(), Echec> {
+pub fn servir(canal: &UnixStream, mut place: Place) -> Result<(), Echec> {
     let voix = Arc::new(Voix(Mutex::new(canal.try_clone().map_err(interne)?)));
-    voix.dire(&Nouvelle::Disque)?;
     let pouls = voix.clone();
     let battement = Battement::lancer(place.battement, move || {
         pouls.dire(&Nouvelle::Avance).is_ok()
     });
+    place.lieu = match place.lieu {
+        Lieu::Attendu(a) => match a.ouvrir(canal, place.usage, &battement)? {
+            Ouvert::Depot(d) => Lieu::S3(Arc::new(*d)),
+            Ouvert::Reponse(n) => return voix.dire(&n),
+        },
+        l => l,
+    };
+    voix.dire(&Nouvelle::Disque)?;
     match place.usage {
         Usage::Copier => servir_copie(canal, place, &voix, &battement),
         Usage::Menage => menage::servir(canal, place, &voix, &battement),
-        Usage::Lire | Usage::Rendre | Usage::Chercher(_) => {
-            lecture::servir(canal, place, &voix, &battement)
-        }
         Usage::Recevoir(_) => recevoir::servir(canal, place, &voix, &battement),
+        _ => lecture::servir(canal, place, &voix, &battement),
     }
 }
 
@@ -781,23 +947,29 @@ pub(super) fn ouvrir_depot(
 
 /// Un de nos fichiers ne se lit ou ne s'écrit pas.
 pub(super) fn rate(disque: &str, e: io::Error) -> Echec {
-    match e.kind() {
-        io::ErrorKind::NotConnected => coupe(&e),
-        _ => Echec::new("R1723", format!("disque « {disque} » : {e}")),
+    match coupe(&e) {
+        Some(c) => c,
+        None => Echec::new("R1723", format!("disque « {disque} » : {e}")),
     }
 }
 
-/// Le lien avec la machine qui tient le dépôt n'est pas revenu à temps.
-fn coupe(e: &io::Error) -> Echec {
-    Echec::new("R1742", e.to_string())
+/// Le lien avec la machine qui tient le dépôt n'est pas revenu à temps, ou un disque du
+/// réseau ne répond plus.
+fn coupe(e: &io::Error) -> Option<Echec> {
+    match e.kind() {
+        io::ErrorKind::NotConnected => Some(Echec::new("R1742", e.to_string())),
+        io::ErrorKind::TimedOut | io::ErrorKind::StaleNetworkFileHandle => Some(Echec::new(
+            "R1720",
+            format!("le disque ne répond plus ({e})"),
+        )),
+        _ => None,
+    }
 }
 
 /// De même, si c'est la cause de cette erreur.
 pub(super) fn coupure(e: &CoffreError) -> Option<Echec> {
     match e {
-        CoffreError::Support { cause, .. } if cause.kind() == io::ErrorKind::NotConnected => {
-            Some(coupe(cause))
-        }
+        CoffreError::Support { cause, .. } => coupe(cause),
         CoffreError::Contenu { cause, .. } => coupure(cause),
         _ => None,
     }

@@ -279,6 +279,26 @@ async fn a_removed_person_leaves_no_right_behind() {
     assert_eq!(lu(&c, "droit/a/alice-x").await.0, 404);
 }
 
+/// Une tâche et un service du même nom : refusés ensemble, admis si l'un
+/// remplace l'autre.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_may_replace_a_service_but_not_stand_beside_it() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let (service, tache) = (service_toml("a/x", "nuit"), tache_toml("nuit"));
+    let deux = [service.clone(), tache.clone()];
+    let (s, v) = envoyer(&c, "nuit", &deux, &[]).await;
+    assert_eq!((s, codes(&v)), (422, vec!["R0833"; 2]), "{v}");
+    let (s, v) = envoyer(&c, "nuit", &[service], &[]).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = envoyer(&c, "nuit", std::slice::from_ref(&tache), &[]).await;
+    assert_eq!((s, codes(&v)), (422, vec!["R0833"]), "{v}");
+    let (s, v) = envoyer(&c, "nuit", &[tache], &["retirer"]).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(lu(&c, "service/a/x/nuit").await.0, 404);
+    assert_eq!(lu(&c, "tache/a/x/nuit").await.0, 200);
+}
+
 fn disque(nom: &str) -> String {
     format!(
         "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"{nom}\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"dsm01\"\ndossier = \"/mnt/{nom}\"\nusage = \"sauvegarde\"\n"

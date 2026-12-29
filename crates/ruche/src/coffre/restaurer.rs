@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ruche_api::{Live, MotDePasse, Porteur, Restauration, sans_copie};
 use ruche_cli::jour;
 use ruche_coffre::{Instantane, NonCopie};
-use ruche_config::{DisqueSpec, Genre, Kind, Lieu, Object, ObjectKey, ServiceSpec};
+use ruche_config::{DisqueSpec, Genre, Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, human};
 use ruche_debug::trame::Trame;
 use serde_json::{Value, json};
@@ -37,6 +37,7 @@ use super::processus::{
     But, Disque, Illisibles, Mission, Nouvelle, Ordre, Ouvrir, Revenu, Tenir, Usage,
 };
 use super::reprise::{self, Echange, Garde, Gardee, Issue, Lieux, Neufs, Reprise, nom};
+use super::serveur::Endroit;
 use super::serveur::Source;
 use super::service::{
     BATTEMENT, Coffre, Enfant, Fiche, cle_objet, destinations, disques, est_une_base, interne,
@@ -810,11 +811,10 @@ impl Coffre {
 
     /// Le dépôt de cette machine sur ce disque, d'après sa fiche.
     fn depot_d_ici(&self, d: &DisqueSpec, ici: u64) -> Result<Source, Echec> {
-        let Lieu::Vm { dossier, .. } = &d.lieu;
         let fiche = Fiche::de(&self.state.read(), d, ici);
         match fiche.id {
             Some(id) if fiche.machine == ici => Ok(Source {
-                dossier: dossier.into(),
+                dossier: Endroit::de(d),
                 machine: ici,
                 numero: fiche.numero,
                 id,
@@ -911,38 +911,33 @@ impl Coffre {
         let source = match &depuis.depot {
             Ou::Serveur(s) => s.clone(),
             Ou::Ici => self.depot_d_ici(d, ici)?,
-            Ou::Ancien(numero) => {
-                let Lieu::Vm { dossier, .. } = &d.lieu;
-                Source {
-                    dossier: dossier.into(),
-                    machine: ici,
-                    numero: *numero,
-                    id: String::new(),
-                }
-            }
-        };
-        let voisine = match &depuis.depot {
-            // Son dossier est sur cette machine.
-            Ou::Serveur(_) => None,
-            Ou::Ici | Ou::Ancien(_) => self.voisine(&self.state.read(), d)?,
+            Ou::Ancien(numero) => Source {
+                dossier: Endroit::de(d),
+                machine: ici,
+                numero: *numero,
+                id: String::new(),
+            },
         };
         let appel = self.menages.ecarter(d.name.as_str()).await;
         let tour = self.file(&format!("lecture {}", d.name)).lock_owned().await;
-        let porte = match &voisine {
-            Some(h) => {
-                let but = depuis.avant.map_or(But::Lire, But::Avant);
-                let muet = self.delais.muet;
-                let vers = self.ouvrir_loin(h, d, source.numero, but, muet);
-                Some(vers.await?)
+        let but = depuis.avant.map_or(But::Lire, But::Avant);
+        let porte = match (&depuis.depot, &source.dossier) {
+            // Son dossier est sur cette machine.
+            (Ou::Serveur(_), Endroit::Dossier(_)) => None,
+            _ => {
+                let porte = self.porte(d, source.numero, but, self.delais.muet);
+                porte.await?
             }
-            None => None,
         };
+        let ailleurs = porte.as_ref().is_some_and(|p| p.loin.is_some());
+        let (dossier, distant) = source.dossier.lieu();
         let mission = Mission {
             usage,
             cgroup: None,
             disque: Disque {
                 nom: d.name.to_string(),
-                dossier: source.dossier.clone(),
+                dossier,
+                distant,
                 depot: nom_depot(source.machine, source.numero),
                 connu: true,
                 precedent: None,
@@ -954,6 +949,7 @@ impl Coffre {
             battement: BATTEMENT.min(self.delais.muet / 5),
             loin: None,
             tenir: Tenir::default(),
+            cache: None,
         };
         let mut e = self.lancer_vers(porte, mission, tube, tour).await?;
         e.appel = Some(appel);
@@ -981,12 +977,10 @@ impl Coffre {
         match e.lire().await {
             Ok(Nouvelle::Pret(_)) => Ok(e),
             r => match refus(r) {
-                x if x.code == "R1703" && voisine.is_some() && depuis.avant.is_some() => {
-                    Err(Echec::new(
-                        "R1726",
-                        format!("rien n'était encore arrivé sur « {} » à cette date", d.name),
-                    ))
-                }
+                x if x.code == "R1703" && ailleurs && depuis.avant.is_some() => Err(Echec::new(
+                    "R1726",
+                    format!("rien n'était encore arrivé sur « {} » à cette date", d.name),
+                )),
                 x if x.code == "R1703" && !sur => Err(cle_fermee()),
                 // Son dossier est là : ce n'est plus « pas sur ce disque ».
                 x if x.code == "R1703" && depuis.depot.ancien() => Err(Echec::new(
@@ -2069,10 +2063,7 @@ impl Coffre {
         let seule = !self.state.en_cluster();
         let local = |d: &str| {
             let d = disques(&state).find(|x| x.name.as_str() == d);
-            d.is_none_or(|d| {
-                let Lieu::Vm { machine, .. } = &d.lieu;
-                seule || ici.as_ref().is_ok_and(|i| machine.as_str() == i)
-            })
+            d.is_none_or(|d| seule || ici.as_ref().is_ok_and(|i| d.lieu.joint_de(i)))
         };
         let placement = self.state.placement(&state);
         let mut lignes = vec![];

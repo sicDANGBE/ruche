@@ -35,7 +35,7 @@ use super::processus::{
     sur_le_systeme,
 };
 use super::service::{
-    BATTEMENT, Coffre, Enfant, Fiche, Tour, generation, nom_depot, nom_machine, refus,
+    BATTEMENT, Coffre, Enfant, Fiche, Tour, generation, lieu, nom_depot, nom_machine, refus,
 };
 use super::veille::Battement;
 
@@ -217,17 +217,15 @@ impl Coffre {
         let state = self.state.read();
         let d = super::service::disques(&state).find(|d| d.name == *nom);
         let machine = nom_machine(&state, ici);
-        d.filter(|d| {
-            let Lieu::Vm { machine: m, .. } = &d.lieu;
-            m.as_str() == machine
-        })
-        .cloned()
-        .ok_or_else(|| {
-            Echec::new(
-                "R1720",
-                format!("« {machine} » n'a pas de disque de sauvegarde « {nom} »"),
-            )
-        })
+        // Un stockage que toutes joignent n'est à personne.
+        d.filter(|d| d.lieu.machine().is_some_and(|m| m.as_str() == machine))
+            .cloned()
+            .ok_or_else(|| {
+                Echec::new(
+                    "R1720",
+                    format!("« {machine} » n'a pas de disque de sauvegarde « {nom} »"),
+                )
+            })
     }
 
     fn places(&self) -> BTreeMap<Name, Confirmee> {
@@ -238,7 +236,10 @@ impl Coffre {
 
     /// Retient le dossier et la part de ce disque d'ici, tels que quelqu'un les accepte.
     pub(super) async fn confirmer(&self, d: &DisqueSpec) -> Result<Value, Echec> {
-        let Lieu::Vm { dossier, .. } = &d.lieu;
+        // Toutes le joignent elles-mêmes : il n'y a pas de place à ouvrir ici.
+        let Lieu::Vm { dossier, .. } = &d.lieu else {
+            return Ok(json!({}));
+        };
         let (la, donnees) = (PathBuf::from(dossier), self.donnees());
         // Un disque figé ne retient pas la commande.
         let vu = tokio::task::spawn_blocking(move || sur_le_systeme(&la, &donnees));
@@ -267,12 +268,14 @@ impl Coffre {
     /// Ce disque, si quelqu'un a confirmé ici sa place telle que l'état la dit.
     fn confirme(&self, nom: &Name) -> Result<(DisqueSpec, Confirmee), Echec> {
         let d = self.a_moi(nom)?;
-        let Lieu::Vm { dossier, machine } = &d.lieu;
+        let Lieu::Vm { dossier, machine } = &d.lieu else {
+            return Err(super::processus::mauvais_disque(nom.as_str()));
+        };
         let c = self.places().remove(nom);
         match c.filter(|c| c.dossier == *dossier && c.part == part(&d)) {
             Some(c) => Ok((d, c)),
             None => Err(Echec::new(
-                "R1743",
+                "R1744",
                 format!(
                     "personne n'a confirmé sur « {machine} » le disque « {nom} » : dossier {dossier}, {} % au plus pour chaque autre machine",
                     part(&d)
@@ -306,7 +309,7 @@ impl Coffre {
         prise: UnixStream,
         tour: Tour,
     ) -> Result<Enfant, Echec> {
-        let Lieu::Vm { dossier, .. } = &d.lieu;
+        let (dossier, distant) = lieu(d);
         let (fiche, generation) = {
             let state = self.state.read();
             (Fiche::de(&state, d, de.id), generation(&state))
@@ -323,7 +326,8 @@ impl Coffre {
             cgroup: None,
             disque: Disque {
                 nom: d.name.to_string(),
-                dossier: dossier.into(),
+                dossier,
+                distant,
                 depot: depot.clone(),
                 connu: courante,
                 precedent: (connue && !courante).then(|| nom_depot(de.id, fiche.numero)),
@@ -343,6 +347,7 @@ impl Coffre {
                 // Ce que quelqu'un relit ne disparaît pas sous lui.
                 vider: libres,
             },
+            cache: None,
         };
         let reponse = self.delais.reponse;
         let lance = self

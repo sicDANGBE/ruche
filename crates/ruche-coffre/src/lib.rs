@@ -23,6 +23,7 @@ mod menage;
 mod paquet;
 mod polynome;
 mod recevoir;
+pub mod s3;
 mod source;
 mod support;
 mod verrou;

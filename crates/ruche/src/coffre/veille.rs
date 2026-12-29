@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use ruche_coffre::{Avance, Distant, Dossier, Support};
 
-use super::processus::Place;
+use super::processus::{Lieu, Place};
 
 /// Où en sont les appels au disque.
 #[derive(Debug, Default)]
@@ -28,6 +28,8 @@ enum Depot {
     Ici(Dossier),
     /// Chez une autre machine.
     Loin(Distant<UnixStream>),
+    /// Dans un stockage S3.
+    S3(Arc<ruche_coffre::s3::S3>),
 }
 
 /// Le dépôt, et le compte de ce qu'on lui demande.
@@ -44,13 +46,14 @@ impl Surveille {
     /// le disque.
     pub fn ouvrir(place: &Place, b: &Battement) -> io::Result<Self> {
         let (appels, avance) = (b.appels.clone(), b.appels.avance.clone());
-        let depot = appels.compter(|| match &place.loin {
-            Some((canal, loin)) => {
+        let depot = appels.compter(|| match (&place.loin, &place.lieu) {
+            (_, Lieu::S3(s)) => Ok(Depot::S3(s.clone())),
+            (Some((canal, loin)), _) => {
                 let canal = canal.try_clone()?;
                 let d = Distant::new(canal, avance, loin.patience, loin.fige);
                 Ok(Depot::Loin(d))
             }
-            None => Dossier::suivi(&place.depot, avance).map(Depot::Ici),
+            (None, _) => Dossier::suivi(&place.depot, avance).map(Depot::Ici),
         })?;
         Ok(Surveille {
             depot,
@@ -67,15 +70,18 @@ impl Surveille {
             match &self.depot {
                 Depot::Ici(d) => f(d),
                 Depot::Loin(d) => f(d),
+                Depot::S3(d) => f(&**d),
             }
         })
     }
 
     /// Octets libres, et taille du disque. Chez une autre machine : ce qu'elle nous laisse.
+    /// Dans un stockage S3, la place n'a pas de limite connue : l'erreur le dit.
     pub fn libre(&self) -> io::Result<(u64, u64)> {
         self.appels.compter(|| match &self.depot {
             Depot::Ici(d) => d.libre(),
             Depot::Loin(d) => d.place(),
+            Depot::S3(_) => Err(io::ErrorKind::Unsupported.into()),
         })
     }
 }
@@ -120,6 +126,12 @@ impl Support for Surveille {
     }
     fn nettoyer(&self) -> io::Result<()> {
         self.faire(|d| d.nettoyer())
+    }
+    fn cache(&self) -> bool {
+        self.faire(|d| d.cache())
+    }
+    fn sans_cache(&self) {
+        self.faire(|d| d.sans_cache())
     }
     fn garde(&self) -> bool {
         matches!(self.depot, Depot::Loin(_))
@@ -168,6 +180,11 @@ pub struct Client<'a> {
 }
 
 impl Battement {
+    /// Attend le disque pendant tout `f`.
+    pub(super) fn compter<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.appels.compter(f)
+    }
+
     /// Le disque sert à ce client, jusqu'à ce qu'on le lâche.
     pub fn client<'a>(&'a self, canal: &'a UnixStream) -> Client<'a> {
         self.appels.en_cours.fetch_add(1, SeqCst);

@@ -11,7 +11,7 @@ use ruche_core::{Name, NamespacePath, human};
 use ruche_journal::Level;
 use ruche_net::PortRange;
 use ruche_net::nft::{Check, FirewallSpec, Guard};
-use ruche_reconcile::{Fencer, InstanceState, Reconciler, ServiceStatus};
+use ruche_reconcile::{Fencer, InstanceState, Reconciler, ServiceStatus, Taches};
 use ruche_state::{Local, StateNode, VolumeKey};
 use tokio::sync::watch;
 
@@ -297,6 +297,51 @@ async fn retenir_mesures(operator: Arc<NodeOperator>) {
     }
 }
 
+/// Lance les tâches à leur heure, à part de la réconciliation : une image à
+/// tirer ne retarde ni les unes ni les autres.
+async fn tenir_taches(
+    mut taches: Taches<RuntimeDriver, SecretReader, LocalFencer>,
+    state: Arc<StateNode>,
+    operator: Arc<NodeOperator>,
+) {
+    let mut interval = tokio::time::interval(TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let (voulues, arretees) = {
+            let etat = state.read();
+            let Some(v) = state.placement(&etat).taches(&etat) else {
+                continue;
+            };
+            let programmes = v.iter().map(|t| &t.programme);
+            let arretees = programmes.filter(|p| etat.stopped(&p.namespace, &p.name).is_some());
+            let arretees: BTreeSet<_> = arretees
+                .map(|p| (p.namespace.clone(), p.name.clone()))
+                .collect();
+            (v, arretees)
+        };
+        if voulues.is_empty() && taches.vide() {
+            continue;
+        }
+        let demandes = operator.take_lancements();
+        let t = maintenant();
+        taches.tick(&voulues, &arretees, demandes, t).await;
+        for (probleme, e) in taches.evenements() {
+            match probleme {
+                true => ruche_journal::warn!("{e}"),
+                false => ruche_journal::info!("{e}"),
+            }
+        }
+        operator.publier_taches(taches.etats(t));
+    }
+}
+
+/// Secondes depuis 1970.
+fn maintenant() -> i64 {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    d.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
 /// Efface les images inutilisées, à part de la réconciliation.
 async fn clean_images(driver: RuntimeDriver) {
     let start = tokio::time::Instant::now() + IMAGES_FIRST;
@@ -413,6 +458,13 @@ impl OperateurEssai {
     fn fichier(&self, service: &Name) -> std::path::PathBuf {
         self.0.join("essai").join(format!("{service}.log"))
     }
+
+    fn ecrire(&self, service: &Name, ligne: &[u8]) {
+        let mut o = std::fs::OpenOptions::new();
+        if let Ok(mut f) = o.append(true).open(self.fichier(service)) {
+            let _ = std::io::Write::write_all(&mut f, ligne);
+        }
+    }
 }
 
 impl ruche_api::Operator for OperateurEssai {
@@ -448,12 +500,30 @@ impl ruche_api::Operator for OperateurEssai {
         actifs.map(sans).collect()
     }
     fn restart(&self, _: &NamespacePath, service: &Name) {
-        let f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(self.fichier(service));
-        if let Ok(mut f) = f {
-            let _ = std::io::Write::write_all(&mut f, b"relance\n");
-        }
+        self.ecrire(service, b"relance\n");
+    }
+    /// Celles qui ont été lancées, comme en cours.
+    fn taches(&self) -> BTreeMap<String, ruche_core::EtatTache> {
+        let all = std::fs::read_dir(self.0.join("essai"));
+        let all = all.into_iter().flatten().flatten().map(|e| e.path());
+        let lancee = |p: &std::path::PathBuf| {
+            std::fs::read_to_string(p).is_ok_and(|t| t.contains("lancement"))
+        };
+        let etat = |p: std::path::PathBuf| {
+            let en_cours = Some(ruche_core::EnCours {
+                instance: "essai".into(),
+                debut: 0,
+            });
+            let etat = ruche_core::EtatTache {
+                en_cours,
+                ..Default::default()
+            };
+            Some((format!("maison/{}", p.file_stem()?.to_str()?), etat))
+        };
+        all.filter(lancee).filter_map(etat).collect()
+    }
+    fn lancer(&self, _: &NamespacePath, tache: &Name) {
+        self.ecrire(tache, b"lancement\n");
     }
 }
 
@@ -557,6 +627,13 @@ pub async fn start(
     }
     let keyring_for_edge = keyring.clone();
     let keyring_for_debug = keyring.clone();
+    let taches = Taches::new(
+        driver.clone(),
+        SecretReader(keyring.clone()),
+        LocalFencer(local.clone()),
+        local.clone(),
+    );
+    let state_taches = state.clone();
     let mut rec = Reconciler::new(driver.clone(), SecretReader(keyring), LocalFencer(local));
     let adopted = rec.adopt().await?;
     if adopted > 0 {
@@ -675,12 +752,13 @@ pub async fn start(
         }
     });
     let logs = tokio::spawn(trim_logs(debugger.clone()));
+    let taches = tokio::spawn(tenir_taches(taches, state_taches, operator.clone()));
     Ok(Node {
         debugger,
         driver: conteneurs,
         operator,
         entree,
-        tasks: vec![task, logs, volumes, firewall, images, mesures],
+        tasks: vec![task, logs, volumes, firewall, images, mesures, taches],
     })
 }
 

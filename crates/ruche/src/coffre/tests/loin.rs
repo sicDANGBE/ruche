@@ -174,6 +174,8 @@ async fn relier(e: &Essais, moi: &str, autre: &str) -> Registre {
     e.env.state.write(r.ecriture()).await.unwrap();
     let forme = Forme::Cluster { temoin: false };
     e.env.state.changer_forme(forme).await.unwrap();
+    let annonce = ruche_state::Annonce::ici().ecriture(2);
+    e.env.state.write(annonce).await.unwrap();
     r
 }
 
@@ -551,7 +553,7 @@ async fn place_must_be_confirmed_on_the_machine_that_has_the_disk() {
     }
     let e = d.a.copier("site").await.unwrap_err();
     assert!(
-        e.code == "R1743" && e.texte.contains("50 %") && e.texte.contains("/dev/shm"),
+        e.code == "R1744" && e.texte.contains("50 %") && e.texte.contains("/dev/shm"),
         "{e}"
     );
     assert!(vide(ailleurs.path()));
@@ -561,11 +563,11 @@ async fn place_must_be_confirmed_on_the_machine_that_has_the_disk() {
     for e in [&d.a, &d.b] {
         declarer(e, ailleurs.path(), "part_max = 95\n").await;
     }
-    assert_eq!(code(d.a.copier("site").await), "R1743");
+    assert_eq!(code(d.a.copier("site").await), "R1744");
     // Accepter sur la source n'y fait rien.
     let nom = "loin".parse().unwrap();
     assert_eq!(d.a.coffre.accepter(&nom).await.unwrap(), Some(json!({})));
-    assert_eq!(code(d.a.copier("site").await), "R1743");
+    assert_eq!(code(d.a.copier("site").await), "R1744");
     let dit = d.b.coffre.accepter(&nom).await.unwrap().unwrap();
     assert_eq!(dit["part"], 95);
     d.a.coffre.accepter(&nom).await.unwrap();

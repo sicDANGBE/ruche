@@ -553,6 +553,8 @@ impl Essais {
         self.env.state.write(r.ecriture()).await.unwrap();
         let forme = Forme::Cluster { temoin: false };
         self.env.state.changer_forme(forme).await.unwrap();
+        let annonce = ruche_state::Annonce::ici().ecriture(2);
+        self.env.state.write(annonce).await.unwrap();
         r
     }
 }

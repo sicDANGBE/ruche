@@ -53,13 +53,20 @@ pub trait Support: Send + Sync {
     /// Efface un fichier.
     fn effacer(&self, nom: &str) -> io::Result<()>;
     /// Change le nom d'un fichier, sans le lire ni prendre de place. Au retour c'est
-    /// durable ; après une coupure il porte l'ancien nom ou le nouveau. Remplace ce
-    /// qui portait le nouveau.
+    /// durable ; après une coupure il porte l'ancien nom ou le nouveau, ou les deux sur
+    /// S3, et recommencer finit. Remplace ce qui portait le nouveau.
     fn deplacer(&self, de: &str, vers: &str) -> io::Result<()>;
     /// Vrai si ce qu'on efface va de lui-même dans une corbeille que nous ne tenons pas.
     fn garde(&self) -> bool {
         false
     }
+    /// Vrai si ce qui se lit peut encore venir d'un cache de cette machine : le vrai
+    /// fichier est peut-être abîmé.
+    fn cache(&self) -> bool {
+        false
+    }
+    /// Ne lit plus que le vrai dépôt, pour toujours.
+    fn sans_cache(&self) {}
     /// Efface les dossiers vides sous `dossier`, et lui-même s'il l'est. Rien à faire
     /// pour un support sans dossiers.
     fn effacer_vides(&self, _dossier: &str) -> io::Result<()> {

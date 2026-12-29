@@ -16,7 +16,7 @@ use futures::future::BoxFuture;
 use ruche_api::Tuyau;
 pub(super) use ruche_coffre::distant::entete;
 use ruche_coffre::distant::{MORCEAU, Reponse, Requete, comprendre, taille_entete};
-use ruche_config::{DisqueSpec, Lieu};
+use ruche_config::DisqueSpec;
 use ruche_core::Name;
 use ruche_lien::Machine;
 use ruche_state::{Registre, Store};
@@ -306,8 +306,11 @@ impl Voie {
 /// Un dépôt ouvert chez une autre machine : le canal du processus, et qui le porte.
 pub(super) struct Porte {
     pub(super) prise: std::os::unix::net::UnixStream,
-    pub(super) loin: Loin,
+    /// Rien si ce n'est pas une autre machine.
+    pub(super) loin: Option<Loin>,
     pub(super) porteur: Porteur,
+    /// Clé d'accès du stockage.
+    pub(super) cle: Option<super::s3::CleS3>,
 }
 
 /// Porte les octets tant qu'on le garde.
@@ -321,6 +324,10 @@ impl Drop for Porteur {
 }
 
 impl Porteur {
+    pub(super) fn de(tache: &tokio::task::JoinHandle<()>) -> Self {
+        Porteur(tache.abort_handle())
+    }
+
     /// Laisse la fin arriver à l'autre machine, une fois le processus sorti.
     pub(super) async fn finir(&self) {
         let fin = async {
@@ -333,9 +340,12 @@ impl Porteur {
 }
 
 impl Coffre {
-    /// La machine de ce disque, si ce n'est pas celle-ci.
+    /// La machine de ce disque, si ce n'est pas celle-ci. Rien non plus si toutes le
+    /// joignent.
     pub(super) fn voisine(&self, state: &Store, d: &DisqueSpec) -> Result<Option<Voisine>, Echec> {
-        let Lieu::Vm { machine, .. } = &d.lieu;
+        let Some(machine) = d.lieu.machine() else {
+            return Ok(None);
+        };
         // Seule, la machine peut avoir changé de nom : le disque est ici.
         if !self.state.en_cluster() || machine.as_str() == nom_machine(state, self.ici_id()?) {
             return Ok(None);
@@ -404,12 +414,32 @@ impl Coffre {
         let tache = tokio::spawn(voie.porter(flux, nous));
         Ok(Porte {
             prise,
-            loin: Loin {
+            loin: Some(Loin {
                 patience: muet * 3 / 4,
                 fige: matches!(but, But::Avant(_)),
-            },
-            porteur: Porteur(tache.abort_handle()),
+            }),
+            porteur: Porteur::de(&tache),
+            cle: None,
         })
+    }
+
+    /// De quoi joindre un disque qui n'est pas un dossier d'ici. Rien pour les autres.
+    pub(super) async fn porte(
+        &self,
+        d: &DisqueSpec,
+        numero: u64,
+        but: But,
+        muet: Duration,
+    ) -> Result<Option<Porte>, Echec> {
+        if let Some((chemin, secret)) = super::s3::CheminS3::de(&d.lieu) {
+            let cle = self.cle_s3(&d.name, secret)?;
+            return super::s3::porte(d.name.as_str(), &chemin, cle).map(Some);
+        }
+        let voisine = self.voisine(&self.state.read(), d)?;
+        match voisine {
+            Some(h) => self.ouvrir_loin(&h, d, numero, but, muet).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Numéros des dépôts d'ici sur ce disque d'une autre machine.

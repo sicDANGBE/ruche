@@ -4,7 +4,6 @@
 //! n'importe où, la même commande ne refait que ce qui manque.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -23,15 +22,15 @@ use super::super::Echec;
 use super::super::etat::{Essai, secondes};
 use super::super::generation;
 use super::super::machine::MACHINE;
-use super::super::processus::Illisibles;
+use super::super::processus::{Illisibles, Marque};
 use super::super::reprise::cle;
 use super::super::restaurer::{Coupure, Depuis, Ou, Poste, coupee, douteuses, jusque};
 use super::super::service::{
     Coffre, disques, est_une_base, interne, nom_depot, nom_machine, refusee,
 };
 use super::{
-    Attendu, Avancement, BLOB_GENERATION, Etape, MARGE_EPOQUES, PAR, Source, Suite, abandonnee,
-    declare, engagee, nom, nombre, rate, registre_de,
+    Attendu, Avancement, BLOB_GENERATION, Endroit, Etape, MARGE_EPOQUES, PAR, Source, Suite,
+    abandonnee, declare, engagee, lointain::disque_de, nom, nombre, rate, registre_de,
 };
 
 /// Qui arrête un service parti sans ses volumes : son serveur est perdu.
@@ -43,8 +42,8 @@ const NON_REMIS: &str = "relancé à la main avant d'avoir ses volumes : ils n'o
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Demande {
-    /// Dossier où le disque est monté maintenant ; sinon, celui d'avant.
-    pub dossier: Option<PathBuf>,
+    /// Où est le disque maintenant ; sinon, là où il était.
+    pub dossier: Option<Endroit>,
     /// Commencer, dans un cluster qui a gardé son état. Sinon, continuer.
     pub volumes: Option<Volumes>,
 }
@@ -180,6 +179,7 @@ impl Coffre {
         }
         let mut a = self.commencer(demande.volumes).await?;
         self.situer(&mut a, demande.dossier).await?;
+        self.marquer_loin(&a, poste).await?;
         self.completer_images(&mut a, poste, &mut coupure).await?;
 
         let mut rendus = self.deja_rendus(&a);
@@ -310,9 +310,9 @@ impl Coffre {
         // Revenue, l'ancienne machine n'écrira plus sur ces copies.
         let (source, n) = (v.source.clone(), v.generation);
         let marquer = tokio::task::spawn_blocking(move || {
-            let siens = super::depots(&source.dossier)
-                .unwrap_or_default()
-                .into_iter();
+            let ici = source.dossier.dossier();
+            let siens = ici.and_then(|d| super::depots(d).ok());
+            let siens = siens.unwrap_or_default().into_iter();
             let mut siens = siens.filter(|d| d.machine == source.machine);
             siens.try_for_each(|d| d.marquer(n))
         });
@@ -338,7 +338,7 @@ impl Coffre {
 
     /// Suit un disque monté ailleurs que sur l'ancien serveur : son objet aussi, pour
     /// que les copies suivantes y aillent.
-    async fn situer(&self, a: &mut Avancement, dossier: Option<PathBuf>) -> Result<(), Echec> {
+    async fn situer(&self, a: &mut Avancement, dossier: Option<Endroit>) -> Result<(), Echec> {
         if let Some(d) = dossier.filter(|d| *d != a.source.dossier) {
             a.source.dossier = d;
             a.ecrire(&self.ici.local)?;
@@ -348,17 +348,52 @@ impl Coffre {
         }
         let neuf = {
             let state = self.state.read();
-            let voulu = a.source.dossier.to_string_lossy().into_owned();
-            declare(&state, &a.source).and_then(|mut d| {
-                let Lieu::Vm { dossier, .. } = &mut d.lieu;
-                let change = *dossier != voulu;
-                *dossier = voulu;
-                change.then_some(d)
-            })
+            let d = declare(&state, &a.source);
+            d.and_then(|mut d| a.source.dossier.poser(&mut d).then_some(d))
         };
         if let Some(d) = neuf {
             let c = Command::Put(Box::new(Object::Disque(d)));
             self.state.write(c).await.map_err(rate)?;
+        }
+        Ok(())
+    }
+
+    /// Écrit le numéro de génération dans les stockages : pour les dossiers, la commande
+    /// l'a fait. Tant que ce n'est pas fait, l'ancien serveur pourrait encore y écrire.
+    async fn marquer_loin(&self, a: &Avancement, poste: &Poste) -> Result<(), Echec> {
+        let siens: Vec<DisqueSpec> = {
+            let state = self.state.read();
+            let source = disque_de(&state, &a.source);
+            if source.is_none() && a.source.dossier.dossier().is_none() {
+                return Err(Echec::new(
+                    "R1706",
+                    format!(
+                        "aucun disque déclaré ici ne mène à {} : créez-le, puis relancez",
+                        a.source.dossier
+                    ),
+                ));
+            }
+            let mut siens: Vec<DisqueSpec> = match a.volumes_seuls {
+                true => source.into_iter().collect(),
+                false => disques(&state).cloned().collect(),
+            };
+            siens.retain(|d| d.lieu.machine().is_none());
+            siens
+        };
+        for d in siens {
+            let m = Marque {
+                machine: a.source.machine,
+                de: None,
+                vers: a.generation,
+            };
+            if let Err(e) = self.marquer_distant(&d, m).await {
+                let dit = format!(
+                    "non marqué, l'ancien serveur pourrait encore y écrire : {}",
+                    e.texte
+                );
+                ruche_journal::warn!("{dit}");
+                poste.avis(dit).await;
+            }
         }
         Ok(())
     }
@@ -507,7 +542,9 @@ impl Coffre {
         // Avant de lire l'état ici : elles le lisent aussi.
         let mut presents = vec![];
         if a.volumes_seuls {
-            match self.presents(&sans_nom(&a.source), a.source.machine).await {
+            let d = disque_de(&self.state.read(), &a.source);
+            let d = d.unwrap_or_else(|| sans_nom(&a.source));
+            match self.presents(&d, a.source.machine).await {
                 Ok(n) => presents = n,
                 Err(e) => muets.push(e.texte),
             }
@@ -520,7 +557,7 @@ impl Coffre {
             }
         }
         let state = self.state.read();
-        let connu = declare(&state, &a.source);
+        let connu = disque_de(&state, &a.source);
         let source = Depuis {
             disque: connu.clone().unwrap_or_else(|| sans_nom(&a.source)),
             depot: Ou::Serveur(a.source.clone()),
@@ -537,8 +574,7 @@ impl Coffre {
             }));
             // Déjà le premier, quand l'état en vient.
             let source = |d: &Depuis| {
-                let Lieu::Vm { dossier, .. } = &d.disque.lieu;
-                a.source.dossier.as_path() == dossier
+                a.source.dossier == Endroit::de(&d.disque)
                     && matches!(d.depot, Ou::Ancien(n) if n == a.source.numero)
             };
             tous.extend(anciens.into_iter().filter(|d| !source(d)));
@@ -759,7 +795,7 @@ fn sans_nom(s: &Source) -> DisqueSpec {
         usage: UsageDisque::Sauvegarde,
         lieu: Lieu::Vm {
             machine: "ici".parse().expect("nom permis"),
-            dossier: s.dossier.to_string_lossy().into_owned(),
+            dossier: s.dossier.to_string(),
         },
         defaut: false,
         quand: None,

@@ -365,6 +365,8 @@ pub struct FakeOperator {
     pub previous: std::sync::Mutex<Option<LogFile>>,
     pub views: std::sync::Mutex<std::collections::BTreeMap<String, ServiceView>>,
     pub restarted: std::sync::Mutex<Vec<String>>,
+    pub taches: std::sync::Mutex<std::collections::BTreeMap<String, ruche_core::EtatTache>>,
+    pub lancees: std::sync::Mutex<Vec<String>>,
     /// Instances prêtes.
     pub ready: std::sync::Mutex<Vec<String>>,
     /// Chargements : instance, commande, données reçues, fin annoncée.
@@ -397,6 +399,14 @@ impl Operator for FakeOperator {
 
     fn restart(&self, ns: &NamespacePath, name: &Name) {
         self.restarted.lock().unwrap().push(format!("{ns}/{name}"));
+    }
+
+    fn taches(&self) -> std::collections::BTreeMap<String, ruche_core::EtatTache> {
+        self.taches.lock().unwrap().clone()
+    }
+
+    fn lancer(&self, ns: &NamespacePath, name: &Name) {
+        self.lancees.lock().unwrap().push(format!("{ns}/{name}"));
     }
 
     fn memory(&self) -> Option<u64> {
@@ -806,4 +816,11 @@ impl Trail for Broken {
     fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError> {
         self.0.visit(f)
     }
+}
+
+/// Tâche de `a/x`, tous les quarts d'heure.
+pub fn tache_toml(name: &str) -> String {
+    let s = service_toml("a/x", name).replace("kind = \"service\"", "kind = \"tache\"");
+    let sans_sonde = s.split("[probe]").next().unwrap_or(&s);
+    format!("{sans_sonde}[horaire]\ntoutes_les = \"15m\"\n")
 }

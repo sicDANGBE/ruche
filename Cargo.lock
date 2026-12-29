@@ -2697,6 +2697,7 @@ dependencies = [
  "ruche-reprise",
  "ruche-runtime",
  "ruche-secrets",
+ "ruche-sigv4",
  "ruche-state",
  "rustix",
  "rustls",
@@ -2757,6 +2758,7 @@ dependencies = [
  "ring",
  "ruche-config",
  "ruche-core",
+ "ruche-sigv4",
  "serde",
  "serde_json",
  "tempfile",
@@ -2810,16 +2812,25 @@ name = "ruche-coffre"
 version = "0.4.0"
 dependencies = [
  "aes",
+ "bytes",
  "ctr",
  "data-encoding",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jiff",
  "poly1305",
+ "rcgen",
  "ring",
+ "ruche-sigv4",
  "rustix",
  "scrypt",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
  "zeroize",
  "zstd",
 ]
@@ -2991,6 +3002,7 @@ dependencies = [
  "ruche-config",
  "ruche-core",
  "ruche-state",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -3043,6 +3055,17 @@ dependencies = [
  "tempfile",
  "thiserror",
  "vsss-rs",
+ "zeroize",
+]
+
+[[package]]
+name = "ruche-sigv4"
+version = "0.4.0"
+dependencies = [
+ "hex",
+ "http",
+ "ring",
+ "ruche-core",
  "zeroize",
 ]
 

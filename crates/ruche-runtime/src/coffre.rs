@@ -3,7 +3,8 @@
 //! Il lit des données que n'importe quel service a pu écrire, et écrit sur un
 //! disque venu de l'extérieur. Une fois enfermé, il ne voit que le dépôt, en
 //! écriture, et les volumes à copier, en lecture seule : ni réseau, ni autres
-//! processus, ni état de Ruche. Il garde une seule capacité,
+//! processus, ni état de Ruche. Des connexions ouvertes peuvent lui être données ; il ne
+//! peut ni en ouvrir, ni les mener ailleurs. Il garde une seule capacité,
 //! `CAP_DAC_READ_SEARCH`, pour lire des fichiers qui ne sont pas à lui. Pour rendre
 //! une copie, les volumes sont neufs et en écriture, et il garde de quoi remettre
 //! propriétaires et droits ([`Vue::rendre`]).
@@ -17,6 +18,7 @@
 //! Tous deux meurent avec le démon : l'unité systemd (`KillMode=process`) les
 //! laisserait sinon vivre après lui.
 
+use std::net::IpAddr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -39,6 +41,8 @@ use crate::seccomp::{Profile, build_filter};
 pub const DEPOT: &str = "/depot";
 /// Où l'enfermé trouve les volumes, chacun dans le dossier de son nom.
 pub const VOLUMES: &str = "/volumes";
+/// Où l'enfermé garde ce qu'il relit d'un stockage distant.
+pub const CACHE: &str = "/cache";
 
 /// Mémoire d'une copie. La table des morceaux d'un gros dépôt en prend
 /// l'essentiel ; au-delà, le noyau l'arrête plutôt que les services. La même pour
@@ -152,13 +156,41 @@ fn disque_en_dernier() -> std::io::Result<()> {
 #[derive(Debug)]
 pub struct Vue {
     /// Dossier du dépôt, déjà ouvert : c'est lui qui a été vérifié, et pas ce
-    /// qu'un lien mettrait à sa place. Rien si une autre machine le tient.
+    /// qu'un lien mettrait à sa place. Rien s'il n'est pas dans un dossier d'ici.
     pub depot: Option<OwnedFd>,
+    /// Son serveur décide de qui peut quoi : ce processus reste root, comme il l'était en
+    /// créant le dépôt, et le serveur en fait qui il veut.
+    pub distant: bool,
+    /// Dossier de Ruche monté sur [`CACHE`], en écriture.
+    pub cache: Option<PathBuf>,
     /// Nom et dossier des volumes.
     pub volumes: Vec<(String, PathBuf)>,
     /// Les volumes sont neufs, et à remplir : il y écrit, et garde de quoi
     /// remettre propriétaires, droits et attributs.
     pub rendre: bool,
+}
+
+/// Monte un export NFS 4.2 dans un espace à part, que ce processus et ses enfants sont seuls
+/// à voir, et rend le dossier où il est. À faire avec un seul fil. Rien n'est à démonter :
+/// il part avec le dernier d'entre eux.
+///
+/// Un serveur muet rend une erreur après une demi-minute environ (`softerr`), au lieu
+/// de bloquer sans fin.
+pub fn monter_nfs(serveur: IpAddr, export: &str) -> std::io::Result<PathBuf> {
+    let source = match serveur {
+        IpAddr::V4(ip) => format!("{ip}:{export}"),
+        IpAddr::V6(ip) => format!("[{ip}]:{export}"),
+    };
+    let options = format!("vers=4.2,proto=tcp,sec=sys,softerr,timeo=50,retrans=2,addr={serveur}");
+    let options = std::ffi::CString::new(options)?;
+    nix::sched::unshare(CloneFlags::CLONE_NEWNS)?;
+    let prive = MountPropagationFlags::PRIVATE | MountPropagationFlags::REC;
+    rustix::mount::mount_change("/", prive)?;
+    // Il existe partout, et l'enfermement le recouvre.
+    let ici = PathBuf::from("/proc");
+    let sobre = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+    rustix::mount::mount(source, &ici, "nfs4", sobre, Some(options.as_c_str()))?;
+    Ok(ici)
 }
 
 /// Enferme ce processus, qui doit n'avoir qu'un fil. Ne rend la main que dans
@@ -167,8 +199,10 @@ pub fn enfermer(vue: Vue) -> Result<(), String> {
     let (mut uid, mut gid) = (0, 0);
     let mut arbres = vec![];
     if let Some(depot) = &vue.depot {
-        let proprio = ctx(rustix::fs::fstat(depot), || "dépôt".into())?;
-        (uid, gid) = (proprio.st_uid, proprio.st_gid);
+        if !vue.distant {
+            let proprio = ctx(rustix::fs::fstat(depot), || "dépôt".into())?;
+            (uid, gid) = (proprio.st_uid, proprio.st_gid);
+        }
         arbres.push((PathBuf::from(DEPOT), cloner(depot)?));
     }
     for (nom, chemin) in &vue.volumes {
@@ -176,15 +210,11 @@ pub fn enfermer(vue: Vue) -> Result<(), String> {
         if !bon {
             return Err("nom de volume refusé".into());
         }
-        let flags = rustix::fs::OFlags::PATH
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC;
-        let fd = ctx(
-            rustix::fs::open(chemin, flags, rustix::fs::Mode::empty()),
-            || format!("volume `{nom}`"),
-        )?;
+        let fd = ouvrir(chemin, || format!("volume `{nom}`"))?;
         arbres.push((Path::new(VOLUMES).join(nom), cloner(&fd)?));
+    }
+    if let Some(cache) = &vue.cache {
+        arbres.push((CACHE.into(), cloner(&ouvrir(cache, || "cache".into())?)?));
     }
     // Avant de rien changer.
     let filtres = build_filter(Profile::Coffre)?;
@@ -226,6 +256,17 @@ fn poser(filtres: &[seccompiler::BpfProgram]) -> Result<(), String> {
         ctx(seccompiler::apply_filter(f), || "seccomp".into())?;
     }
     Ok(())
+}
+
+fn ouvrir(dossier: &Path, quoi: impl Fn() -> String) -> Res<OwnedFd> {
+    let flags = rustix::fs::OFlags::PATH
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    ctx(
+        rustix::fs::open(dossier, flags, rustix::fs::Mode::empty()),
+        quoi,
+    )
 }
 
 /// Copie détachée d'un montage, limitée à ce dossier et sans ce qui est monté
@@ -291,7 +332,7 @@ fn changer_de_racine(arbres: &[(PathBuf, OwnedFd)], rendre: bool) -> Res<()> {
                 true => MountFlags::RDONLY,
                 false => MountFlags::empty(),
             }
-        } else if rendre {
+        } else if rendre || cible.ends_with(&CACHE[1..]) {
             MountFlags::empty()
         } else {
             // Lire ne doit rien écrire, pas même une date d'accès.

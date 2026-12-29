@@ -12,7 +12,7 @@ use pingora_core::protocols::Stream;
 use pingora_core::server::ShutdownWatch;
 use pingora_core::server::configuration::ServerConf;
 use pingora_core::upstreams::peer::HttpPeer;
-use pingora_core::{Error, ErrorType, Result};
+use pingora_core::{Error, ErrorSource, ErrorType, Result};
 use pingora_proxy::{HttpProxy, ProxyHttp, Session, http_proxy};
 use ruche_config::HttpMode;
 use tokio::net::{TcpListener, TcpStream};
@@ -49,6 +49,8 @@ pub(crate) struct Gateway {
 pub(crate) struct Ctx {
     /// Instance essayée, puis celles qui restent.
     essais: VecDeque<SocketAddr>,
+    /// Déjà donnée à une seconde instance, la première étant tombée dessus.
+    refaite: bool,
     machines: Vec<u64>,
     hsts: bool,
 }
@@ -174,6 +176,47 @@ impl ProxyHttp for Gateway {
             self.instances.muette(a);
         }
         e.set_retry(!ctx.essais.is_empty());
+        e
+    }
+
+    /// L'instance a pris la demande et s'est tue avant de répondre. Une lecture
+    /// n'a rien changé : une autre peut la servir. Une seule, car la demande
+    /// elle-même a pu faire tomber la première.
+    fn error_while_proxy(
+        &self,
+        peer: &HttpPeer,
+        session: &mut Session,
+        e: Box<Error>,
+        ctx: &mut Ctx,
+        client_reused: bool,
+    ) -> Box<Error> {
+        let mut e = e.more_context(format!("Peer: {peer}"));
+        let entiere = !session.as_ref().retry_buffer_truncated();
+        if session.req_header().method.is_idempotent() && entiere {
+            e.retry.decide_reuse(client_reused);
+        } else {
+            e.set_retry(false);
+        }
+        let coupee = matches!(
+            e.etype(),
+            ErrorType::ConnectionClosed | ErrorType::ReadError | ErrorType::WriteError
+        );
+        let req = session.req_header();
+        let lecture = req.method.is_safe() && !req.headers.contains_key("upgrade");
+        let muette = *e.esource() == ErrorSource::Upstream && session.response_written().is_none();
+        if !e.retry()
+            && coupee
+            && lecture
+            && entiere
+            && muette
+            && ctx.essais.len() > 1
+            && !std::mem::replace(&mut ctx.refaite, true)
+        {
+            if let Some(a) = ctx.essais.pop_front() {
+                self.instances.muette(a);
+            }
+            e.set_retry(true);
+        }
         e
     }
 

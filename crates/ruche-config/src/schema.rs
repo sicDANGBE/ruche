@@ -765,6 +765,9 @@ const TOUTES_LES: Field = field(
 /// Quand copier, dans `[sauvegarde]` et dans un `disque`.
 pub(crate) const QUAND: [Field; 4] = [HEURE, FUSEAU, JOURS, TOUTES_LES];
 
+/// Sans `ephemere` : Ruche ne copie pas les volumes d'une tâche.
+pub(crate) const TACHE_VOLUME: &[Field] = SERVICE_VOLUME.split_at(2).0;
+
 pub(crate) const SERVICE_SAUVEGARDE: &[Field] = &[
     field(
         "vers",
@@ -1081,6 +1084,96 @@ pub(crate) const CONFIG: &[Field] = &[
     ),
 ];
 
+pub(crate) const TACHE: &[Field] = &[
+    field(
+        "node",
+        Type::Name,
+        Optional,
+        "\"pc\"",
+        "machine du cluster qui lance la tâche. Elle seule la lance. Sans lui, une nouvelle tâche va sur le maître choisi et y reste : [guide du cluster](guide-cluster.md).",
+    ),
+    field(
+        "command",
+        Type::Command,
+        Optional,
+        "[\"/bin/nettoyer\", \"--vieux\"]",
+        "programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré.",
+    ),
+    field(
+        "args",
+        Type::Command,
+        Optional,
+        "[\"--vieux\"]",
+        "remplace le `CMD` de l'image. Sans lui, l'image décide.",
+    ),
+    field(
+        "env_de",
+        Type::NameList,
+        Optional,
+        "[\"reglages\"]",
+        "objets `config` du même namespace dont les `[valeurs]` deviennent des variables. Si deux donnent la même, la dernière l'emporte ; `[env]` l'emporte sur toutes.",
+    ),
+    field(
+        "tmpfs",
+        Type::TmpfsList,
+        Optional,
+        "[\"/var/cache/app\", { path = \"/tmp\", size = \"128Mi\" }]",
+        "dossiers en mémoire où le programme peut écrire. Ce qui y est écrit compte dans `memory` et disparaît à la fin.",
+    )
+    .fields(SERVICE_TMPFS),
+    section(
+        "horaire",
+        Required,
+        "Quand lancer la tâche : à une heure dite (`heure`), ou à intervalle régulier (`toutes_les`).",
+        TACHE_HORAIRE,
+    )
+    .notes(&[
+        "Changement d'heure : la tâche part une fois, et une seule, chaque jour dit. Une heure qui n'existe pas ce jour-là (02:30 au printemps) devient l'heure suivante ; une heure qui existe deux fois compte la première fois.",
+        "Si la précédente tourne encore, le passage est sauté. `ruche status` montre les passages sautés et manqués.",
+        "Changer l'horaire ne lance rien pour les heures déjà passées.",
+    ]),
+    section(
+        "image",
+        Required,
+        "L'image à lancer. Une image corrigée par `ruche harden` s'appelle `local/<nom>@sha256:…`.",
+        SERVICE_IMAGE,
+    ),
+    section(
+        "resources",
+        Required,
+        "Ce que le programme peut consommer. Ce sont des plafonds, pas des réservations.",
+        SERVICE_RESOURCES,
+    ),
+    section(
+        "env",
+        Optional,
+        "Variables d'environnement du programme.",
+        SERVICE_ENV,
+    ),
+    section(
+        "secrets",
+        Optional,
+        "Secrets remis au programme sous forme de fichiers.",
+        SERVICE_SECRETS,
+    ),
+    section(
+        "configs",
+        Optional,
+        "Fichiers de réglages, pris dans des objets `config` du même namespace.",
+        SERVICE_CONFIGS,
+    ),
+    section(
+        "volumes",
+        Optional,
+        "Dossiers dont le contenu est gardé d'une exécution à l'autre.",
+        &[section("<nom>", Optional, "Un volume, sous le nom de votre choix.", TACHE_VOLUME)],
+    )
+    .notes(&[
+        "Un volume appartient à sa tâche. Elle n'accède pas à ceux d'un service : elle le joint par son nom, comme une autre application.",
+        "Il n'est pas dans les copies de `ruche sauvegarde`, qui ne prennent que les services.",
+    ]),
+];
+
 pub(crate) const TACHE_HORAIRE: &[Field] = &[
     field(
         "heure",
@@ -1264,21 +1357,86 @@ pub(crate) const DROIT: &[Field] = &[
 ];
 
 pub(crate) const DISQUE: &[Field] = &[
-    field("type", Type::Choice, Required, "\"vm\"", "sorte de disque")
-        .values(&[("\"vm\"", "un dossier d'une machine")]),
+    field("type", Type::Choice, Required, "\"vm\"", "sorte de disque").values(&[
+        ("\"vm\"", "un dossier d'une machine"),
+        (
+            "\"s3\"",
+            "un seau d'un stockage compatible S3, que chaque machine joint elle-même",
+        ),
+        (
+            "\"nfs\"",
+            "un export d'un serveur NFS 4.2, que Ruche monte lui-même, le temps de copier",
+        ),
+    ]),
     field(
         "machine",
         Type::Name,
-        Required,
+        Depends("obligatoire avec `type = \"vm\"`"),
         "\"dsm01\"",
         "machine où se trouve ce dossier",
     ),
     field(
         "dossier",
         Type::Text,
-        Required,
+        Depends("obligatoire avec `type = \"vm\"`"),
         "\"/mnt/disque2\"",
         "chemin absolu du dossier, hors de `/var/lib/ruche`",
+    ),
+    field(
+        "adresse",
+        Type::Text,
+        Depends("obligatoire avec `type = \"s3\"`"),
+        "\"https://s3.eu-west-3.amazonaws.com\"",
+        "adresse du stockage, `https://hôte` ou `https://hôte:port`. `http://` demande `reseau_local = true`",
+    ),
+    field(
+        "region",
+        Type::Text,
+        Depends("obligatoire avec `type = \"s3\"`"),
+        "\"eu-west-3\"",
+        "région du seau ; pour MinIO, `\"us-east-1\"` sauf réglage",
+    ),
+    field(
+        "seau",
+        Type::Text,
+        Depends("obligatoire avec `type = \"s3\"`"),
+        "\"copies\"",
+        "nom du seau (`bucket`), déjà créé, avec ses versions gardées",
+    ),
+    field(
+        "prefixe",
+        Type::Text,
+        Optional,
+        "\"ruche\"",
+        "avec `type = \"s3\"` : dossier dans le seau ; sans lui, sa racine",
+    ),
+    field(
+        "secret",
+        Type::Name,
+        Depends("obligatoire avec `type = \"s3\"`"),
+        "\"cle-s3\"",
+        "`secret` de `plateforme` qui contient la clé d'accès, sur une ligne : `identifiant:clé`",
+    ),
+    field(
+        "reseau_local",
+        Type::Bool,
+        Or("false"),
+        "true",
+        "avec `type = \"s3\"` : accepte que l'adresse soit celle d'une machine du réseau local, comme un MinIO à la maison. Sans lui, une adresse privée est refusée",
+    ),
+    field(
+        "serveur",
+        Type::Text,
+        Depends("obligatoire avec `type = \"nfs\"`"),
+        "\"nas.maison\"",
+        "nom ou adresse du serveur NFS",
+    ),
+    field(
+        "export",
+        Type::Text,
+        Depends("obligatoire avec `type = \"nfs\"`"),
+        "\"/volume1/copies\"",
+        "chemin absolu que ce serveur exporte ; ne le montez pas vous-même",
     ),
     field(
         "usage",
@@ -1293,7 +1451,7 @@ pub(crate) const DISQUE: &[Field] = &[
         Type::Bool,
         Or("false"),
         "true",
-        "reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine",
+        "reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine, et un `s3` ou un `nfs` vaut pour toutes",
     ),
     HEURE,
     FUSEAU,
@@ -1304,14 +1462,14 @@ pub(crate) const DISQUE: &[Field] = &[
         Type::Size,
         Optional,
         "\"5Mi\"",
-        "octets par seconde, au plus, que chaque autre machine du cluster envoie sur ce disque, `\"64Ki\"` au moins ; sans lui, la moitié de ce que le lien sait porter ; les copies de cette machine et les restaurations ne sont pas bridées",
+        "avec `type = \"vm\"` : octets par seconde, au plus, que chaque autre machine du cluster envoie sur ce disque, `\"64Ki\"` au moins ; sans lui, la moitié de ce que le lien sait porter ; les copies de cette machine et les restaurations ne sont pas bridées",
     ),
     field(
         "part_max",
         Type::Int,
         Optional,
         "50",
-        "part du disque que chaque autre machine du cluster peut occuper, corbeille comprise, de 1 à 95 centièmes ; sans elle, 50",
+        "avec `type = \"vm\"` : part du disque que chaque autre machine du cluster peut occuper, corbeille comprise, de 1 à 95 centièmes ; sans elle, 50",
     ),
 ];
 
@@ -1513,6 +1671,39 @@ LANGUE = "fr"
         fields: CONFIG,
     },
     Resource {
+        kind: Kind::Tache,
+        summary: "un programme lancé à heure dite, qui finit",
+        place: "un projet, ou une équipe",
+        kube: &["CronJob", "Job"],
+        notes: &[
+            "Elle s'écrit comme un `service`, sans port ni sonde : personne ne la joint. Elle joint les services du projet par leur nom, et Internet par un `envol`.",
+            "Une seule machine la lance, jamais deux fois en même temps. Elle a réussi si son programme sort avec le code 0. Un échec ne la relance pas : elle repart à l'heure suivante, ou tout de suite par `ruche tache lancer <nom>`.",
+            "`ruche status` montre le prochain départ et le dernier résultat, `ruche tache <nom>` les 10 derniers, `ruche logs <nom>` ce qu'elle a écrit la dernière fois. `ruche stop <nom>` la suspend.",
+            "Une tâche et un service du même namespace ne portent pas le même nom.",
+        ],
+        example: r#"api = "ruche/v1"
+kind = "tache"
+name = "nettoyage"
+namespace = "maison/site"
+command = ["/app/nettoyer", "--vieux"]
+
+[horaire]
+heure = "03:00"
+jours = ["lundi", "jeudi"]
+fuseau = "Europe/Paris"
+rattrapage = "2h"
+duree_max = "30m"
+
+[image]
+ref = "docker.io/organisation/app@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[resources]
+cpu = "500m"
+memory = "256Mi"
+"#,
+        fields: TACHE,
+    },
+    Resource {
         kind: Kind::Disque,
         summary: "un endroit où Ruche range les copies des services",
         place: "`plateforme` seulement",
@@ -1521,6 +1712,8 @@ LANGUE = "fr"
             "Un service le nomme dans `[sauvegarde]` : `ruche explain service.sauvegarde`. Tant qu'un service le nomme, il ne se supprime pas.",
             "Un disque de la même machine ne protège pas de la perte de cette machine.",
             "Avec `heure` et `fuseau`, ou `toutes_les`, Ruche y copie de lui-même son état et les services qui y vont. Un service qui a son propre horaire dans `[sauvegarde]` suit le sien. Sans aucun horaire, rien ne part seul : `ruche sauvegarde lancer`.",
+            "Un `s3` se joint de chaque machine. La clé d'accès va dans un `secret` de `plateforme`, `identifiant:clé`. Le seau garde ses anciennes versions, et la clé ne peut pas les effacer : `ruche disque` signale l'inverse. Droits à donner : guide de la sauvegarde.",
+            "Un `nfs` se joint aussi de chaque machine. Il ne reçoit que des données chiffrées, mais n'a pas d'effacement différé : un pirate qui tient la machine peut y détruire les copies.",
             "Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.",
         ],
         example: r#"api = "ruche/v1"

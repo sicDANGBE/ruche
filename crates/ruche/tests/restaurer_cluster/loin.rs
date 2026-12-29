@@ -59,7 +59,7 @@ fn machine_sees_only_its_own_folder() {
     // L'état du cluster ne suffit pas à ouvrir le disque de c.
     let o = a.ruche(&["sauvegarde", "lancer"]);
     let dit = String::from_utf8_lossy(&o.stdout).into_owned() + &err(&o);
-    assert!(!o.status.success() && dit.contains("R1743"), "{dit}");
+    assert!(!o.status.success() && dit.contains("R1744"), "{dit}");
     assert!(depots(dd.path()).is_empty());
     confirmer(&c, dd.path());
     let dit = a.ok(&["sauvegarde", "lancer"]);

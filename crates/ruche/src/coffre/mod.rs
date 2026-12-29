@@ -13,11 +13,13 @@ pub mod loin;
 pub mod machine;
 mod menage;
 pub mod mesure;
+pub mod nfs;
 pub mod processus;
 pub mod recevoir;
 pub mod rendre;
 pub mod reprise;
 mod restaurer;
+pub mod s3;
 pub mod serveur;
 pub mod service;
 #[cfg(test)]
@@ -146,6 +148,9 @@ impl Echec {
                 "rien n'est perdu : ce qui est arrivé ne sera pas renvoyé ; voyez `ruche node`, puis relancez, ou attendez la prochaine copie"
             }
             "R1743" => {
+                "le secret doit être dans `plateforme` et tenir en une ligne, `identifiant:clé` : `ruche secret set <nom> -n plateforme`"
+            }
+            "R1744" => {
                 "sur la machine qui a ce disque : vérifiez le dossier (`findmnt <dossier>`), puis `sudo ruche disque accepter <nom>`"
             }
             _ => "relancez : `ruche sauvegarde lancer`",

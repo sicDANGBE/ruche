@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use ruche_api::{Admitted, Harden, Hardened, Images};
 use ruche_authz::effective_level;
-use ruche_config::{Diagnostic, ImageRef, Kind, Level, NamespaceSpec, Object, ServiceSpec};
+use ruche_config::{Diagnostic, ImageRef, Level, NamespaceSpec, ServiceSpec};
 use ruche_core::NamespacePath;
 use ruche_image::{Change, ImageConfig, ImageError, ImageStore, LOCAL, Puller, Verdict};
 use ruche_state::StateNode;
@@ -264,12 +264,7 @@ impl Images for NodeImages {
         Box::pin(async move {
             let services: Vec<ServiceSpec> = {
                 let state = self.state.read();
-                let all = state.list(Kind::Service, Some(&n.path)).into_iter();
-                all.filter_map(|v| match &v.value {
-                    Object::Service(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect()
+                state.programmes(Some(&n.path)).cloned().collect()
             };
             let mut out = Vec::new();
             for s in services {

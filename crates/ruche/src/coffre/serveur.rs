@@ -28,6 +28,7 @@
 
 pub mod choix;
 pub mod commande;
+pub mod lointain;
 pub(super) mod suite;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,6 +61,8 @@ use super::service::{
     BATTEMENT, Delais, Enfant, Lanceur, disques, interne, nom_depot, refus, tube,
 };
 use super::{Echec, cle};
+pub use lointain::Endroit;
+use lointain::Lointain;
 pub use suite::{Demande, Volumes};
 
 /// Clé de l'avancement dans l'état local.
@@ -74,12 +77,12 @@ pub(super) const PAR: &str = "ruche restaurer --machine";
 /// repartent aussi loin que cela au-dessus des siens.
 const MARGE_EPOQUES: u64 = 1 << 20;
 
-/// Un dépôt précis, sur un disque branché ici.
+/// Un dépôt précis, sur un disque branché ici ou dans un stockage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
-    /// Dossier du disque.
-    pub dossier: PathBuf,
+    /// Où est le disque.
+    pub dossier: Endroit,
     /// Machine qui y a copié.
     pub machine: u64,
     /// Numéro du dépôt.
@@ -205,57 +208,89 @@ fn illisible(e: impl std::fmt::Display) -> Echec {
     Echec::new("R1728", e.to_string())
 }
 
-/// Dépôt trouvé dans un dossier.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+/// Dépôt trouvé sur un disque.
+#[derive(Debug, Clone)]
 pub struct Depot {
     /// Machine qui l'a écrit.
     pub machine: u64,
     /// Son numéro : il augmente quand la clé des copies change.
     pub numero: u64,
-    /// Dossier du disque.
-    pub dossier: PathBuf,
+    /// Où est le disque.
+    pub dossier: Endroit,
+    /// Pour un stockage : la clé qui l'ouvre, et ce qui y a été vu.
+    pub loin: Option<Lointain>,
+}
+
+/// Machine et numéro du dépôt de ce nom.
+fn nomme(nom: &str) -> Option<(u64, u64)> {
+    let (machine, numero) = nom.strip_prefix("machine-")?.split_once('-')?;
+    let (machine, numero) = (machine.parse().ok()?, numero.parse().ok()?);
+    (nom_depot(machine, numero) == nom).then_some((machine, numero))
+}
+
+impl PartialEq for Depot {
+    fn eq(&self, autre: &Self) -> bool {
+        self.rang() == autre.rang()
+    }
 }
 
 impl Depot {
+    fn rang(&self) -> (u64, u64, &Endroit) {
+        (self.machine, self.numero, &self.dossier)
+    }
+
     /// Son dossier à lui.
     pub fn chemin(&self) -> PathBuf {
-        self.dossier.join(self.nom())
+        self.dossier.chemin(&self.nom())
     }
 
     fn nomme(dossier: &Path, nom: &str) -> Option<Depot> {
-        let (machine, numero) = nom.strip_prefix("machine-")?.split_once('-')?;
+        let (machine, numero) = nomme(nom)?;
         let d = Depot {
-            machine: machine.parse().ok()?,
-            numero: numero.parse().ok()?,
-            dossier: dossier.to_owned(),
+            machine,
+            numero,
+            dossier: Endroit::Dossier(dossier.to_owned()),
+            loin: None,
         };
-        (d.nom() == nom && d.la().unwrap_or(false)).then_some(d)
+        d.la().unwrap_or(false).then_some(d)
     }
 
     fn nom(&self) -> String {
         nom_depot(self.machine, self.numero)
     }
 
+    /// Dossier de son disque.
+    fn ici(&self) -> io::Result<&Path> {
+        let d = self.dossier.dossier();
+        d.ok_or_else(|| io::ErrorKind::Unsupported.into())
+    }
+
     /// Vrai si c'est bien un dépôt, et pas un lien.
     fn la(&self) -> io::Result<bool> {
-        let d = generation::depot(&self.dossier, &self.nom())?;
+        let d = generation::depot(self.ici()?, &self.nom())?;
         let s = rustix::fs::statat(&d, "config", rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
         Ok(rustix::fs::FileType::from_raw_mode(s.st_mode).is_file())
     }
 
     /// Quand son `ruche.cle` a été écrit : les parts qui l'ouvrent servaient ce jour-là.
     fn servait(&self) -> Option<u64> {
-        let d = generation::depot(&self.dossier, &self.nom()).ok()?;
+        if let Some(l) = &self.loin {
+            return l.servait;
+        }
+        let d = generation::depot(self.ici().ok()?, &self.nom()).ok()?;
         let s = rustix::fs::statat(&d, cle::FICHIER, rustix::fs::AtFlags::SYMLINK_NOFOLLOW);
         u64::try_from(s.ok()?.st_mtime).ok()
     }
 
     fn generation(&self) -> io::Result<Lue> {
-        generation::lire_dans(&self.dossier, &self.nom())
+        match &self.loin {
+            Some(l) => Ok(l.generation),
+            None => generation::lire_dans(self.ici()?, &self.nom()),
+        }
     }
 
     fn marquer(&self, n: u64) -> io::Result<()> {
-        generation::ecrire_dans(&self.dossier, &self.nom(), n)
+        generation::ecrire_dans(self.ici()?, &self.nom(), n)
     }
 }
 
@@ -268,7 +303,7 @@ fn depots(dossier: &Path) -> io::Result<Vec<Depot>> {
                 .and_then(|n| Depot::nomme(dossier, n)),
         );
     }
-    tous.sort();
+    tous.sort_by(|a, b| a.rang().cmp(&b.rang()));
     Ok(tous)
 }
 
@@ -289,6 +324,12 @@ pub fn trouver(dossier: &Path) -> Result<Vec<Depot>, Echec> {
         return Ok(vec![d]);
     }
     let mut tous = depots(&dossier).map_err(absent)?;
+    tous.reverse();
+    choisir_machine(&ou.to_string(), tous)
+}
+
+/// Les copies d'une seule machine, ou pourquoi il faut choisir. `ou` : le disque.
+fn choisir_machine(ou: &str, tous: Vec<Depot>) -> Result<Vec<Depot>, Echec> {
     let machines: BTreeSet<u64> = tous.iter().map(|d| d.machine).collect();
     if machines.len() > 1 {
         let noms: Vec<String> = tous
@@ -304,7 +345,6 @@ pub fn trouver(dossier: &Path) -> Result<Vec<Depot>, Echec> {
             ),
         ));
     }
-    tous.reverse();
     match tous.is_empty() {
         true => Err(Echec::new(
             "R1726",
@@ -348,12 +388,18 @@ async fn ouvrir(
     tube: Option<OwnedFd>,
 ) -> Result<Ouvert, Echec> {
     let delais = Delais::default();
+    let (dossier, distant) = depot.dossier.lieu();
+    let porte = lointain::porte(
+        &depot.dossier,
+        depot.loin.as_ref().and_then(|l| l.cle.as_ref()),
+    )?;
     let mission = Mission {
         usage: Usage::Lire,
         cgroup: None,
         disque: Disque {
-            nom: depot.dossier.display().to_string(),
-            dossier: depot.dossier.clone(),
+            nom: depot.dossier.to_string(),
+            dossier,
+            distant,
             depot: nom_depot(depot.machine, depot.numero),
             connu: true,
             precedent: None,
@@ -365,11 +411,12 @@ async fn ouvrir(
         battement: BATTEMENT,
         loin: None,
         tenir: Tenir::default(),
+        cache: None,
     };
     // Seul à le lire, ici.
     let tour = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
     let mut e = lanceur
-        .lancer(mission, tube, None, tour, delais.reponse)
+        .relier(porte, mission, tube, tour, delais.reponse)
         .await?;
     match e.lire().await {
         Ok(Nouvelle::Disque) => e.muet = delais.muet,
@@ -480,6 +527,10 @@ pub struct Contenu {
     pub alertes: Vec<String>,
     /// Un dépôt plus récent, qui n'a pas de copie de l'état.
     pub plus_recent: Option<PathBuf>,
+    /// Le dépôt d'où elle vient.
+    depot: Depot,
+    /// Tous ceux qui ont été trouvés dans un stockage, celui-là compris.
+    loin: Vec<Depot>,
     maitre: MasterKey,
     enveloppe: WrappedKey,
 }
@@ -625,6 +676,8 @@ impl Contenu {
             relue: etat.relue,
             copies: BTreeMap::new(),
             plus_recent: None,
+            loin: vec![],
+            depot: depot.clone(),
             maitre: o.maitre,
             enveloppe: o.enveloppe,
         };
@@ -687,7 +740,7 @@ impl Contenu {
     pub fn generation(&self) -> Result<u64, Echec> {
         let etat = magasin(self.relue.etat());
         let mut plus_grand = nombre(etat.blob(BLOB_GENERATION).unwrap_or_default());
-        for d in ses_depots(&etat, &self.source) {
+        for d in ses_depots(&etat, &self.source).iter().chain(&self.loin) {
             match d.generation() {
                 Ok(Lue::Numero(n)) => plus_grand = plus_grand.max(n),
                 // Pris tel quel, il finirait par ne plus pouvoir augmenter.
@@ -718,7 +771,7 @@ impl Contenu {
     pub fn a_savoir(&self) -> Vec<String> {
         let etat = magasin(self.relue.etat());
         let mut dits = absents(&etat, &self.source);
-        for d in ses_depots(&etat, &self.source) {
+        for d in ses_depots(&etat, &self.source).iter().chain(&self.loin) {
             let quoi = match d.generation() {
                 Ok(Lue::Illisible) => "illisible, il sera refait".to_owned(),
                 Err(e) => e.to_string(),
@@ -735,16 +788,21 @@ impl Contenu {
 fn inconnus(etat: &Store, source: &Source, machine: &str) -> Vec<String> {
     let seule = registre_de(etat).is_none_or(|r| r.machines.len() < 2);
     let siens = disques(etat).filter_map(|d| {
+        // Un stockage ne se branche pas.
         let Lieu::Vm {
             machine: porteuse,
             dossier,
-        } = &d.lieu;
-        let connue = super::service::Fiche::lire(etat, &d.name).id.is_some();
+        } = &d.lieu
+        else {
+            return None;
+        };
+        let connue = super::service::Fiche::lire(etat, d, source.machine);
+        let connue = connue.id.is_some();
         if connue || !(seule || porteuse.as_str() == machine) {
             return None;
         }
         let la = depots(Path::new(dossier)).unwrap_or_default();
-        let la = la.iter().any(|x| x.machine == source.machine) || *dossier == source.dossier.to_string_lossy();
+        let la = la.iter().any(|x| x.machine == source.machine) || source.dossier.dossier() == Some(Path::new(dossier));
         (!la).then(|| {
             format!(
                 "disque « {} » : aucune copie dans {dossier}, et cette copie de l'état n'en connaît pas ; s'il a servi, branchez-le avant de continuer, il a peut-être les plus récentes",
@@ -755,14 +813,13 @@ fn inconnus(etat: &Store, source: &Source, machine: &str) -> Vec<String> {
     siens.collect()
 }
 
-/// Dépôts de l'ancien serveur branchés ici, celui de la copie compris.
+/// Dépôts de l'ancien serveur branchés ici, celui de la copie compris. Ceux d'un stockage
+/// n'y sont pas : il faut sa clé, que le démon aura.
 fn ses_depots(etat: &Store, source: &Source) -> Vec<Depot> {
-    let mut dossiers = BTreeSet::from([source.dossier.clone()]);
-    for d in disques(etat) {
-        let Lieu::Vm { dossier, .. } = &d.lieu;
-        dossiers.insert(dossier.into());
-    }
-    let siens = dossiers.iter().flat_map(|d| depots(d).unwrap_or_default());
+    let mut endroits: BTreeSet<Endroit> = disques(etat).map(Endroit::de).collect();
+    endroits.insert(source.dossier.clone());
+    let dossiers = endroits.iter().filter_map(Endroit::dossier);
+    let siens = dossiers.flat_map(|d| depots(d).unwrap_or_default());
     siens.filter(|d| d.machine == source.machine).collect()
 }
 
@@ -771,17 +828,21 @@ fn ses_depots(etat: &Store, source: &Source) -> Vec<Depot> {
 fn absents(etat: &Store, source: &Source) -> Vec<String> {
     let porte = declare(etat, source).map(|d| d.name);
     let copie = |d: &&ruche_config::DisqueSpec| {
-        let f = super::service::Fiche::lire(etat, &d.name);
+        let f = super::service::Fiche::lire(etat, d, source.machine);
         f.id.is_some() && f.machine == source.machine && Some(&d.name) != porte.as_ref()
     };
-    let siens = disques(etat).filter(copie).filter(|d| {
-        let Lieu::Vm { dossier, .. } = &d.lieu;
-        let la = depots(Path::new(dossier)).unwrap_or_default();
-        !la.iter().any(|x| x.machine == source.machine)
-    });
-    let dits = siens.map(|d| {
-        let Lieu::Vm { dossier, .. } = &d.lieu;
-        format!("disque « {} » : ses copies ne sont pas dans {dossier}, il n'est sans doute pas branché", d.name)
+    let dits = disques(etat).filter(copie).filter_map(|d| {
+        let endroit = Endroit::de(d);
+        let dossier = endroit.dossier()?;
+        let la = depots(dossier).unwrap_or_default();
+        let la = la.iter().any(|x| x.machine == source.machine);
+        (!la).then(|| {
+            format!(
+                "disque « {} » : ses copies ne sont pas dans {}, il n'est sans doute pas branché",
+                d.name,
+                dossier.display()
+            )
+        })
     });
     dits.collect()
 }
@@ -1113,13 +1174,8 @@ impl Place {
         parts: &[Share],
         c: &Contenu,
     ) -> Result<Reprises, Echec> {
-        let depot = Depot {
-            machine: c.source.machine,
-            numero: c.source.numero,
-            dossier: c.source.dossier.clone(),
-        };
         let (lecture, ecriture) = tube()?;
-        let mut o = ouvrir(lanceur, &depot, parts, Some(ecriture)).await?;
+        let mut o = ouvrir(lanceur, &c.depot, parts, Some(ecriture)).await?;
         let dossier = crate::driver::Paths::under(&self.data).images;
         let magasin = ImageStore::open(dossier).map_err(rate)?;
         let importer = verser(&mut o.enfant, c.copie.id.to_string(), lecture, move |f| {
@@ -1368,7 +1424,7 @@ pub fn cluster_refuse(c: &Contenu) -> Echec {
 /// Disque déclaré qui porte ce dépôt.
 fn declare(state: &Store, s: &Source) -> Option<ruche_config::DisqueSpec> {
     let sien = |d: &&ruche_config::DisqueSpec| {
-        let f = super::service::Fiche::lire(state, &d.name);
+        let f = super::service::Fiche::lire(state, d, s.machine);
         f.id.as_ref() == Some(&s.id) && f.machine == s.machine && f.numero == s.numero
     };
     disques(state).find(sien).cloned()

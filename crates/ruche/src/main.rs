@@ -208,13 +208,19 @@ fn main() -> ExitCode {
             Commande::Restaurer {
                 copie,
                 depuis,
+                region,
+                reseau_local,
+                cle_s3,
                 cluster_perdu,
                 abandonner,
                 data,
                 ..
             } => {
                 let o = coffre::serveur::commande::Options {
-                    depuis: depuis.as_deref().map(std::path::Path::new),
+                    depuis: depuis.as_deref(),
+                    region: region.as_deref(),
+                    reseau_local: *reseau_local,
+                    cle_s3: cle_s3.as_deref(),
                     copie: copie.as_deref(),
                     cluster_perdu: *cluster_perdu,
                     abandonner: *abandonner,

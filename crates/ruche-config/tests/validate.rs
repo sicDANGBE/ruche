@@ -831,7 +831,9 @@ fn disk_is_read() {
     };
     assert_eq!(d.usage, UsageDisque::Sauvegarde);
     assert!(!d.defaut);
-    let Lieu::Vm { machine, dossier } = &d.lieu;
+    let Lieu::Vm { machine, dossier } = &d.lieu else {
+        panic!()
+    };
     assert_eq!(
         (machine.as_str(), dossier.as_str()),
         ("dsm01", "/mnt/disque2")
@@ -840,10 +842,139 @@ fn disk_is_read() {
     assert_eq!(o.key().to_string(), "disque/plateforme/coffre");
     assert!(matches!(o, Object::Disque(d) if d.defaut));
     let ecrit = |de: &str, a: &str| disque("").replace(de, a);
-    refuse(&ecrit("\"vm\"", "\"nfs\""), "R1705", "pas encore");
-    refuse(&ecrit("\"vm\"", "\"s3\""), "R1705", "pas encore");
     refuse(&ecrit("\"vm\"", "\"zfs\""), "R1705", "zfs");
     refuse(&ecrit("\"sauvegarde\"", "\"autre\""), "R1705", "autre");
+}
+
+/// Le disque `coffre`, dans un seau.
+fn disque_s3(fin: &str) -> String {
+    format!(
+        r#"api = "ruche/v1"
+kind = "disque"
+name = "coffre"
+namespace = "plateforme"
+type = "s3"
+adresse = "https://s3.exemple.org"
+region = "eu-west-3"
+seau = "copies"
+secret = "cle-s3"
+usage = "sauvegarde"
+{fin}"#
+    )
+}
+
+#[test]
+fn s3_disk_is_read() {
+    let lieu = |src: &str| match load_str(src).unwrap().object {
+        Object::Disque(d) => d.lieu,
+        _ => panic!(),
+    };
+    let voulu = |adresse: &str, prefixe: &str, reseau_local| Lieu::S3 {
+        adresse: adresse.into(),
+        region: "eu-west-3".into(),
+        seau: "copies".into(),
+        prefixe: prefixe.into(),
+        secret: "cle-s3".parse().unwrap(),
+        reseau_local,
+    };
+    let https = "https://s3.exemple.org";
+    assert_eq!(lieu(&disque_s3("")), voulu(https, "", false));
+    assert_eq!(
+        lieu(&disque_s3("prefixe = \"ruche/a\"\nreseau_local = true\n")),
+        voulu(https, "ruche/a", true)
+    );
+    let a = |de: &str, vers: &str, fin: &str| disque_s3(fin).replace(de, vers);
+    let http = a(
+        "https://s3.exemple.org",
+        "http://192.168.1.9:9000",
+        "reseau_local = true\n",
+    );
+    assert_eq!(lieu(&http), voulu("http://192.168.1.9:9000", "", true));
+
+    refuse(&http.replace("reseau_local = true", ""), "R1705", "http://");
+    refuse(&a("\"sauvegarde\"", "\"travail\"", ""), "R1704", "travail");
+    for faux in [
+        "s3.exemple.org",
+        "https://",
+        "https://s3.exemple.org/copies",
+        "https://AKIA:cle@s3.exemple.org",
+        "https://s3.exemple.org:0",
+        "ftp://s3.exemple.org",
+    ] {
+        refuse(&a("https://s3.exemple.org", faux, ""), "R1705", "`adresse`");
+    }
+    refuse(&a("eu-west-3", "eu west", ""), "R1705", "`region`");
+    refuse(&a("\"copies\"", "\"co/pies\"", ""), "R1705", "`seau`");
+    for faux in ["/ruche", "a//b", "a/../b", "a b"] {
+        refuse(
+            &disque_s3(&format!("prefixe = \"{faux}\"\n")),
+            "R1705",
+            "`prefixe`",
+        );
+    }
+    // Ce qui est propre à une sorte ne se perd pas en silence dans l'autre.
+    for vm in [
+        "machine = \"pc\"",
+        "dossier = \"/a\"",
+        "debit_max = \"5Mi\"",
+        "part_max = 20",
+    ] {
+        let nom = vm.split(' ').next().unwrap();
+        refuse(&disque_s3(&format!("{vm}\n")), "R1705", &format!("`{nom}`"));
+    }
+    refuse(&disque("seau = \"copies\"\n"), "R1705", "`seau`");
+}
+
+#[test]
+fn nfs_disk_is_read() {
+    let ecrit = |serveur: &str, export: &str, fin: &str| {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"nas\"\nnamespace = \"plateforme\"\ntype = \"nfs\"\nserveur = \"{serveur}\"\nexport = \"{export}\"\nusage = \"sauvegarde\"\n{fin}"
+        )
+    };
+    for (serveur, export, lu) in [
+        ("nas.maison", "/volume1/copies/", "/volume1/copies"),
+        ("192.168.1.9", "/", "/"),
+        ("fd00::9", "/copies à moi", "/copies à moi"),
+    ] {
+        let Object::Disque(d) = load_str(&ecrit(serveur, export, "")).unwrap().object else {
+            panic!()
+        };
+        let voulu = Lieu::Nfs {
+            serveur: serveur.into(),
+            export: lu.into(),
+        };
+        assert_eq!(d.lieu, voulu);
+        assert_eq!((d.lieu.sorte(), d.lieu.machine()), ("nfs", None));
+    }
+    for faux in ["", "nas:/copies", "nas maison", "a,b", "[fd00::9]"] {
+        refuse(&ecrit(faux, "/a", ""), "R1705", "`serveur`");
+    }
+    for faux in ["", "copies", "/a/../b", "/a//b", "/a\\nb"] {
+        refuse(&ecrit("nas", faux, ""), "R1705", "`export`");
+    }
+    for autre in ["part_max = 20", "seau = \"copies\"", "dossier = \"/a\""] {
+        let nom = autre.split(' ').next().unwrap();
+        let src = ecrit("nas", "/a", &format!("{autre}\n"));
+        refuse(&src, "R1705", &format!("`{nom}`"));
+    }
+    let o = load_str(&ecrit("nas", "/a", "")).unwrap().object;
+    let requis = ruche_config::niveau::requis(&o).map(|n| (n.champ, n.niveau));
+    assert_eq!(requis, Some(("type = \"nfs\"", 3)));
+}
+
+/// Une clé collée au mauvais endroit ne ressort pas dans l'erreur.
+#[test]
+fn pasted_key_is_not_repeated() {
+    let src = disque_s3("").replace(
+        "https://s3.exemple.org",
+        "https://AKIA:tresor@s3.exemple.org",
+    );
+    let d = load_str(&src).unwrap_err();
+    assert!(
+        d.iter()
+            .all(|d| !format!("{} {:?}", d.message, d.help).contains("tresor"))
+    );
 }
 
 #[test]
@@ -910,7 +1041,7 @@ fn old_files_parse_unchanged() {
     }
 }
 
-/// Un cluster dont une machine en est au niveau 1 ne reçoit rien de cela.
+/// Un cluster dont une machine en est à un niveau plus bas ne reçoit rien de cela.
 #[test]
 fn old_level_refuses_the_new_fields() {
     let requis = |src: &str| {
@@ -932,11 +1063,16 @@ fn old_level_refuses_the_new_fields() {
         requis(&a_donnees("", "[sauvegarde]\nvers = [\"coffre\"]\n")),
         Some(("sauvegarde", 2))
     );
-    // Les deux sont au même niveau : c'est l'horaire qui est nommé.
     let quand = "toutes_les = \"6h\"\n";
-    assert_eq!(requis(&disque(quand)), Some(("heure", 2)));
+    assert_eq!(requis(&disque(quand)), Some(("heure", 3)));
+    assert_eq!(requis(&disque_s3("")), Some(("type = \"s3\"", 3)));
+    assert_eq!(
+        requis(&disque("debit_max = \"5Mi\"\n")),
+        Some(("debit_max", 3))
+    );
+    assert_eq!(requis(&disque("part_max = 20\n")), Some(("part_max", 3)));
     let service = a_donnees("", &format!("[sauvegarde]\nvers = [\"coffre\"]\n{quand}"));
-    assert_eq!(requis(&service), Some(("heure", 2)));
+    assert_eq!(requis(&service), Some(("heure", 3)));
 }
 
 /// Le volume oublié ne reviendrait pas avec le serveur : le dire avant.

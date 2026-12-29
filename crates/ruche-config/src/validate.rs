@@ -483,6 +483,7 @@ fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
         Kind::Droit => droit_obj(cx, &root, name, namespace),
         Kind::Disque => disque_obj(cx, &root, name, namespace),
         Kind::Config => config_obj(cx, &root, name, namespace),
+        Kind::Tache => tache_obj(cx, &root, name, namespace),
     }
 }
 
@@ -669,8 +670,6 @@ fn service_obj(
         }
     };
 
-    let command = cx.program(root, "command");
-    let args = cx.words(root, "args");
     let load = cx.section(r, "load").and_then(|s| {
         cx.unknown_keys(&s, schema::SERVICE_LOAD);
         if !s.t.contains_key("command") {
@@ -679,6 +678,101 @@ fn service_obj(
         cx.program(&s, "command")
     });
 
+    let (probe, timing) = match cx.section(r, "probe") {
+        Some(s) => probe(cx, &s),
+        None => {
+            cx.err("R0201", "sonde de vie manquante", 0..0).help =
+                Some("chaque service doit avoir une section [probe], par exemple `[probe]` `http = \"/\"` `port = 8080`".into());
+            (None, ProbeTiming::default())
+        }
+    };
+
+    let start = cx.section(r, "demarrage").and_then(|s| start(cx, r, &s));
+
+    let p = programme(cx, root, schema::SERVICE_VOLUME);
+    let genre = genre(cx, root, &p.ecrits);
+    let sauvegarde = cx
+        .section(r, "sauvegarde")
+        .and_then(|s| sauvegarde(cx, &s, &p.ecrits));
+    let containers = containers(cx, r, &p.volumes, &ports);
+
+    Some(Object::Service(ServiceSpec {
+        ports,
+        export,
+        trace,
+        load,
+        probe_timing: timing,
+        start,
+        copies,
+        containers,
+        genre,
+        sauvegarde,
+        ..p.service(name, namespace, probe)?
+    }))
+}
+
+/// Ce qu'un service et une tâche écrivent de la même façon.
+struct Programme {
+    image: Option<ImageRef>,
+    exceptions: Vec<String>,
+    resources: Option<Resources>,
+    command: Option<Vec<String>>,
+    args: Option<Vec<String>>,
+    env: BTreeMap<String, EnvValue>,
+    env_from: Vec<Name>,
+    secret_files: BTreeMap<Name, String>,
+    configs: BTreeMap<Name, String>,
+    volumes: BTreeMap<Name, VolumeSpec>,
+    ecrits: Volumes,
+    tmpfs: Vec<String>,
+    tmpfs_sizes: BTreeMap<String, Memory>,
+    node: Option<Name>,
+}
+
+impl Programme {
+    /// Rien s'il manque un champ, déjà signalé.
+    fn service(
+        self,
+        name: Option<Name>,
+        namespace: Option<NamespacePath>,
+        probe: Option<Probe>,
+    ) -> Option<ServiceSpec> {
+        Some(ServiceSpec {
+            name: name?,
+            namespace: namespace?,
+            image: self.image?,
+            resources: self.resources?,
+            probe: probe?,
+            probe_timing: ProbeTiming::default(),
+            env: self.env,
+            volumes: self.volumes,
+            tmpfs: self.tmpfs,
+            tmpfs_sizes: self.tmpfs_sizes,
+            ports: vec![],
+            export: false,
+            secret_files: self.secret_files,
+            trace: false,
+            image_exceptions: self.exceptions,
+            command: self.command,
+            args: self.args,
+            load: None,
+            node: self.node,
+            configs: self.configs,
+            env_from: self.env_from,
+            start: None,
+            copies: 1,
+            containers: BTreeMap::new(),
+            genre: None,
+            sauvegarde: None,
+            config_files: BTreeMap::new(),
+        })
+    }
+}
+
+fn programme(cx: &mut Cx<'_>, root: &Sec<'_>, volume: &'static [Field]) -> Programme {
+    let r = root.t;
+    let command = cx.program(root, "command");
+    let args = cx.words(root, "args");
     let mut exceptions = Vec::new();
     let image = match cx.section(r, "image") {
         Some(s) => {
@@ -712,17 +806,6 @@ fn service_obj(
             None
         }
     };
-
-    let (probe, timing) = match cx.section(r, "probe") {
-        Some(s) => probe(cx, &s),
-        None => {
-            cx.err("R0201", "sonde de vie manquante", 0..0).help =
-                Some("chaque service doit avoir une section [probe], par exemple `[probe]` `http = \"/\"` `port = 8080`".into());
-            (None, ProbeTiming::default())
-        }
-    };
-
-    let start = cx.section(r, "demarrage").and_then(|s| start(cx, r, &s));
 
     let env = env(cx, r);
     let secret_files = secret_files(cx, r);
@@ -760,7 +843,7 @@ fn service_obj(
                     "retirez `disque` : un volume reste sur le disque de sa machine. Pour ses copies, écrivez `[sauvegarde]` avec `vers`".into(),
                 );
             }
-            cx.keys_outside(&sub, volume_keys());
+            cx.keys_outside(&sub, volume_keys(volume));
             let vname: Option<Name> = match k.parse() {
                 Ok(n) => Some(n),
                 Err(e) => {
@@ -798,10 +881,6 @@ fn service_obj(
         }
     }
 
-    let genre = genre(cx, root, &ecrits);
-    let sauvegarde = cx
-        .section(r, "sauvegarde")
-        .and_then(|s| sauvegarde(cx, &s, &ecrits));
     let hidden: Vec<&str> = volumes
         .values()
         .map(|v| v.path.as_str())
@@ -809,85 +888,47 @@ fn service_obj(
         .collect();
     let configs = config_dirs(cx, r, &hidden);
     let env_from = env_from(cx, root);
-    let containers = containers(cx, r, &volumes, &ports);
-
-    Some(Object::Service(ServiceSpec {
-        name: name?,
-        namespace: namespace?,
-        image: image?,
-        resources: resources?,
-        probe: probe?,
-        probe_timing: timing,
-        env,
-        volumes,
-        tmpfs,
-        tmpfs_sizes,
-        ports,
-        export,
-        secret_files,
-        trace,
-        image_exceptions: exceptions,
+    Programme {
+        image,
+        exceptions,
+        resources,
         command,
         args,
-        load,
-        genre,
-        sauvegarde,
-        node: node(cx, root),
-        configs,
+        env,
         env_from,
-        start,
-        copies,
-        containers,
-        config_files: BTreeMap::new(),
-    }))
+        secret_files,
+        configs,
+        volumes,
+        ecrits,
+        tmpfs,
+        tmpfs_sizes,
+        node: node(cx, root),
+    }
 }
 
-/// Champs lus dans un volume, et `disque`, refusé avec sa propre phrase.
-fn volume_keys() -> Vec<&'static str> {
-    let lus = schema::SERVICE_VOLUME.iter().map(|f| f.name);
-    lus.chain(["disque"]).collect()
-}
-
-/// Volumes écrits dans le fichier ; vrai pour un volume éphémère.
-type Volumes = BTreeMap<String, bool>;
-
-fn gardes(volumes: &Volumes) -> impl Iterator<Item = &str> {
-    let gardes = volumes.iter().filter(|(_, ephemere)| !**ephemere);
-    gardes.map(|(nom, _)| nom.as_str())
-}
-
-/// `type = "stateless"` ou `"stateful"`. Écrit, il doit dire vrai : un volume
-/// oublié là perdrait ses données.
-fn genre(cx: &mut Cx<'_>, root: &Sec<'_>, volumes: &Volumes) -> Option<Genre> {
-    let ecrit = cx.opt_str(root, "type")?;
-    let span = Cx::item_span(root, "type");
-    match ecrit.as_str() {
-        "stateful" => return Some(Genre::Stateful),
-        "stateless" => {}
-        autre => {
-            cx.err("R1701", format!("type de service inconnu `{autre}`"), span)
-                .help = Some("valeurs permises : \"stateless\", \"stateful\"".into());
-            return None;
+fn tache_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_root(root, schema::TACHE);
+    let horaire = match cx.section(root.t, "horaire") {
+        Some(s) => horaire(cx, &s),
+        None => {
+            cx.err("R0106", "section [horaire] manquante", 0..0).help = Some(
+                "ajoutez `[horaire]` avec `toutes_les = \"1h\"`, ou `heure = \"03:00\"` et `fuseau = \"Europe/Paris\"`".into(),
+            );
+            None
         }
-    }
-    if let Some(nom) = gardes(volumes).next() {
-        cx.err(
-            "R1701",
-            format!("un service `stateless` ne garde rien, or le volume `{nom}` est à garder"),
-            span,
-        )
-        .help = Some(format!(
-            "écrivez `type = \"stateful\"`, ou `ephemere = true` dans `[volumes.{nom}]` si son contenu peut se perdre"
-        ));
-    } else if root.t.contains_key("sauvegarde") {
-        cx.err(
-            "R1701",
-            "un service `stateless` n'a rien à copier, or il a une section [sauvegarde]",
-            span,
-        )
-        .help = Some("retirez `[sauvegarde]`, ou écrivez `type = \"stateful\"`".into());
-    }
-    Some(Genre::Stateless)
+    };
+    // Jamais essayée : une tâche finit, elle ne répond à personne.
+    let probe = Probe::Exec { cmd: vec![] };
+    let programme = programme(cx, root, schema::TACHE_VOLUME).service(name, namespace, Some(probe));
+    Some(Object::Tache(TacheSpec {
+        horaire: horaire?,
+        programme: programme?,
+    }))
 }
 
 /// Section `[horaire]`.
@@ -987,6 +1028,54 @@ fn heure(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Quand> {
         jours,
         fuseau: fuseau?,
     })
+}
+
+/// Champs lus dans un volume, et `disque`, refusé avec sa propre phrase.
+fn volume_keys(champs: &'static [Field]) -> Vec<&'static str> {
+    let lus = champs.iter().map(|f| f.name);
+    lus.chain(["disque"]).collect()
+}
+
+/// Volumes écrits dans le fichier ; vrai pour un volume éphémère.
+type Volumes = BTreeMap<String, bool>;
+
+fn gardes(volumes: &Volumes) -> impl Iterator<Item = &str> {
+    let gardes = volumes.iter().filter(|(_, ephemere)| !**ephemere);
+    gardes.map(|(nom, _)| nom.as_str())
+}
+
+/// `type = "stateless"` ou `"stateful"`. Écrit, il doit dire vrai : un volume
+/// oublié là perdrait ses données.
+fn genre(cx: &mut Cx<'_>, root: &Sec<'_>, volumes: &Volumes) -> Option<Genre> {
+    let ecrit = cx.opt_str(root, "type")?;
+    let span = Cx::item_span(root, "type");
+    match ecrit.as_str() {
+        "stateful" => return Some(Genre::Stateful),
+        "stateless" => {}
+        autre => {
+            cx.err("R1701", format!("type de service inconnu `{autre}`"), span)
+                .help = Some("valeurs permises : \"stateless\", \"stateful\"".into());
+            return None;
+        }
+    }
+    if let Some(nom) = gardes(volumes).next() {
+        cx.err(
+            "R1701",
+            format!("un service `stateless` ne garde rien, or le volume `{nom}` est à garder"),
+            span,
+        )
+        .help = Some(format!(
+            "écrivez `type = \"stateful\"`, ou `ephemere = true` dans `[volumes.{nom}]` si son contenu peut se perdre"
+        ));
+    } else if root.t.contains_key("sauvegarde") {
+        cx.err(
+            "R1701",
+            "un service `stateless` n'a rien à copier, or il a une section [sauvegarde]",
+            span,
+        )
+        .help = Some("retirez `[sauvegarde]`, ou écrivez `type = \"stateful\"`".into());
+    }
+    Some(Genre::Stateless)
 }
 
 /// `heure`, `jours`, `fuseau` ou `toutes_les`, écrits à même `[sauvegarde]` ou un
@@ -2122,20 +2211,21 @@ fn disque_obj(
         cx.err("R1705", msg, span).help =
             Some("prenez un autre nom : `ruche disque` les confondrait".into());
     }
-    let vm = match cx.req_str(root, "type", "type = \"vm\"").as_deref() {
-        None => false,
-        Some("vm") => true,
-        Some(autre) => {
-            let msg = match autre {
-                "nfs" | "s3" => format!("les disques `{autre}` ne sont pas encore disponibles"),
-                _ => format!("type de disque inconnu `{autre}`"),
-            };
+    let sorte = cx.req_str(root, "type", "type = \"vm\"");
+    let sorte = sorte.and_then(|s| match s.as_str() {
+        "vm" => Some(Sorte::Vm),
+        "s3" => Some(Sorte::S3),
+        "nfs" => Some(Sorte::Nfs),
+        autre => {
+            let msg = format!("type de disque inconnu `{autre}`");
             let span = Cx::item_span(root, "type");
-            cx.err("R1705", msg, span).help =
-                Some("écrivez `type = \"vm\"` : un dossier d'une machine".into());
-            false
+            cx.err("R1705", msg, span).help = Some(
+                "`\"vm\"` : un dossier d'une machine ; `\"nfs\"` : un export d'un serveur ; `\"s3\"` : un seau"
+                    .into(),
+            );
+            None
         }
-    };
+    });
     let usage = match cx
         .req_str(root, "usage", "usage = \"sauvegarde\"")
         .as_deref()
@@ -2165,9 +2255,14 @@ fn disque_obj(
             None
         }
     };
-    let machine: Option<Name> = cx.parsed(root, "machine", "machine = \"dsm01\"", true);
-    let dossier = cx.req_str(root, "dossier", "dossier = \"/mnt/disque2\"");
-    let dossier = dossier.and_then(|d| dossier_de_disque(cx, root, &d));
+    let lieu = sorte.and_then(|s| {
+        s.seule(cx, root);
+        match s {
+            Sorte::Vm => lieu_vm(cx, root),
+            Sorte::S3 => lieu_s3(cx, root),
+            Sorte::Nfs => lieu_nfs(cx, root),
+        }
+    });
     let defaut = cx.opt_bool(root, "defaut").unwrap_or(false);
     let quand = quand(cx, root);
     let debit_max: Option<Memory> = cx.parsed(root, "debit_max", "debit_max = \"5Mi\"", false);
@@ -2185,20 +2280,180 @@ fn disque_obj(
                 .into(),
         );
     }
-    let lieu = Lieu::Vm {
-        machine: machine?,
-        dossier: dossier?,
-    };
     Some(Object::Disque(DisqueSpec {
         name: name?,
         namespace: namespace?,
         usage: usage?,
-        lieu: vm.then_some(lieu)?,
+        lieu: lieu?,
         defaut,
         quand,
         debit_max,
         part_max: part_max.and_then(|p| u8::try_from(p).ok()),
     }))
+}
+
+/// Sorte de disque : chacune a ses champs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sorte {
+    Vm,
+    S3,
+    Nfs,
+}
+
+const SORTES: [(Sorte, &str, &[&str]); 3] = [
+    (
+        Sorte::Vm,
+        "vm",
+        &["machine", "dossier", "debit_max", "part_max"],
+    ),
+    (
+        Sorte::S3,
+        "s3",
+        &[
+            "adresse",
+            "region",
+            "seau",
+            "prefixe",
+            "secret",
+            "reseau_local",
+        ],
+    ),
+    (Sorte::Nfs, "nfs", &["serveur", "export"]),
+];
+
+impl Sorte {
+    /// Refuse les champs d'une autre sorte : ignorés, ils tromperaient.
+    fn seule(self, cx: &mut Cx<'_>, root: &Sec<'_>) {
+        for (_, nom, champs) in SORTES.iter().filter(|(s, ..)| *s != self) {
+            for c in champs.iter().filter(|c| root.t.contains_key(c)) {
+                let msg = format!("`{c}` ne va qu'avec `type = \"{nom}\"`");
+                let span = Cx::item_span(root, c);
+                cx.err("R1705", msg, span).help = Some(format!("retirez `{c}`, ou changez `type`"));
+            }
+        }
+    }
+}
+
+fn lieu_vm(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Lieu> {
+    let machine: Option<Name> = cx.parsed(root, "machine", "machine = \"dsm01\"", true);
+    let dossier = cx.req_str(root, "dossier", "dossier = \"/mnt/disque2\"");
+    let dossier = dossier.and_then(|d| dossier_de_disque(cx, root, &d));
+    Some(Lieu::Vm {
+        machine: machine?,
+        dossier: dossier?,
+    })
+}
+
+/// Lettres, chiffres, `-`, `_` et `.` : rien à échapper dans une requête signée.
+fn mot(t: &str) -> bool {
+    let bon = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+    !matches!(t, "" | "." | "..") && t.bytes().all(bon)
+}
+
+fn lieu_s3(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Lieu> {
+    let reseau_local = cx.opt_bool(root, "reseau_local").unwrap_or(false);
+    let exemple = "adresse = \"https://s3.eu-west-3.amazonaws.com\"";
+    let adresse = cx.req_str(root, "adresse", exemple);
+    let adresse = adresse.and_then(|a| {
+        let msg = match (a.split_once("://"), reseau_local) {
+            (Some(("https", h)), _) | (Some(("http", h)), true) if hote_et_port(h) => {
+                return Some(a);
+            }
+            (Some(("http", h)), false) if hote_et_port(h) => {
+                "`adresse` : `http://` ne protège rien en route, sauf sur votre réseau"
+            }
+            // Jamais répétée : une clé a pu y être collée.
+            _ => "`adresse` attendue : `https://hôte` ou `https://hôte:port`, sans rien après",
+        };
+        let span = Cx::item_span(root, "adresse");
+        cx.err("R1705", msg, span).help = Some(
+            "le seau va dans `seau` ; `http://` demande `reseau_local = true`, vers une machine de votre réseau"
+                .into(),
+        );
+        None
+    });
+    let mut simple = |champ: &str, exemple: &str| {
+        let v = cx.req_str(root, champ, exemple)?;
+        if mot(&v) {
+            return Some(v);
+        }
+        let span = Cx::item_span(root, champ);
+        cx.err("R1705", format!("`{champ}` : valeur impossible"), span)
+            .help = Some("lettres, chiffres, `-`, `_` et `.` seulement".into());
+        None
+    };
+    let region = simple("region", "region = \"eu-west-3\"");
+    let seau = simple("seau", "seau = \"copies\"");
+    let prefixe = cx.opt_str(root, "prefixe").unwrap_or_default();
+    if !prefixe.is_empty() && !prefixe.split('/').all(mot) {
+        let span = Cx::item_span(root, "prefixe");
+        cx.err("R1705", "`prefixe` : dossier impossible", span).help = Some(
+            "par exemple `\"ruche/copies\"` : lettres, chiffres, `-`, `_` et `.`, sans `/` au début"
+                .into(),
+        );
+    }
+    let secret = cx.parsed(root, "secret", "secret = \"cle-s3\"", true);
+    Some(Lieu::S3 {
+        adresse: adresse?,
+        region: region?,
+        seau: seau?,
+        prefixe,
+        secret: secret?,
+        reseau_local,
+    })
+}
+
+fn lieu_nfs(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Lieu> {
+    let serveur = cx.req_str(root, "serveur", "serveur = \"nas.maison\"");
+    let serveur = serveur.and_then(|s| {
+        if mot(&s) || s.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Some(s);
+        }
+        let span = Cx::item_span(root, "serveur");
+        cx.err("R1705", "`serveur` : nom ou adresse attendu", span)
+            .help = Some("le chemin va dans `export`".into());
+        None
+    });
+    let export = cx.req_str(root, "export", "export = \"/volume1/copies\"");
+    let export = export.and_then(|e| {
+        if let Some(d) = chemin_absolu(&e).filter(|d| d.len() < 1000) {
+            return Some(d.to_owned());
+        }
+        let msg = format!("`export` : `{}` impossible", e.escape_debug());
+        let span = Cx::item_span(root, "export");
+        cx.err("R1705", msg, span).help = Some(
+            "le chemin absolu que le serveur exporte, sans `..` ni `//`, par exemple `/volume1/copies`"
+                .into(),
+        );
+        None
+    });
+    Some(Lieu::Nfs {
+        serveur: serveur?,
+        export: export?,
+    })
+}
+
+/// Ce chemin sans `/` final, s'il est absolu et sans détour.
+fn chemin_absolu(ecrit: &str) -> Option<&str> {
+    let d = ecrit.strip_suffix('/').unwrap_or(ecrit);
+    let droit = |r: &str| r.split('/').all(vrai_nom) && !r.contains(char::is_control);
+    match ecrit {
+        "/" => Some(ecrit),
+        _ => d.strip_prefix('/').is_some_and(droit).then_some(d),
+    }
+}
+
+/// `hôte` ou `hôte:port` ; une adresse IPv6 est entre crochets.
+fn hote_et_port(h: &str) -> bool {
+    let (nom, reste) = match h.strip_prefix('[').and_then(|h| h.split_once(']')) {
+        Some((ip, reste)) => (ip.parse::<std::net::Ipv6Addr>().is_ok(), reste),
+        None => match h.split_once(':') {
+            Some((n, _)) => (mot(n), &h[n.len()..]),
+            None => (mot(h), ""),
+        },
+    };
+    let port = |p: &str| p.parse::<u16>().is_ok_and(|p| p > 0);
+    nom && (reste.is_empty() || reste.strip_prefix(':').is_some_and(port))
 }
 
 /// Chemin absolu, sans `/` final, hors des données de Ruche.

@@ -19,13 +19,14 @@ use serde_json::{Value, json};
 
 use super::super::Echec;
 use super::super::etat::secondes;
+use super::super::s3::{CheminS3, CleS3};
 use super::super::service::Lanceur;
 use super::choix::lire;
 use super::suite::a_garder;
 use super::{
-    Avancement, Contenu, Demande, Depot, Etape, Place, Reglages, Volumes, abandonnee, ailleurs,
-    cluster_refuse, court, d_un_cluster, deja_servi, encore_la, nom, registre, services, trouver,
-    vivantes,
+    Avancement, Contenu, Demande, Depot, Endroit, Etape, Place, Reglages, Volumes, abandonnee,
+    ailleurs, cluster_refuse, court, d_un_cluster, deja_servi, encore_la, lointain, nom, registre,
+    services, trouver, vivantes,
 };
 use crate::install;
 use crate::keyring;
@@ -37,8 +38,14 @@ const REGISTRE: Duration = Duration::from_secs(20);
 /// Options de la commande.
 #[derive(Debug)]
 pub struct Options<'a> {
-    /// Dossier du disque, ou du dépôt.
-    pub depuis: Option<&'a Path>,
+    /// Dossier du disque, ou du dépôt ; ou l'adresse d'un export NFS ou d'un stockage S3.
+    pub depuis: Option<&'a str>,
+    /// Région de ce stockage.
+    pub region: Option<&'a str>,
+    /// Il est sur le réseau local.
+    pub reseau_local: bool,
+    /// Fichier où est sa clé d'accès ; sinon, elle est demandée.
+    pub cle_s3: Option<&'a Path>,
     /// Copie de l'état ; la dernière sinon.
     pub copie: Option<&'a str>,
     /// Aucune autre machine du cluster ne reviendra.
@@ -433,7 +440,13 @@ async fn abandonner(
             possible?;
             vec![]
         }
-        Some(r) => r?,
+        Some(r) => {
+            let mut rates = r?;
+            if engagee {
+                rates.extend(rendre_loin(o, a).await);
+            }
+            rates
+        }
     };
     if !engagee {
         if marche {
@@ -467,21 +480,89 @@ async fn abandonner(
     })
 }
 
-/// Dossier du disque : celui donné, ou celui d'avant.
-fn dossier(o: &Options<'_>, a: Option<&Avancement>) -> Result<Vec<Depot>, Arret> {
-    let Some(d) = o.depuis.or(a.map(|a| &*a.source.dossier)) else {
+/// Rend à l'ancien serveur le stockage d'où venait la copie. Rend ce qui n'a pas pu l'être.
+async fn rendre_loin(o: &Options<'_>, a: &Avancement) -> Option<String> {
+    let c = &a.source.dossier;
+    if c.dossier().is_some() {
+        return None;
+    }
+    let fait = async {
+        let cle = cle(o, c).await?;
+        let (machine, n) = (a.source.machine, a.generation);
+        lointain::rendre(&lanceur()?, c, cle.as_ref(), machine, n).await?;
+        Ok::<_, Arret>(())
+    };
+    match fait.await {
+        Ok(()) => None,
+        Err(Arret::Echec(e)) => Some(e.texte),
+        Err(Arret::Texte(t)) => Some(t),
+        Err(Arret::Renonce | Arret::Suspendu) => Some(c.to_string()),
+    }
+}
+
+/// Ce que dit `--depuis`.
+fn endroit(o: &Options<'_>) -> Result<Option<Endroit>, Arret> {
+    let Some(d) = o.depuis else {
+        return Ok(None);
+    };
+    match lointain::comprendre(d, o.region, o.reseau_local) {
+        Some(c) => Ok(Some(c?)),
+        None if o.region.is_some() || o.reseau_local => Err(Arret::Texte(
+            "`--region` et `--reseau-local` vont avec un stockage S3 : `--depuis https://hôte/seau/préfixe`".into(),
+        )),
+        None => Ok(Some(Endroit::Dossier(d.into()))),
+    }
+}
+
+/// De quoi ouvrir cet endroit, s'il le faut.
+async fn cle(o: &Options<'_>, ou: &Endroit) -> Result<Option<CleS3>, Arret> {
+    match ou {
+        Endroit::S3(c) => cle_s3(o, c).await.map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// La clé d'accès : jamais dans un argument, que tout le serveur peut lire.
+async fn cle_s3(o: &Options<'_>, ou: &CheminS3) -> Result<CleS3, Arret> {
+    let texte = match o.cle_s3 {
+        Some(f) => {
+            let lu = ruche_cli::lire_prive(f);
+            lu.map_err(|e| format!("{} : {e}", f.display()))?
+        }
+        None => {
+            let quoi = format!("Clé d'accès de {ou}, `identifiant:clé` : ");
+            ruche_cli::demander_cache(&quoi).await
+        }
+    };
+    let lue = CleS3::comprendre(texte.as_bytes());
+    lue.map_err(|e| Arret::Texte(format!("clé d'accès illisible : {e}")))
+}
+
+/// Dépôts du disque donné, ou de celui d'avant.
+async fn depots(
+    o: &Options<'_>,
+    lanceur: &Lanceur,
+    a: Option<&Avancement>,
+) -> Result<Vec<Depot>, Arret> {
+    let Some(d) = endroit(o)?.or(a.map(|a| a.source.dossier.clone())) else {
         return Err(Arret::Texte(
-            "donnez le dossier où le disque de sauvegarde est monté : `--depuis /mnt/coffre`"
+            "dites où sont les copies : `--depuis /mnt/coffre`, le dossier où le disque est monté, `--depuis nfs://serveur/export` ou `--depuis https://hôte/seau/préfixe`"
                 .into(),
         ));
     };
-    let mut depots = trouver(d)?;
+    let mut depots = match &d {
+        Endroit::Dossier(d) => trouver(d)?,
+        c => {
+            let cle = cle(o, c).await?;
+            eprintln!("Recherche des copies dans {c}…");
+            lointain::trouver(lanceur, c, cle.as_ref()).await?
+        }
+    };
     if let Some(a) = a {
         depots.retain(|d| (d.machine, d.numero) == (a.source.machine, a.source.numero));
         if depots.is_empty() {
             return Err(Arret::Texte(format!(
-                "{} n'a pas le dépôt de la restauration commencée",
-                d.display()
+                "{d} n'a pas le dépôt de la restauration commencée"
             )));
         }
     }
@@ -501,7 +582,7 @@ async fn poser(
         demander_l_arret(systemd)?;
     }
     let lanceur = lanceur()?;
-    let depots = dossier(o, commencee)?;
+    let depots = depots(o, &lanceur, commencee).await?;
     let copie = commencee.map(|a| &*a.copie).or(o.copie);
     let (c, parts) = ouvrir(&lanceur, &depots, copie, "l'ancien serveur").await?;
     // Un refus se dit avant de demander l'accord.
@@ -604,8 +685,13 @@ async fn deverrouiller(api: &ApiClient, nom: &str, parts: Option<&Parts>) -> Res
 }
 
 async fn suivre(o: &Options<'_>, api: &ApiClient, a: &Avancement) -> Result<ExitCode, Arret> {
-    let dossier = match o.depuis {
-        Some(_) => dossier(o, Some(a))?.pop().map(|d| d.dossier),
+    let dossier = match endroit(o)? {
+        // Le démon a la clé : il verra lui-même si les copies y sont.
+        Some(c) if c.dossier().is_none() => Some(c),
+        Some(_) => {
+            let siens = depots(o, &lanceur()?, Some(a)).await?;
+            siens.into_iter().next_back().map(|d| d.dossier)
+        }
         None => None,
     };
     let d = Demande {
@@ -662,7 +748,7 @@ async fn volumes_seuls(o: &Options<'_>, api: &ApiClient, vu: &Value) -> Result<E
     }
     deverrouiller(api, "ce cluster", None).await?;
     let lanceur = lanceur()?;
-    let depots = dossier(o, None)?;
+    let depots = depots(o, &lanceur, None).await?;
     let (c, _) = ouvrir(&lanceur, &depots, o.copie, "la machine perdue").await?;
     let nom = &c.relue.entete.nom;
     let cle = c
@@ -727,11 +813,6 @@ fn resume(c: &Contenu, voulu: impl Fn(&String) -> bool) -> Value {
     let siens: Vec<&ServiceSpec> = services(c.relue.etat())
         .filter(|s| voulu(&nom(s)))
         .collect();
-    let depot = Depot {
-        machine: c.source.machine,
-        numero: c.source.numero,
-        dossier: c.source.dossier.clone(),
-    };
     let mut avertis = c.alertes.clone();
     avertis.extend(c.a_brancher());
     json!({
@@ -739,7 +820,7 @@ fn resume(c: &Contenu, voulu: impl Fn(&String) -> bool) -> Value {
         "date": secondes(c.copie.date),
         "copie": c.copie.id.to_string(),
         "ruche": e.ruche,
-        "depot": depot.chemin(),
+        "depot": c.depot.chemin(),
         "architecture": (e.architecture != std::env::consts::ARCH).then_some(&e.architecture),
         "avertissements": avertis,
         "services": siens.iter().map(|s| ligne(s)).collect::<Vec<_>>(),

@@ -309,8 +309,9 @@ impl NodeDebugger {
         if s.trace.is_some() {
             let avis = format!(
                 "traçage de `{}` : ses secrets deviennent visibles ici. Chaque ligne et chaque \
-                 programme sont inscrits à l'audit. Une pause de plus de 30 s peut faire \
-                 remplacer l'instance.",
+                 programme sont inscrits à l'audit. En pause, elle ne reçoit plus de \
+                 visiteurs, et Ruche la remplace après 5 minutes, ou après le `relance_apres` de \
+                 sa sonde.",
                 s.instance
             );
             let _ = output.send(Trame::Avis(avis)).await;

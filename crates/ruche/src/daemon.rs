@@ -447,7 +447,10 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let disques = Arc::new(Mesureur::new(
         state.clone(),
         o.data.clone(),
-        sonde_processus(std::env::current_exe().map_err(|e| e.to_string())?),
+        sonde_processus(
+            std::env::current_exe().map_err(|e| e.to_string())?,
+            Arc::downgrade(&coffre),
+        ),
     ));
     let mesures = tokio::spawn({
         let disques = disques.clone();

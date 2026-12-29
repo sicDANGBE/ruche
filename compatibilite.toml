@@ -26,3 +26,12 @@ niveaux = "1..2"
 messages = "1..1"
 avec = ["0.3", "0.4"]
 depuis = ["0.3", "0.4"]
+
+# Prudente : la 0.6 lit encore les niveaux 1 et 2, mais seule la 0.5 lui est
+# voisine. À essayer avec les binaires publiés de la 0.5.0 avant de sortir la
+# 0.6.0. Une 0.4 ou une 0.3 passe d'abord par la 0.5.
+[versions."0.6"]
+niveaux = "1..3"
+messages = "1..1"
+avec = ["0.5"]
+depuis = ["0.5"]

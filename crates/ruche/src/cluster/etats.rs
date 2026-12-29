@@ -44,6 +44,7 @@ impl Cluster {
         let o = self.operateur.get().ok_or("démarrage en cours")?;
         Ok(EtatMachine {
             services: o.services(),
+            taches: o.taches(),
             memoire: o.memory(),
             caa: verrou(&self.caa).clone(),
         })
@@ -235,6 +236,7 @@ mod tests {
                     .into_iter()
                     .collect(),
             ),
+            taches: BTreeMap::new(),
             memoire: None,
             caa: BTreeMap::new(),
         };

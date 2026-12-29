@@ -13,7 +13,7 @@ use crate::registre::Registre;
 use crate::store::{Command, Store};
 
 /// Plus haut niveau que cette version sait lire.
-pub const NIVEAU: u32 = 2;
+pub const NIVEAU: u32 = 3;
 /// Plus bas niveau que cette version sait lire.
 pub const PLANCHER: u32 = 1;
 
@@ -208,10 +208,16 @@ mod tests {
                 value: postcard::to_stdvec(&NIVEAU).unwrap(),
             },
             objet(
-                "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"a\"\ndossier = \"/mnt/d\"\nusage = \"sauvegarde\"\ndefaut = true\ndebit_max = \"5Mi\"\npart_max = 20\n",
+                "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"s3\"\nadresse = \"https://s3.example\"\nregion = \"r\"\nseau = \"copies\"\nprefixe = \"p\"\nsecret = \"web\"\nreseau_local = true\nusage = \"sauvegarde\"\n",
+            ),
+            objet(
+                "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"nfs\"\nserveur = \"nas.example\"\nexport = \"/copies\"\nusage = \"sauvegarde\"\n",
+            ),
+            objet(
+                "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"a\"\ndossier = \"/mnt/d\"\nusage = \"sauvegarde\"\ndefaut = true\ntoutes_les = \"6h\"\ndebit_max = \"5Mi\"\npart_max = 20\n",
             ),
             objet(&format!(
-                "kind = \"service\"\nnamespace = \"a/x\"\ntype = \"stateful\"\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.data]\npath = \"/data\"\n[volumes.cache]\npath = \"/cache\"\nephemere = true\n[sauvegarde]\nvers = [\"web\"]\ndossiers = [\"data\"]\n",
+                "kind = \"service\"\nnamespace = \"a/x\"\ntype = \"stateful\"\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.data]\npath = \"/data\"\n[volumes.cache]\npath = \"/cache\"\nephemere = true\n[sauvegarde]\nvers = [\"web\"]\ndossiers = [\"data\"]\nheure = \"03:00\"\nfuseau = \"UTC\"\n",
                 "0".repeat(64)
             )),
             objet("kind = \"personne\"\nnamespace = \"plateforme\"\nnode = \"b\"\nuid = 1001\n"),
@@ -222,6 +228,10 @@ mod tests {
             objet(
                 "kind = \"config\"\nnamespace = \"a/x\"\n[fichiers]\n\"a.conf\" = \"x\"\n[valeurs]\nA = \"1\"\n",
             ),
+            objet(&format!(
+                "kind = \"tache\"\nnamespace = \"a/y\"\n[horaire]\nheure = \"03:00\"\nfuseau = \"UTC\"\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n",
+                "0".repeat(64)
+            )),
             // En dernier : ensuite, un ordre sans signature est écarté.
             r.fondation(),
         ];
@@ -245,8 +255,8 @@ mod tests {
             Command::Delete(o.key()),
             Command::Delete(o.key()),
             annonce(1).ecriture(2),
-            lot(8),
             lot(9),
+            lot(10),
             Command::Controle { numero: 1 },
         ];
         let mut s = Store::new(Bus::new(16));
@@ -303,10 +313,21 @@ mod tests {
             e.to_string(),
             "`disque` demande un Ruche plus récent sur pc (0.1.0)"
         );
-        s.apply(annonce(NIVEAU).ecriture(2));
+        s.apply(annonce(2).ecriture(2));
         s.apply(preparer(&s, 1, &put).unwrap().unwrap());
         assert_eq!(s.niveau(), 2);
         assert_eq!(preparer(&s, 1, &put), Ok(None));
+        // Un champ de plus dans un objet déjà connu : le niveau d'après.
+        for neuf in [
+            "toutes_les = \"6h\"\n",
+            "debit_max = \"5Mi\"\n",
+            "part_max = 20\n",
+        ] {
+            let o = ruche_config::load(std::path::Path::new("t.toml"), &format!("{toml}{neuf}"));
+            let put = Command::Put(Box::new(o.unwrap().object));
+            let e = preparer(&s, 1, &put).unwrap_err();
+            assert_eq!(e.machines, ["pc (0.2.0)"], "{neuf}");
+        }
     }
 
     /// Une nouveauté attend que toutes les machines sachent la lire, éteintes

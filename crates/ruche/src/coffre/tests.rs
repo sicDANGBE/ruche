@@ -6,8 +6,10 @@ mod horaire;
 mod loin;
 mod machines;
 mod menage;
+mod nas;
 mod pertes;
 mod restaurer;
+mod s3;
 mod serveur;
 
 use std::collections::VecDeque;
@@ -32,22 +34,41 @@ use super::etat::{Essai, Suivi, Suivis};
 use super::hote::{Export, Garde, Hote, Volumes};
 use super::machine::{Ici, Reglages};
 use super::mesure::{Mesureur, Sonde, mesurer};
-use super::processus::{GENERATION, Mission, Nouvelle, Place, Usage, chercher, servir, trame};
+use super::nfs::{self, Distant};
+use super::processus::{
+    GENERATION, Lieu, Mission, Nouvelle, Place, Usage, chercher, servir, trame,
+};
+use super::s3::Attente;
 use super::service::{Coffre, Delais, Fait, Lanceur};
 use super::{Echec, cle};
 use crate::keyring::tests::Env;
 
 /// `ruche __coffre` dans un fil : tout, sauf l'enfermement.
-pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>, prise: Option<UnixStream>) {
+pub fn fil(canal: UnixStream, mut m: Mission, tube: Option<OwnedFd>, prise: Option<UnixStream>) {
     std::thread::spawn(move || {
         let mener = || {
-            if let Usage::Chercher(machine) = m.usage {
+            let s3 = m.disque.distant.as_ref().and_then(Distant::s3).cloned();
+            // Pas de vrai montage ici : l'export est un dossier de cette machine.
+            if let Some(Distant::Nfs(c)) = &m.disque.distant {
+                m.disque.dossier = c.export.clone().into();
+                if nfs::repondre(&canal, &m)? {
+                    return Ok(());
+                }
+            }
+            if let (Usage::Chercher(machine), None) = (m.usage, &s3) {
                 return chercher(&canal, &m, machine);
             }
             if let Usage::Recevoir(_) = m.usage {
                 attendre_le_disque(&m.disque.dossier.join(&m.disque.depot));
             }
-            if m.loin.is_none() {
+            let (prise, lieu) = match (s3, prise) {
+                (Some(c), Some(p)) => {
+                    let a = Attente::preparer(&m, c, p, m.cache.clone())?;
+                    (None, Lieu::Attendu(Box::new(a)))
+                }
+                (_, prise) => (prise, Lieu::Dossier),
+            };
+            if m.loin.is_none() && matches!(lieu, Lieu::Dossier) {
                 m.ouvrir()?;
             }
             let tenu = match m.usage {
@@ -64,6 +85,7 @@ pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>, prise: Option<U
                 coupe: || (),
                 loin: prise.map(|p| (p, m.loin.unwrap_or_default())),
                 tenu,
+                lieu,
             };
             servir(&canal, place)
         };

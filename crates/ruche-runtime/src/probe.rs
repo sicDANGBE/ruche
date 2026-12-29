@@ -231,6 +231,8 @@ fn coffre(depot: &str, volume: &str, rendre: bool) -> ExitCode {
         preparer(None)?;
         let depot = std::fs::File::open(depot).map_err(|e| e.to_string())?;
         enfermer(Vue {
+            cache: None,
+            distant: false,
             depot: Some(depot.into()),
             volumes: vec![("v".into(), volume.into())],
             rendre,
