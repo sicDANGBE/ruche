@@ -215,12 +215,19 @@ pub struct NamespaceSpec {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Quota {
+    /// Cœurs que ses instances se partagent, sur chaque machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<Cpu>,
     /// Total de la mémoire déclarée par les programmes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
     /// Total des volumes, y compris ceux qu'un service supprimé a laissés.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disque: Option<Memory>,
+    /// Octets lus, et octets écrits, par seconde sur chaque machine. Pour une
+    /// équipe seulement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debit_disque: Option<Memory>,
     /// Nombre de projets, pour une équipe seulement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projets: Option<u32>,

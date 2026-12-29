@@ -80,7 +80,9 @@ impl Noyau {
         let un = |l: &Ligne| {
             let r = l.texte.split_once("oom-kill:")?.1;
             let cg = r.split_once("task_memcg=")?.1.split(',').next()?;
-            let id = cg.strip_prefix("/ruche/")?.split('/').next()?;
+            let id = cg.strip_prefix("/ruche/")?;
+            // `eq.<équipe>` et `pr.<projet>` portent un point, une instance jamais.
+            let id = id.split('/').find(|p| !p.contains('.'))?;
             Some((l.at, id.to_owned()))
         };
         self.0.iter().filter_map(un).collect()
@@ -1159,5 +1161,12 @@ mod tests {
             texte: "oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=x,mems_allowed=0,oom_memcg=/ruche/web-1,task_memcg=/ruche/web-1,task=node,pid=9,uid=1".into(),
         }]);
         assert_eq!(n.tues(), [(7, "web-1".to_owned())]);
+        let groupe = |cg: &str| {
+            let texte = format!("oom-kill:task_memcg=/ruche/{cg},task=node");
+            Noyau(vec![Ligne { at: 7, texte }]).tues()
+        };
+        for cg in ["eq.boutique/web-1", "eq.boutique/pr.site/web-1/app"] {
+            assert_eq!(groupe(cg), [(7, "web-1".to_owned())], "{cg}");
+        }
     }
 }

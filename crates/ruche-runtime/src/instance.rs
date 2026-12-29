@@ -73,7 +73,8 @@ impl Runtime {
     /// de mémoire sans le cache que le noyau peut reprendre. `None` : elle ne
     /// tourne pas.
     pub fn consomme(&self, id: &str) -> Option<(u64, u64)> {
-        let dir = self.cgroup_root.join(id);
+        let cg = self.cgroup(id);
+        let dir = cg.dir();
         let lire = |f: &str| fs::read_to_string(dir.join(f)).ok();
         let champ = |t: &str, nom: &str| -> Option<u64> {
             let l = t
@@ -111,10 +112,6 @@ impl Runtime {
 
     pub(crate) fn instance_dir(&self, id: &str) -> PathBuf {
         self.state_root.join(id)
-    }
-
-    pub(crate) fn cgroup(&self, id: &str) -> Cgroup {
-        Cgroup::new(self.cgroup_root.join(id))
     }
 
     /// Lance le conteneur ; renvoie le pid hôte de son init. Les erreurs de
@@ -473,7 +470,7 @@ impl Runtime {
 
 /// Écrit un fichier lisible par son seul propriétaire dès sa création, puis
 /// le met en place d'un coup.
-fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     match fs::remove_file(&tmp) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),

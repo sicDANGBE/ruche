@@ -203,10 +203,28 @@ pub fn ext4_de(taille: &str) -> Ext4 {
     fs
 }
 
+/// Le même, sur un disque, une partition ou un volume LVM.
+pub fn ext4_sur(dev: &str) -> Ext4 {
+    ok(Command::new("mkfs.ext4").args(["-qF", "-O", "encrypt", dev]));
+    let (mnt, img) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    ok(Command::new("mount").arg(dev).arg(mnt.path()));
+    std::fs::set_permissions(mnt.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    Ext4 { mnt, img }
+}
+
 /// Tue les conteneurs et retire les interfaces laissés par ce test (au
 /// début, et à la fin même en cas d'échec) : une instance orpheline garderait
 /// la même adresse que la suivante.
 pub struct Purge;
+
+fn remove_cgroup(dir: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)?.flatten() {
+        if e.path().is_dir() {
+            remove_cgroup(&e.path())?;
+        }
+    }
+    std::fs::remove_dir(dir)
+}
 
 impl Purge {
     pub fn now() {
@@ -217,7 +235,7 @@ impl Purge {
             for e in dir.flatten().filter(|e| e.path().is_dir()) {
                 let _ = std::fs::write(e.path().join("cgroup.kill"), "1");
                 for _ in 0..50 {
-                    if std::fs::remove_dir(e.path()).is_ok() {
+                    if remove_cgroup(&e.path()).is_ok() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(100));

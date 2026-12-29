@@ -15,6 +15,7 @@ mod depot;
 mod driver;
 mod edge;
 mod entree;
+mod groupes;
 mod images;
 mod install;
 mod journal;

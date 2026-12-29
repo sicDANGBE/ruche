@@ -97,12 +97,14 @@ Copie des traces de débogage vers un stockage S3, pour ce namespace et ses proj
 
 ### `[quota]`
 
-Enveloppe de l'équipe et de tous ses projets. Au-delà, un envoi est refusé ; rien de ce qui tourne ne s'arrête.
+Enveloppe de l'équipe et de tous ses projets. Au-delà, un envoi est refusé, ou les services ralentissent (`cpu`, `debit_disque`) ; Ruche n'arrête rien pour un quota, mais un service trop ralenti peut échouer à sa sonde et être relancé.
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
+| `cpu` | CPU | aucun | cœurs que ses services se partagent, sur chaque machine. Rien n'est refusé : au-delà, ils ralentissent. Quand la machine est pleine, chaque équipe reçoit selon ce nombre. |
 | `memory` | taille | aucun | total de la mémoire déclarée, avec les copies, les conteneurs ajoutés et les tâches. Un service arrêté ne compte pas. |
 | `disque` | taille | aucun | total des volumes : leur `size`, qui devient obligatoire, et ceux qu'un service supprimé a laissés. Un service arrêté compte. |
+| `debit_disque` | taille | aucun | octets lus, et autant d'écrits, par seconde sur chaque machine. Au-delà, ses services attendent. Dans une équipe seulement. |
 | `projets` | entier | aucun | nombre de projets de l'équipe, de 1 à 255. Dans une équipe seulement. |
 
 ## `service`

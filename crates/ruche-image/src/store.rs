@@ -660,10 +660,38 @@ fn size(path: &Path) -> u64 {
     m.blocks() * 512 + inside.map(|e| size(&e.path())).sum::<u64>()
 }
 
-/// Écrit sur le disque tout ce que contient son système de fichiers : un seul
-/// appel, là où une couche peut avoir des milliers de fichiers.
+/// Écrit sur le disque tout ce que contient ce dossier, et rien d'autre :
+/// `syncfs` attendrait aussi ce qu'une équipe au débit plafonné y écrit encore.
 fn flush(dir: &Path) -> std::io::Result<()> {
-    Ok(rustix::fs::syncfs(fs::File::open(dir)?)?)
+    // Tout lancer d'abord : les confirmations se font alors ensemble.
+    let fait = each(dir, &|f| {
+        // Demande l'écriture sans l'attendre ; un refus ne change rien.
+        let _ = rustix::fs::fadvise(f, 0, None, rustix::fs::Advice::DontNeed);
+        Ok(())
+    })
+    .and_then(|()| each(dir, &fs::File::sync_all));
+    match fait {
+        // Sans être root, un fichier d'image peut être illisible.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Ok(rustix::fs::syncfs(fs::File::open(dir)?)?)
+        }
+        r => r,
+    }
+}
+
+/// Chaque fichier et dossier, le contenu d'abord. Les liens et les
+/// périphériques sont écrits avec leur dossier.
+fn each(dir: &Path, f: &impl Fn(&fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let kind = e.file_type()?;
+        if kind.is_dir() {
+            each(&e.path(), f)?;
+        } else if kind.is_file() {
+            f(&fs::File::open(e.path())?)?;
+        }
+    }
+    f(&fs::File::open(dir)?)
 }
 
 /// Nom unique dans le dossier temporaire du magasin.
@@ -695,5 +723,26 @@ mod tests {
         assert!(rec.faites_ici(&serde_json::json!({})).is_empty());
         rec.faites = vec!["d".into()];
         assert_eq!(rec.faites_ici(&config), ["d"]);
+    }
+
+    /// Un tube nommé bloquerait à l'ouverture, un lien cassé échouerait.
+    #[test]
+    fn a_layer_is_flushed_whatever_it_holds() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("a/b")).unwrap();
+        fs::write(d.path().join("a/b/f"), b"x").unwrap();
+        std::os::unix::fs::symlink("/absent", d.path().join("a/lien")).unwrap();
+        let tube = std::process::Command::new("mkfifo")
+            .arg(d.path().join("a/tube"))
+            .status();
+        assert!(tube.unwrap().success());
+        flush(d.path()).unwrap();
+        let vus = std::cell::Cell::new(0);
+        let compter = |_: &fs::File| {
+            vus.set(vus.get() + 1);
+            Ok(())
+        };
+        each(d.path(), &compter).unwrap();
+        assert_eq!(vus.get(), 4, "le fichier et trois dossiers");
     }
 }

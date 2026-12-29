@@ -126,6 +126,7 @@ impl RuntimeDriver {
                 files: &a.files,
             })
             .await?;
+        self.placer(rt, &own, ns)?;
         rt.create(&cs, secret).await.map_err(runtime_err)?;
         let service = format!("{}/{}", service_prefix(ns, &spec.name), a.name);
         if let Err(e) = self.0.images.store.started(&service, &spec.image.digest) {
@@ -139,6 +140,7 @@ impl RuntimeDriver {
     pub(super) async fn launch_pod(
         &self,
         id: &str,
+        ns: &NamespacePath,
         dir: &Path,
         added: &[Added],
         main: (ContainerSpec, Confidentiel),
@@ -159,11 +161,16 @@ impl RuntimeDriver {
                 .map_err(|e| format!("conteneur `{}` : {e}", a.name))?;
         }
         let (this, id, added) = (self.clone(), id.to_owned(), added.to_vec());
+        let ns = ns.clone();
         tokio::spawn(async move {
             if this.ready(&id, &added).await {
-                let done = this.0.rt.create(&main.0, main.1).await;
+                // Le quota a pu changer pendant l'attente, et son groupe partir.
+                let done = match this.placer(&this.0.rt, &id, &ns) {
+                    Ok(()) => this.0.rt.create(&main.0, main.1).await.map_err(runtime_err),
+                    Err(e) => Err(e),
+                };
                 if let Err(e) = done {
-                    ruche_journal::error!("instance {id} : {}", runtime_err(e));
+                    ruche_journal::error!("instance {id} : {e}");
                     this.stopped().insert(id.clone());
                 }
             }
