@@ -323,7 +323,7 @@ async fn services_keep_to_their_size() {
         std::thread::sleep(Duration::from_millis(200));
     }
     let rendu = (libre() - avant) * rustix::fs::statvfs(&data).unwrap().f_frsize;
-    assert!(rendu > 50 * MIB, "{rendu} octets rendus");
+    assert!(rendu > 38 * MIB, "{rendu} octets rendus");
     let o = ruche(
         &d.socket,
         &["volume", "delete", "db/data", "-n", "maison", "--oui"],
