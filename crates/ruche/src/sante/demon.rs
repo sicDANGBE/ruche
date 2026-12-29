@@ -265,6 +265,22 @@ fn du_disque(message: &str) -> bool {
         .any(|e| message.contains(e))
 }
 
+/// Ce qu'un service qui marche a quand même à dire : son volume, ou ses copies.
+fn reserve(nom: &str, dite: &str) -> Constat {
+    if dite.starts_with("volume `") {
+        return Constat::new("W1620", Services, format!("{nom} : {dite}")).remede(
+            "augmentez `size` dans son fichier, puis `ruche apply` ; le service est relancé",
+        );
+    }
+    // Le titre nomme l'alerte : court. La suite dit déjà quoi faire.
+    let (titre, suite) = dite.split_once(" ; ").unwrap_or((dite, ""));
+    let mut c = Constat::new("W1620", Services, format!("{nom} : {titre}"));
+    if !suite.is_empty() {
+        c = c.detail(format!("{suite}."));
+    }
+    c.remede("voyez ses copies : `ruche sauvegarde`")
+}
+
 pub fn services(statut: &Value, b: &mut Bilan) {
     let tous = statut["services"].as_array().map(Vec::as_slice);
     let mut prets = 0;
@@ -287,11 +303,7 @@ pub fn services(statut: &Value, b: &mut Bilan) {
             if a.starts_with("aucune sauvegarde") {
                 continue;
             }
-            b.constats.push(
-                Constat::new("W1620", Services, format!("{nom} : {a}")).remede(
-                    "augmentez `size` dans son fichier, puis `ruche apply` ; le service est relancé",
-                ),
-            );
+            b.constats.push(reserve(&nom, a));
         }
         let message = s["message"].as_str();
         let pretes = s["pretes"].as_u64().unwrap_or(0);
@@ -713,6 +725,25 @@ mod tests {
         assert_eq!(codes(&b), ["W1620", "W1620", "W1620", "W1608"], "{b:?}");
         assert!(b.constats[3].details[0].ends_with(": perso/q."), "{b:?}");
         assert_eq!(b.bien, [(Services, "2 services prêts".into())]);
+    }
+
+    /// Une copie qui rétrécit ne se règle pas avec un volume plus grand.
+    #[test]
+    fn a_backup_warning_never_advises_a_bigger_volume() {
+        let mut s = service("db", 1, None);
+        s["avertissements"] = json!([
+            "sa copie sur « usb » est passée de 9 Gio à 1 Gio : ses vieilles copies ne sont plus effacées ; si c'est voulu : `ruche sauvegarde accepter db -n perso`",
+            "pas sauvegardé : « ionos » est un témoin, sans clé de copie ; ses données ne sont copiées nulle part",
+        ]);
+        let mut b = Bilan::default();
+        services(&json!({ "services": [s] }), &mut b);
+        assert_eq!(codes(&b), ["W1620", "W1620"], "{b:?}");
+        for c in &b.constats {
+            assert!(!format!("{c:?}").contains("size"), "{c:?}");
+            assert!(format!("{c:?}").contains("`ruche sauvegarde`"), "{c:?}");
+            assert!(!c.titre.contains(" ; "), "{c:?}");
+        }
+        assert!(b.constats[0].details[0].contains("accepter db -n perso"));
     }
 
     #[test]
