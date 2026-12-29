@@ -105,7 +105,8 @@ impl Monde {
     }
 
     /// Ruche vient de démarrer.
-    fn coffre(&self) -> Arc<Coffre> {
+    /// Sans suite : ces essais tuent Ruche, et la tâche de fond d'un mort vivrait encore ici.
+    async fn coffre(&self) -> Arc<Coffre> {
         let e = &self.e;
         let c = Coffre::new(
             e.env.state.clone(),
@@ -120,6 +121,7 @@ impl Monde {
             },
         );
         *c.notes.essai.lock().unwrap() = self.racine();
+        std::mem::forget(c.suspendre_reste(SERVICE).await.unwrap());
         c
     }
 
@@ -322,7 +324,7 @@ impl Monde {
     async fn verifier(&mut self, quand: &str) {
         assert!(!self.bloque(), "{quand} : bloqué sans raison");
         assert!(!self.racine().join("_neufs").exists(), "{quand}");
-        let coffre = self.coffre();
+        let coffre = self.coffre().await;
         let ici = contenus(&self.place());
         let note = coffre.notes.lire(SERVICE).unwrap();
         assert_eq!(note.echange, None, "{quand}");
@@ -374,7 +376,7 @@ impl Monde {
             self.cas
         );
         *self.e.hote.exige.lock().unwrap() = (!pret).then_some("jamais");
-        let coffre = self.coffre();
+        let coffre = self.coffre().await;
         let anciens = self.derniers.clone();
         pannes::poser(&self.racine(), n, mode);
         let (reussi, dit) = self.echanger(&coffre).await;
