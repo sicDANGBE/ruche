@@ -25,7 +25,7 @@ use crate::server::{
 };
 
 /// Envois d'affilée, si d'autres écrivent en même temps.
-const ESSAIS: u32 = 10;
+pub(crate) const ESSAIS: u32 = 10;
 /// Temps laissé à cette machine pour recevoir ce que les autres ont écrit.
 const RETARD: Duration = Duration::from_secs(5);
 
@@ -365,7 +365,7 @@ async fn planifier(
     let mut ordre: Vec<usize> = (0..lus.len()).collect();
     ordre.sort_by_key(|i| match &objets[*i] {
         Object::Namespace(n) => (0, n.path.segments().len() as u64),
-        Object::Service(s) if s.se_place() => (3, u64::MAX - crate::services::promised_to(s)),
+        Object::Service(s) if s.se_place() => (3, u64::MAX - ruche_state::quota::memoire(s)),
         Object::Service(_) | Object::Tache(_) => (2, 0),
         _ => (1, 0),
     });
@@ -393,6 +393,15 @@ async fn planifier(
         true => retirer(id, &absents, &du_dossier, &mut apres, &mut blobs)?,
         false => vec![],
     };
+    for (o, l) in objets.iter().zip(lus) {
+        refus.extend(crate::quota::plafond(avant, &apres, o).map(|e| l.montrer(e)));
+    }
+    let trop = crate::quota::refus(avant, &apres, "ce dossier");
+    // C'est l'ensemble qui dépasse, pas l'un de ses fichiers.
+    refus.extend(trop.into_iter().map(|mut e| {
+        e.file = format!("ensemble {}", d.nom).into();
+        diag_json(&e, &lus[0].map)
+    }));
 
     let mut effets = vec![];
     for (o, l) in objets.into_iter().zip(lus) {
@@ -420,6 +429,12 @@ async fn planifier(
         // Même inchangé : le disque où il se copiait peut partir avec ce dossier.
         if let Object::Service(s) = &o {
             let w = crate::restaurer::unsaved(ctx, &apres, s);
+            avertis.extend(w.into_iter().map(|w| l.montrer(w)));
+        }
+        if let Object::Namespace(n) = &o
+            && action != Action::Inchange
+        {
+            let w = crate::quota::avertir(ctx, &apres, n);
             avertis.extend(w.into_iter().map(|w| l.montrer(w)));
         }
         let mut exceptions = vec![];
@@ -699,7 +714,7 @@ async fn ecrire(
 }
 
 /// Attend que cette machine ait reçu la révision qui a devancé la nôtre.
-async fn attendre(ctx: &ApiContext, revision: u64) {
+pub(crate) async fn attendre(ctx: &ApiContext, revision: u64) {
     let recue = async {
         while ctx.state.read().revision() < revision {
             tokio::time::sleep(Duration::from_millis(20)).await;

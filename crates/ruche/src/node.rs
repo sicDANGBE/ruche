@@ -12,6 +12,7 @@ use ruche_journal::Level;
 use ruche_net::PortRange;
 use ruche_net::nft::{Check, FirewallSpec, Guard};
 use ruche_reconcile::{Fencer, InstanceState, Reconciler, ServiceStatus, Taches};
+use ruche_state::quota;
 use ruche_state::{Local, StateNode, VolumeKey};
 use tokio::sync::watch;
 
@@ -700,6 +701,7 @@ pub async fn start(
             arrets.extend(pauses.iter().cloned());
             rec.set_stopped(&arrets);
             rec.set_partis(&partis(&state));
+            rec.set_quotas(quota::libres(&state.read()));
             if tour == 0 {
                 // Les visiteurs attendent : d'abord ce qui marche déjà.
                 rec.retrouver(&specs, start.elapsed()).await;

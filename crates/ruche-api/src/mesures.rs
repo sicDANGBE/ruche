@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::server::{ApiContext, Body, coded, error, json_body, platform, verb_check};
-use crate::services::{cpu_promised_to, promised_to};
+use crate::services::cpu_promised_to;
 
 /// Un disque en panne ne retient pas l'appelant plus longtemps.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -112,7 +112,7 @@ pub(crate) async fn read(ctx: &ApiContext, id: &Identity, query: &str) -> Respon
         );
     }
     let vues = ctx.operator.services().unwrap_or_default();
-    let limite = |s| (cpu_promised_to(s), promised_to(s));
+    let limite = |s| (cpu_promised_to(s), ruche_state::quota::memoire(s));
     let limites: Vec<_> = specs.iter().map(limite).collect();
     let noms: Vec<_> = specs
         .iter()

@@ -435,6 +435,18 @@ impl Store {
         }
     }
 
+    /// Copie où les arrêts et relances propres à cette machine valent pour tous.
+    pub fn avec_arrets_ici(&self) -> Store {
+        let mut s = self.copie();
+        for (cle, par) in std::mem::take(&mut s.ici) {
+            s.essayer(Command::PutBlob {
+                key: cle,
+                value: par.into(),
+            });
+        }
+        s
+    }
+
     /// Applique sur une [copie](Store::copie) une commande qui ne sera pas signée.
     pub fn essayer(&mut self, cmd: Command) -> Applied {
         self.appliquer(cmd)
@@ -552,6 +564,13 @@ impl Store {
         }
         let by = self.blob(&cle)?;
         (!by.is_empty()).then(|| std::str::from_utf8(by).unwrap_or("?"))
+    }
+
+    /// Vrai si l'état partagé arrête ce service, sans regarder les arrêts
+    /// propres à cette machine.
+    pub(crate) fn arrete_partout(&self, ns: &NamespacePath, service: &Name) -> bool {
+        self.blob(&stopped_blob(ns, service))
+            .is_some_and(|by| !by.is_empty())
     }
 
     /// Remplace les arrêts et relances propres à cette machine : la clé et la

@@ -25,6 +25,7 @@ mod mfa;
 mod monitor;
 mod noeud;
 mod plan;
+mod quota;
 mod rendu;
 mod restaurer;
 mod sauvegarde;
@@ -511,6 +512,22 @@ tube ou un fichier, chaque message garde sa ligne, sans couleur.")]
         /// Namespace.
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: String,
+    },
+    /// Montre ce qu'une équipe a reçu, et ce qu'elle a déjà promis.
+    ///
+    /// Le quota se fixe dans `[quota]` de l'objet `namespace` :
+    /// `ruche explain namespace.quota`.
+    #[command(after_help = "Exemples :
+  ruche quota                      toutes les équipes que vous pouvez lire
+  ruche quota boutique             une équipe et ses projets
+  ruche quota boutique/site        un projet, et le total de son équipe")]
+    Quota {
+        /// Équipe ou projet.
+        #[arg(add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+        /// Résultat en JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Montre les 5 dernières versions d'un service.
     Historique {
@@ -1491,6 +1508,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         Commande::Restart { service, namespace } => status::restart(&api, service, namespace).await,
         Commande::Stop { service, namespace } => status::stop(&api, service, namespace).await,
         Commande::Start { service, namespace } => status::start(&api, service, namespace).await,
+        Commande::Quota { namespace, json } => quota::run(&api, namespace.as_deref(), *json).await,
         Commande::Historique { service, namespace } => {
             historique::list(&api, service, namespace).await
         }

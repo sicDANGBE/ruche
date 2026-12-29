@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 use ruche_api::ApiClient;
+use ruche_core::human;
 use serde_json::Value;
 
 use crate::debug::printable;
@@ -65,6 +66,27 @@ fn reprise(v: &Value) -> Vec<String> {
     out
 }
 
+/// Équipes et projets presque au bout de leur mémoire. Un projet montre aussi
+/// son équipe : c'est elle qui le bloque.
+fn quotas(v: &Value, ns: Option<&str>) -> Vec<String> {
+    let dans = |a: &str, b: &str| a == b || a.starts_with(&format!("{b}/"));
+    let pleins = v["quotas"].as_array().into_iter().flatten();
+    let pleins = pleins.map(|q| (text(&q["namespace"]), q));
+    let pleins = pleins.filter(|(q, _)| ns.is_none_or(|n| dans(q, n) || dans(n, q)));
+    pleins
+        .map(|(nom, q)| {
+            let lire = |c: &str| q[c].as_u64().unwrap_or(0);
+            let (promis, accorde) = (lire("promis"), lire("accorde"));
+            format!(
+                "⚠ {nom} : {} de mémoire promis sur {} ({}), voir `ruche quota {nom}`",
+                human(promis),
+                human(accorde),
+                crate::quota::part(promis, accorde)
+            )
+        })
+        .collect()
+}
+
 pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> ExitCode {
     let mut v = match call(api, "GET", "/v1/status", Value::Null).await {
         Ok(v) => v,
@@ -108,6 +130,9 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
         println!("⚠ {bad} problème{s} : `sudo ruche doctor` dit quoi faire");
     }
     for l in reprise(&v) {
+        println!("{l}");
+    }
+    for l in quotas(&v, ns) {
         println!("{l}");
     }
     if let Some(l) = crate::noeud::sauvegarde(&v["sauvegarde"]) {

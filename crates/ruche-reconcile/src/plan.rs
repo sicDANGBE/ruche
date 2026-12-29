@@ -70,6 +70,8 @@ pub struct Desired {
     /// Une version antérieure saine est connue : un échec de la nouvelle
     /// version déclenche un retour arrière plutôt qu'un redémarrage.
     pub has_rollback: bool,
+    /// Une instance de plus que `copies` est permise, le temps d'une mise à jour.
+    pub surplus: bool,
 }
 
 /// Action décidée.
@@ -276,6 +278,12 @@ pub fn plan(
     if missing > 0 && !backoff_left.is_zero() {
         out.push(Action::Wait {
             reason: format!("redémarrage dans {} s", backoff_left.as_secs().max(1)),
+        });
+        return out;
+    }
+    if missing > 0 && !d.surplus && live.len() >= copies {
+        out.push(Action::Wait {
+            reason: "attend une autre mise à jour de l'équipe".into(),
         });
         return out;
     }

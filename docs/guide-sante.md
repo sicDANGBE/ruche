@@ -233,6 +233,9 @@ partout : seulement ce que cette machine voit. Avec `--cluster`, vos autres mach
 - `R1620` : un service ne marche pas. `W1620` : il marche, avec une réserve : ancienne version, volume
   presque plein, ou une de ses copies qui ne répond pas.
 - `W1621` : le noyau l'a tué parce qu'il dépassait son `memory`.
+- `W1670` : une équipe, ou un projet, a promis 90 % de sa mémoire ou plus. Le prochain envoi peut
+  être refusé : [les quotas](guide-demarrage.md#8-partager-la-machine-entre-équipes).
+- `W1671` : des équipes n'ont pas de limite de mémoire, alors que d'autres en ont une.
 
 ## Réseau
 

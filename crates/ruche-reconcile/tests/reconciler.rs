@@ -1676,3 +1676,94 @@ async fn a_fallen_container_is_reported_while_the_service_goes_on() {
     assert_eq!(r.status()["equipe/web"].message, None);
     assert!(!f.log().iter().any(|l| l.starts_with("veille seul-")));
 }
+
+/// `web` et `api` en marche, puis leur nouvelle version envoyée ensemble.
+/// `libre` : place laissée dans l'équipe, en Mio.
+async fn deux_mises_a_jour(
+    f: &Fake,
+    r: &mut Reconciler<Fake, Vault, Fake>,
+    libre: Option<u64>,
+) -> [ServiceSpec; 2] {
+    run(r, &[svc("api", "a"), svc("web", "a")], 0, 3).await;
+    assert_eq!(f.running().len(), 2);
+    let equipe = NamespacePath::from_str("equipe").unwrap();
+    let quotas = libre.map(|l| (equipe, l * MIB));
+    r.set_quotas(quotas.into_iter().collect());
+    let neuves = [svc("api", "b"), svc("web", "b")];
+    r.tick(&neuves, s(3)).await;
+    neuves
+}
+
+/// Le plus d'instances ensemble jusqu'à ce que les deux soient à jour.
+async fn jusqu_au_bout(
+    f: &Fake,
+    r: &mut Reconciler<Fake, Vault, Fake>,
+    specs: &[ServiceSpec],
+) -> usize {
+    let mut plus = f.running().len();
+    for t in 4..60 {
+        r.tick(specs, s(t)).await;
+        plus = plus.max(f.running().len());
+        let prets = r.status().values().filter(|s| !s.ready.is_empty()).count();
+        assert_eq!(prets, 2, "un service ne sert plus");
+    }
+    assert_eq!(f.running().len(), 2);
+    plus
+}
+
+#[tokio::test]
+async fn full_team_updates_one_service_at_a_time() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = deux_mises_a_jour(&f, &mut r, Some(0)).await;
+    assert_eq!(f.running().len(), 3);
+    let attend = r.status()["equipe/web"].clone();
+    let texte = attend.message.unwrap();
+    assert!(texte.contains("autre mise à jour"), "{texte}");
+    assert!(!attend.problem);
+    assert_eq!(jusqu_au_bout(&f, &mut r, &specs).await, 3);
+    let neufs = f.w().created.iter().filter(|c| c.1 == "sha256:b").count();
+    assert_eq!(neufs, 2, "les deux sont passées");
+}
+
+#[tokio::test]
+async fn a_team_with_room_updates_in_parallel() {
+    // La seconde ne tient plus si la première prend la place : 256 Mio chacune.
+    for (libre, ensemble) in [(512, 4), (511, 3)] {
+        let (f, v) = (Fake::default(), Vault::default());
+        let mut r = new(&f, &v);
+        let specs = deux_mises_a_jour(&f, &mut r, Some(libre)).await;
+        assert_eq!(f.running().len(), ensemble, "{libre}");
+        assert_eq!(jusqu_au_bout(&f, &mut r, &specs).await, ensemble);
+    }
+}
+
+#[tokio::test]
+async fn without_quota_nothing_waits() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    deux_mises_a_jour(&f, &mut r, None).await;
+    assert_eq!(f.running().len(), 4);
+}
+
+#[tokio::test]
+async fn a_failing_version_lets_the_next_one_through() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    // La première, dans l'ordre des noms, n'est jamais prête.
+    let specs = deux_mises_a_jour(&f, &mut r, Some(0)).await;
+    let ratee = f.running().into_iter().find(|i| {
+        let w = f.w();
+        i.starts_with("api") && w.created.iter().any(|c| c.0 == *i && c.1 == "sha256:b")
+    });
+    let ratee = ratee.unwrap();
+    f.w().unhealthy.insert(ratee.clone());
+    run(&mut r, &specs, 4, 100).await;
+    assert!(!f.running().contains(&ratee));
+    let etat = r.status();
+    assert!(etat["equipe/api"].problem);
+    let web = &etat["equipe/web"].ready[0];
+    let w = f.w();
+    let sert = w.created.iter().find(|c| c.0 == *web).unwrap();
+    assert_eq!(sert.1, "sha256:b");
+}

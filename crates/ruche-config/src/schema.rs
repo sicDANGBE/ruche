@@ -272,6 +272,29 @@ pub(crate) const NAMESPACE: &[Field] = &[
         "Copie des traces de débogage vers un stockage S3, pour ce namespace et ses projets : [guide de débogage](guide-debogage.md).",
         NAMESPACE_TRACE,
     ),
+    section(
+        "quota",
+        Optional,
+        "Enveloppe de l'équipe et de tous ses projets. Au-delà, un envoi est refusé ; rien de ce qui tourne ne s'arrête.",
+        NAMESPACE_QUOTA,
+    ),
+];
+
+pub(crate) const NAMESPACE_QUOTA: &[Field] = &[
+    field(
+        "memory",
+        Type::Size,
+        Optional,
+        "\"8Gi\"",
+        "total de la mémoire déclarée, avec les copies, les conteneurs ajoutés et les tâches. Un service arrêté ne compte pas.",
+    ),
+    field(
+        "projets",
+        Type::Int,
+        Optional,
+        "10",
+        "nombre de projets de l'équipe, de 1 à 255. Dans une équipe seulement.",
+    ),
 ];
 
 pub(crate) const NAMESPACE_IMAGES: &[Field] = &[field(

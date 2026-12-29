@@ -26,12 +26,21 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Un quota par équipe** : `[quota]` dans un `namespace` limite la mémoire et le nombre de projets
+  d'une équipe. Son responsable y fait ce qu'il veut ; ce qui prendrait la part des voisins est
+  refusé à l'envoi, avec le compte exact. `ruche quota` montre où chacun en est.
+  [Guide](docs/guide-demarrage.md#8-partager-la-machine-entre-équipes).
 - **Le dépôt Git fait foi** : un objet qu'il déclare, changé ou supprimé à la main, est remis comme
   dans le dernier commit en quelques secondes. `ruche depot` montre ce qui l'a été, et ce que le dépôt
   n'a plus. `ruche depot pause <nom>` suspend le suivi pendant un incident, `ruche depot reprendre
   <nom>` le reprend. [Guide](docs/guide-depot-git.md#changer-quelque-chose-à-la-main).
 - `ruche image empreinte <image:étiquette>` donne la ligne à recopier dans un service, sans télécharger
   l'image.
+
+### Changé
+
+- `ports_tcp` d'une équipe vaut pour l'équipe et ses projets réunis, et non plus pour chacun. Les
+  ports déjà ouverts restent ; seul un port de plus est refusé.
 
 ### Corrigé
 
@@ -40,6 +49,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   et une image introuvable n'arrête plus rien. Un téléchargement ne retient plus les autres services.
 - `ruche restart` ou `ruche tache lancer`, juste après `ruche apply`, pouvait être refusé (`R1531`) par
   l'autre machine du cluster, qui n'avait pas encore reçu la déclaration. Elle l'attend maintenant.
+
+### À faire en mettant à jour
+
+- Dès le premier `[quota]`, l'état ne se relit plus avec la 0.5.0 : revenir en arrière devient
+  impossible. Dans un cluster, Ruche le refuse (`R1523`) tant qu'une machine n'est pas à jour.
 
 ## [0.5.0] - 2026-12-28
 

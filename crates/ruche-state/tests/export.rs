@@ -31,9 +31,10 @@ fn empreinte(s: Snapshot) -> String {
         .collect()
 }
 
-const JOURNAUX: [&str; 2] = [
+const JOURNAUX: [&str; 3] = [
     include_str!("niveaux/1.journal"),
     include_str!("niveaux/2.journal"),
+    include_str!("niveaux/3.journal"),
 ];
 
 #[test]
@@ -71,6 +72,7 @@ fn state_from_level_1_is_still_read() {
     let etats = [
         include_str!("niveaux/1.etat.json"),
         include_str!("niveaux/2.etat.json"),
+        include_str!("niveaux/3.etat.json"),
     ];
     for (etat, journal) in etats.into_iter().zip(JOURNAUX) {
         let lu = Snapshot::importer(etat.as_bytes()).unwrap();

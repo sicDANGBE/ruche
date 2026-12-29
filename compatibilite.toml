@@ -26,3 +26,9 @@ niveaux = "1..2"
 messages = "1..1"
 avec = ["0.3", "0.4"]
 depuis = ["0.3", "0.4"]
+
+[versions."0.6"]
+niveaux = "1..3"
+messages = "1..1"
+avec = ["0.4", "0.5"]
+depuis = ["0.4", "0.5"]
