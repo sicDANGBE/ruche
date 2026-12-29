@@ -611,7 +611,8 @@ ou plus tard si la machine était éteinte. Rien à régler, et rien ne tourne s
 Ruche répare seul, la nuit suivante, si le service est copié sur deux disques. Il reprend de l'autre ce qui
 manque, et ne l'accepte que si c'est exactement le même contenu. Il écrit le bon bloc, le relit, et
 seulement ensuite le ménage passe l'ancien à la [corbeille](#la-corbeille). Rien n'est effacé avant, et une
-coupure ne fait rien perdre.
+coupure ne fait rien perdre. Jusqu'à ce ménage, après la prochaine copie, `restic check --read-data` se plaint
+encore de l'ancien bloc : vos copies sont pourtant réparées.
 
 Une nuit répare 4 Gio au plus sur un disque de la machine, 256 Mio ailleurs. S'il en reste, `W1690` le dit et
 la nuit suivante continue, chaque bloc à son tour.

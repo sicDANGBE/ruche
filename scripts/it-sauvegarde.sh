@@ -1,10 +1,11 @@
 #!/bin/sh
 # Perd un serveur pour de vrai, et le remonte sur un neuf avec ses copies.
 #
-# 0. Sur l'hôte, sans conteneurs : un serveur copie chez un autre, est piraté, revient à une
-#    date d'avant, puis brûle ; un neuf reprend ses données chez l'autre.
+# 0. Sur l'hôte, sans conteneurs : un serveur copie chez un autre, a un disque abîmé, est
+#    piraté, revient à une date d'avant, puis brûle ; un neuf reprend ses données chez l'autre.
 # 1. VM « ancien » : PostgreSQL 18 (image local/…), Redis, un service à fichiers, des
-#    secrets ; copie sur un second disque.
+#    secrets ; copie sur un second disque. Chaque copie est essayée, puis tout le projet ; un
+#    morceau abîmé est repris d'un troisième disque.
 # 2. La VM est tuée net et son disque effacé : il ne reste que le second disque et 2 parts.
 # 3. VM « neuf » : `ruche install`, `ruche restaurer --machine`, puis tout est comparé, et
 #    le vrai programme restic relit les copies.
@@ -20,7 +21,7 @@ set -eu
 NOBLE=https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-amd64.img
 NOBLE_SHA256=ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
 
-[ -x "${1:-}" ] || { sed -n '2,16p' "$0"; exit 2; }
+[ -x "${1:-}" ] || { sed -n '2,17p' "$0"; exit 2; }
 RUCHE=$(realpath "$1")
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 IT=$ROOT/target/it

@@ -37,15 +37,19 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Référence](docs/reference-sauvegarde.md#à-heure-fixe).
 - **Ruche essaie seul vos copies** : une fois par semaine, la dernière copie de chaque base qui a
   un `export` et un `[load]` est rechargée dans une instance à part, sans réseau, exportée à nouveau et
-  comparée ; d'un service copié par ses fichiers, une part est relue. Le service n'est pas touché.
-  Colonne ESSAI de `ruche sauvegarde` ; `R1687`, `W1688` et `W1689` disent une copie qui ne se recharge pas, qui diffère, ou pas essayée depuis deux semaines.
-  `ruche sauvegarde essayer <service>` en lance un tout de suite.
+  comparée ; d'un service copié par ses fichiers, une part est relue. Le service n'est pas touché, et
+  passe avant pour le processeur, la mémoire et le disque. Colonne ESSAI de `ruche sauvegarde` ; `R1687`,
+  `W1688` et `W1689` disent une copie qui ne se recharge pas, qui diffère, ou pas essayée depuis deux
+  semaines. Un export qui change à chaque fois est dit « non comparable ».
+  `sudo ruche sauvegarde essayer <service> -n <projet>` en lance un tout de suite, avec `--depuis <disque>`
+  pour choisir la copie.
   [Référence](docs/reference-sauvegarde.md#lessai-de-chaque-semaine).
-- **Essayer un projet entier** : `ruche sauvegarde essayer -n <projet>` relance à part tous ses services
+- **Essayer un projet entier** : `sudo ruche sauvegarde essayer -n <projet>` relance à part tous ses services
   avec leurs dernières copies. Ils se joignent par leurs noms et chacun doit devenir prêt ; rien ne sort,
-  ni courriel ni paiement. [Référence](docs/reference-sauvegarde.md#essayer-un-projet-entier).
-- **Reprise estimée** : `ruche sauvegarde` dit combien de temps prendrait la restauration de chaque
-  service, d'après les durées mesurées ; « inconnue » sinon.
+  ni courriel ni paiement. Seulement à la demande : il faut la place et la mémoire d'un projet de plus.
+  [Référence](docs/reference-sauvegarde.md#essayer-un-projet-entier).
+- **Reprise estimée** : la colonne REPRISE ESTIMÉE de `ruche sauvegarde` dit combien de temps
+  prendrait la restauration de chaque service, d'après les durées mesurées ; « inconnue » sinon.
   [Référence](docs/reference-sauvegarde.md#la-reprise-estimée).
 - **Les problèmes de copies arrivent sur votre téléphone** si `ruche alerte` est réglé : deux copies
   prévues manquées, dernière copie complète trop vieille, données copiées nulle part ou seulement sur la
@@ -89,7 +93,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - **Vos copies se vérifient et se réparent seules** : chaque nuit, un trentième de chaque dépôt est relu ;
   chaque semaine, des fichiers sont récupérés et comparés à ce que la copie annonce. Ce qu'un disque a
   abîmé est repris d'un autre disque du service, et rien n'est effacé avant. Sinon, `W1690` nomme les
-  services et les copies touchés. Dans un S3, seule une petite part est relue, 2 Go par mois environ.
+  services et les copies touchés ; `W1691` dit un dépôt pas relu depuis 30 jours. Dans un S3,
+  seule une petite part est relue, 2 Go par mois environ.
   Rien à régler. [Référence](docs/reference-sauvegarde.md#la-vérification-des-copies).
 - **Un quota par équipe** : `[quota]` dans un `namespace` limite la mémoire, le disque et le
   nombre de projets d'une équipe. Son responsable y fait ce qu'il veut ; ce qui prendrait la part des
