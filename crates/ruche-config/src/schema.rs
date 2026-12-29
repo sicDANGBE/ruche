@@ -275,12 +275,19 @@ pub(crate) const NAMESPACE: &[Field] = &[
     section(
         "quota",
         Optional,
-        "Enveloppe de l'équipe et de tous ses projets. Au-delà, un envoi est refusé ; rien de ce qui tourne ne s'arrête.",
+        "Enveloppe de l'équipe et de tous ses projets. Au-delà, un envoi est refusé, ou les services ralentissent (`cpu`, `debit_disque`) ; Ruche n'arrête rien pour un quota, mais un service trop ralenti peut échouer à sa sonde et être relancé.",
         NAMESPACE_QUOTA,
     ),
 ];
 
 pub(crate) const NAMESPACE_QUOTA: &[Field] = &[
+    field(
+        "cpu",
+        Type::Cpu,
+        Optional,
+        "\"4\"",
+        "cœurs que ses services se partagent, sur chaque machine. Rien n'est refusé : au-delà, ils ralentissent. Quand la machine est pleine, chaque équipe reçoit selon ce nombre.",
+    ),
     field(
         "memory",
         Type::Size,
@@ -294,6 +301,13 @@ pub(crate) const NAMESPACE_QUOTA: &[Field] = &[
         Optional,
         "\"100Gi\"",
         "total des volumes : leur `size`, qui devient obligatoire, et ceux qu'un service supprimé a laissés. Un service arrêté compte.",
+    ),
+    field(
+        "debit_disque",
+        Type::Size,
+        Optional,
+        "\"50Mi\"",
+        "octets lus, et autant d'écrits, par seconde sur chaque machine. Au-delà, ses services attendent. Dans une équipe seulement.",
     ),
     field(
         "projets",

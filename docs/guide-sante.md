@@ -120,6 +120,7 @@ suivez [Disque en panne](#disque-en-panne) à partir de l'étape 1.
   [Donner plus de place](guide-installation.md#donner-plus-de-place).
 - `W1608` : les tailles de volumes ne sont pas imposées :
   [Limiter la taille des volumes](guide-installation.md#limiter-la-taille-des-volumes).
+- `W1609` : une équipe a un `debit_disque`, mais ce noyau ou ce disque ne permet pas de l'imposer.
 - `R1614` : le disque de Ruche n'est pas monté. N'initialisez surtout pas un nouveau Ruche à sa place.
 
 ## Contrôles réguliers
@@ -235,7 +236,8 @@ partout : seulement ce que cette machine voit. Avec `--cluster`, vos autres mach
 - `W1621` : le noyau l'a tué parce qu'il dépassait son `memory`.
 - `W1670` : une équipe, ou un projet, a promis 90 % de sa mémoire ou plus. Le prochain envoi peut
   être refusé : [les quotas](guide-demarrage.md#8-partager-la-machine-entre-équipes).
-- `W1671` : des équipes n'ont pas de limite de mémoire, alors que d'autres en ont une.
+- `W1671` : des équipes n'ont pas de limite de mémoire, de processeur ou de débit du disque, alors
+  que d'autres en ont une.
 
 ## Réseau
 

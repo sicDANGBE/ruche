@@ -31,6 +31,41 @@ pub fn probe_main(args: &[String]) -> ExitCode {
         },
         ["keyctl"] => keyctl(),
         ["http", port] => http(port),
+        // Des boucles vides : autant de cœurs pris que la machine en laisse.
+        ["http-occuper", port, fils] => {
+            for _ in 0..fils.parse().unwrap_or(1) {
+                std::thread::spawn(|| {
+                    loop {
+                        std::hint::spin_loop();
+                    }
+                });
+            }
+            http(port)
+        }
+        // Écrit sans arrêt, sans jamais demander de confirmation.
+        ["http-ecrire", port, path, mib] => {
+            let (path, mib) = (path.to_string(), mib.parse().unwrap_or(64));
+            std::thread::spawn(move || {
+                loop {
+                    if let Err(e) = remplir(&path, mib) {
+                        println!("écriture : {e}");
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                }
+            });
+            http(port)
+        }
+        // Une base de données : 4 Kio confirmés, encore et encore. Dit combien
+        // de microsecondes chaque confirmation a pris.
+        ["http-confirmer", port, path] => {
+            let path = path.to_string();
+            std::thread::spawn(move || {
+                if let Err(e) = confirmer(&path) {
+                    println!("confirmation : {e}");
+                }
+            });
+            http(port)
+        }
         ["http-quit", port] => {
             on_quit();
             http(port)
@@ -421,6 +456,28 @@ fn demander(url: &str, attente: u64) -> std::io::Result<String> {
         .split_once("\r\n\r\n")
         .ok_or_else(|| Error::other("connexion coupée"))?;
     Ok(corps.to_owned())
+}
+
+fn remplir(path: &str, mib: usize) -> std::io::Result<()> {
+    use std::io::Write;
+    let bloc = vec![7u8; 1 << 20];
+    // Sans le vider : ce qui n'est pas encore sur le disque y passera.
+    let mut f = std::fs::OpenOptions::new();
+    let mut f = f.create(true).truncate(false).write(true).open(path)?;
+    (0..mib).try_for_each(|_| f.write_all(&bloc))
+}
+
+fn confirmer(path: &str) -> std::io::Result<()> {
+    use std::io::{Seek, Write};
+    let mut f = std::fs::File::create(path)?;
+    loop {
+        f.rewind()?;
+        f.write_all(&[7u8; 4096])?;
+        let debut = std::time::Instant::now();
+        f.sync_all()?;
+        println!("fsync {}", debut.elapsed().as_micros());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Petit serveur HTTP/1.0 : `/` → ok, `/env/NOM` → variable, `/resolve/NOM`

@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 mod pod;
 
 use crate::alloc::Alloc;
+use crate::groupes::{self, Groupes};
 use crate::images::{NodeImages, allowed_registries};
 use crate::journal::Archive;
 use crate::keyring::Keyring;
@@ -160,6 +161,8 @@ struct Inner {
     arrivees: Mutex<BTreeMap<(NamespacePath, String), Arrivee>>,
     /// Un volume ne se crée pas pendant qu'un autre s'efface.
     volumes: tokio::sync::Mutex<()>,
+    /// Processeur et débit des équipes.
+    groupes: Mutex<Groupes>,
 }
 
 /// Téléchargement en cours, qui se poursuit seul.
@@ -372,6 +375,7 @@ impl RuntimeDriver {
             stopped: Mutex::new(BTreeSet::new()),
             twins: Mutex::new(BTreeMap::new()),
             volumes: tokio::sync::Mutex::default(),
+            groupes: Mutex::default(),
             reported: Mutex::new(BTreeSet::new()),
             probes: Mutex::new(BTreeMap::new()),
             quotas: quotas.is_ok(),
@@ -1050,6 +1054,25 @@ impl RuntimeDriver {
         Some([total.saturating_sub(v.f_bavail * v.f_frsize), total])
     }
 
+    fn groupes(&self) -> std::sync::MutexGuard<'_, Groupes> {
+        self.0.groupes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Met le processeur et le débit des équipes au niveau de leurs quotas.
+    pub fn tenir_groupes(&self) {
+        let voulus = groupes::voulus(&self.0.state.read());
+        let mut g = self.groupes();
+        g.tenir(&self.0.rt, &self.0.paths.volumes, &voulus);
+    }
+
+    /// Place une instance préparée dans le groupe de son équipe.
+    fn placer(&self, rt: &Runtime, id: &str, ns: &NamespacePath) -> Result<(), String> {
+        let voulus = groupes::voulus(&self.0.state.read());
+        let mut g = self.groupes();
+        let g = g.accueillir(&self.0.rt, &self.0.paths.volumes, &voulus, ns);
+        rt.placer(id, g.as_ref()).map_err(runtime_err)
+    }
+
     /// Dossier des volumes.
     pub fn racine_volumes(&self) -> &Path {
         &self.0.paths.volumes
@@ -1078,33 +1101,42 @@ impl RuntimeDriver {
         Ok(())
     }
 
-    /// Ce qu'il faut savoir de la place des volumes d'un service.
-    pub fn volume_warnings(&self, spec: &ServiceSpec) -> Vec<String> {
+    /// Ce qu'il faut savoir du disque d'un service : place de ses volumes, et
+    /// débit de son équipe.
+    pub fn disk_warnings(&self, spec: &ServiceSpec) -> Vec<String> {
+        let limite = || {
+            let chaine = self.0.state.read().chain(&spec.namespace);
+            let mut quotas = chaine.into_iter().filter_map(|n| n.quota);
+            quotas.any(|q| q.debit_disque.is_some())
+        };
+        let manque = self.groupes().debit_manque().map(str::to_owned);
+        let debit = manque
+            .filter(|_| limite())
+            .map(|e| format!("débit du disque non imposé : {e}"));
         let owner = format!("{}/{}", spec.namespace, spec.name);
         let sized = spec
             .volumes
             .iter()
             .filter_map(|(n, v)| Some((n, v.size?.0)));
-        sized
-            .flat_map(|(name, size)| {
-                if !self.0.quotas {
-                    return vec![format!(
-                        "volume `{name}` : taille non imposée, le disque de Ruche n'a pas de quotas"
-                    )];
-                }
-                let dir = volume::volume_dir(&self.0.paths.volumes, &owner, name.as_str());
-                // Illisible : la création du volume l'a déjà dit au journal.
-                let Ok(usage) = quota::usage(&dir) else {
-                    return vec![];
-                };
-                if usage.is_none() && !dir.exists() {
-                    return vec![];
-                }
-                let place = size_warning(name.as_str(), size, usage);
-                let fichiers = files_warning(name.as_str(), size, usage);
-                place.into_iter().chain(fichiers).collect()
-            })
-            .collect()
+        let places = sized.flat_map(|(name, size)| {
+            if !self.0.quotas {
+                return vec![format!(
+                    "volume `{name}` : taille non imposée, le disque de Ruche n'a pas de quotas"
+                )];
+            }
+            let dir = volume::volume_dir(&self.0.paths.volumes, &owner, name.as_str());
+            // Illisible : la création du volume l'a déjà dit au journal.
+            let Ok(usage) = quota::usage(&dir) else {
+                return vec![];
+            };
+            if usage.is_none() && !dir.exists() {
+                return vec![];
+            }
+            let place = size_warning(name.as_str(), size, usage);
+            let fichiers = files_warning(name.as_str(), size, usage);
+            place.into_iter().chain(fichiers).collect()
+        });
+        debit.into_iter().chain(places).collect()
     }
 
     /// Image présente sur ce nœud ? Sinon, son téléchargement commence ou
@@ -1247,8 +1279,9 @@ impl RuntimeDriver {
             .await?;
         self.stopped().remove(id);
         if !added.is_empty() {
-            return self.launch_pod(id, &dir, added, (cs, secret)).await;
+            return self.launch_pod(id, ns, &dir, added, (cs, secret)).await;
         }
+        self.placer(&self.0.rt, id, ns)?;
         self.0.rt.create(&cs, secret).await.map_err(runtime_err)?;
         Ok(())
     }

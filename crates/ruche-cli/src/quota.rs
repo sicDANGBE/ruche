@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 
 use ruche_api::ApiClient;
-use ruche_core::human;
+use ruche_core::{Cpu, cores, human};
 use serde_json::{Value, json};
 
 use crate::mfa::call;
@@ -54,6 +54,17 @@ fn tableau(equipes: &[Value]) -> Vec<String> {
         l.trim_end().to_owned()
     };
     let nombre = |n: u64| n.to_string();
+    let coeurs = |n: u64| cores(Cpu(u32::try_from(n).unwrap_or(u32::MAX)));
+    let debit = |n: u64| format!("{}/s", human(n));
+    // Ce qui se partage ne se promet pas.
+    let partage = |nom: &str, v: &Value, dire: fn(u64) -> String| {
+        let accorde = v["accorde"].as_u64()?;
+        Some(format!(
+            "  {nom:<large$}  {:<10}  {}",
+            "partagé",
+            dire(accorde)
+        ))
+    };
     let mut out = vec![format!(
         "{:<w$}  {:<10}  ACCORDÉ",
         "ÉQUIPE",
@@ -62,6 +73,11 @@ fn tableau(equipes: &[Value]) -> Vec<String> {
     )];
     for e in equipes {
         out.push(text(&e["namespace"]).to_owned());
+        out.extend(partage("processeur", &e["processeur"], coeurs));
+        for p in detail(e) {
+            let nom = format!("  {}", text(&p["namespace"]));
+            out.extend(partage(&nom, &p["processeur"], coeurs));
+        }
         for (nom, champ) in [("mémoire", "memoire"), ("disque", "disque")] {
             out.push(ligne(nom, &e[champ], human));
             for p in detail(e) {
@@ -72,6 +88,7 @@ fn tableau(equipes: &[Value]) -> Vec<String> {
                 }
             }
         }
+        out.extend(partage("débit du disque", &e["debit_disque"], debit));
         out.push(ligne("projets", &e["projets"], nombre));
         out.push(ligne("ports `tls`", &e["ports"], nombre));
         for v in e["non_comptes"].as_array().into_iter().flatten() {
@@ -91,13 +108,15 @@ mod tests {
         let equipes = [
             json!({
                 "namespace": "boutique",
+                "processeur": { "accorde": 4000 },
+                "debit_disque": { "accorde": 50 << 20 },
                 "memoire": { "promis": gi(7), "accorde": gi(8) },
                 "disque": { "promis": gi(30), "accorde": gi(100) },
                 "non_comptes": ["boutique/admin/web/data"],
                 "projets": { "promis": 3, "accorde": 10 },
                 "ports": { "promis": 1, "accorde": 2 },
                 "detail": [
-                    { "namespace": "boutique/site", "memoire": { "promis": gi(5), "accorde": gi(6) }, "disque": { "promis": gi(30), "accorde": null } },
+                    { "namespace": "boutique/site", "processeur": { "accorde": 1500 }, "memoire": { "promis": gi(5), "accorde": gi(6) }, "disque": { "promis": gi(30), "accorde": null } },
                     { "namespace": "boutique/admin", "memoire": { "promis": gi(2), "accorde": null }, "disque": { "promis": 0, "accorde": null } },
                 ],
             }),
@@ -113,11 +132,14 @@ mod tests {
         let attendu = [
             "ÉQUIPE              PROMIS      ACCORDÉ",
             "boutique",
+            "  processeur        partagé     4 cœurs",
+            "    boutique/site   partagé     1,5 cœur",
             "  mémoire           7 Gio       8 Gio       87 %",
             "    boutique/site   5 Gio       6 Gio       83 %",
             "    boutique/admin  2 Gio       sans limite",
             "  disque            30 Gio      100 Gio     30 %",
             "    boutique/site   30 Gio      sans limite",
+            "  débit du disque   partagé     50 Mio/s",
             "  projets           3           10          30 %",
             "  ports `tls`       1           2           50 %",
             "  volume sans `size`, non compté : boutique/admin/web/data",

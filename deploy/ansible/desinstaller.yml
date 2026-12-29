@@ -29,7 +29,8 @@
             # Tout est constaté arrêté : le noter, sinon Ruche réinstallé garderait
             # ces instances « inconnues » et ne relancerait pas leurs services.
             if ! grep -q 'populated 1' $cg/cgroup.events; then
-              for d in $cg/*/; do
+              # `eq.<équipe>` et `pr.<projet>` portent un point, une instance jamais.
+              for d in $(find $cg -mindepth 1 -type d ! -name '*.*'); do
                 i=/var/lib/ruche/instances/$(basename "$d")
                 if [ -d "$i" ] && [ ! -s "$i/exit" ]; then echo 137 > "$i/exit"; fi
               done

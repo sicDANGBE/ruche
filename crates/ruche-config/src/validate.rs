@@ -6,7 +6,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use ruche_core::{CleAdmin, CleSsh, Memory, Name, NamespacePath, PLATFORM};
+use ruche_core::{CleAdmin, CleSsh, Cpu, Memory, Name, NamespacePath, PLATFORM};
 use toml_edit::{Item, TableLike};
 
 use crate::diag::{Diagnostic, SourceMap};
@@ -538,35 +538,52 @@ fn namespace_obj(
     }))
 }
 
-/// Champs prévus : les accepter sans les appliquer tromperait.
-const QUOTA_A_VENIR: [&str; 2] = ["cpu", "debit_disque"];
+/// Le noyau ne partage pas moins d'une milliseconde par dixième de seconde.
+const CPU_MIN: u32 = 10;
+/// En dessous, les services attendraient le disque sans fin.
+const DEBIT_MIN: u64 = 1 << 20;
 
 fn quota_obj(cx: &mut Cx<'_>, s: &Sec<'_>, parent: &NamespacePath) -> Option<Quota> {
-    let champs = schema::NAMESPACE_QUOTA.iter().map(|f| f.name);
-    cx.keys_outside(s, champs.chain(QUOTA_A_VENIR).collect());
-    for champ in QUOTA_A_VENIR {
-        if s.t.get(champ).is_some() {
-            let span = Cx::item_span(s, champ);
-            cx.err("R0104", format!("`{champ}` pas encore disponible"), span)
-                .help = Some("retirez cette ligne : elle n'aurait aucun effet".into());
-        }
-    }
+    cx.unknown_keys(s, schema::NAMESPACE_QUOTA);
     if s.t.is_empty() {
         cx.err("R0106", "`[quota]` ne fixe rien", s.span.clone())
-            .help = Some("donnez `memory`, `disque` ou `projets`, ou retirez la section".into());
+            .help = Some(
+            "donnez `cpu`, `memory`, `disque`, `debit_disque` ou `projets`, ou retirez la section"
+                .into(),
+        );
     }
     let projets = cx.opt_int(s, "projets", 255);
     if projets == Some(0) {
         let span = Cx::item_span(s, "projets");
         cx.err("R0107", "`projets` : au moins 1", span);
     }
-    if projets.is_some() && !parent.is_platform() {
-        let span = Cx::item_span(s, "projets");
-        cx.err("R0836", "`projets` se fixe sur l'équipe", span).help = Some(format!(
+    let cpu: Option<Cpu> = cx.parsed(s, "cpu", "cpu = \"4\"", false);
+    if cpu.is_some_and(|c| c.0 < CPU_MIN) {
+        let span = Cx::item_span(s, "cpu");
+        cx.err("R0107", format!("`cpu` : au moins `{CPU_MIN}m`"), span);
+    }
+    let debit: Option<Memory> = cx.parsed(s, "debit_disque", "debit_disque = \"50Mi\"", false);
+    if debit.is_some_and(|d| d.0 < DEBIT_MIN) {
+        let span = Cx::item_span(s, "debit_disque");
+        cx.err("R0107", "`debit_disque` : au moins `1Mi`", span);
+    }
+    let reserves = [
+        ("projets", projets.is_some()),
+        ("debit_disque", debit.is_some()),
+    ];
+    for (champ, _) in reserves
+        .into_iter()
+        .filter(|(_, mis)| *mis && !parent.is_platform())
+    {
+        let span = Cx::item_span(s, champ);
+        cx.err("R0836", format!("`{champ}` se fixe sur l'équipe"), span)
+            .help = Some(format!(
             "retirez cette ligne, ou écrivez-la dans le namespace `{parent}`"
         ));
     }
     Some(Quota {
+        cpu,
+        debit_disque: debit,
         memory: cx.parsed(s, "memory", "memory = \"8Gi\"", false),
         disque: cx.parsed(s, "disque", "disque = \"100Gi\"", false),
         projets: projets.and_then(|n| u32::try_from(n).ok()),

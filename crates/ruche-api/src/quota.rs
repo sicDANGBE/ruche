@@ -4,7 +4,7 @@
 use hyper::{Response, StatusCode};
 use ruche_authz::{Identity, Verb};
 use ruche_config::{Diagnostic, Kind, NamespaceSpec, Object, ObjectKey, Quota, ServiceSpec};
-use ruche_core::{Memory, NamespacePath, human};
+use ruche_core::{Memory, NamespacePath, cores, human};
 use ruche_state::quota::{
     Depassement, Ressource, compter, controler, disque_limite, limites, sous_quota,
 };
@@ -180,21 +180,24 @@ pub(crate) fn plafond(avant: &Store, apres: &Store, o: &Object) -> Option<Diagno
     }
     let equipe = apres.chain(&n.parent).pop()?;
     let accorde = equipe.quota?;
-    let champs = [
-        ("memory", voulu.memory, accorde.memory),
-        ("disque", voulu.disque, accorde.disque),
-    ];
-    let trop = |(champ, v, a): (&'static str, Option<_>, Option<_>)| {
-        let (v, a): (Memory, Memory) = (v?, a?);
-        (v > a).then_some((champ, v, a))
+    let taille = |v: Option<Memory>, a: Option<Memory>| {
+        let (v, a) = (v?, a?);
+        (v > a).then(|| (human(v.0), human(a.0)))
     };
-    let (champ, voulu, accorde) = champs.into_iter().find_map(trop)?;
+    let coeurs = || {
+        let (v, a) = (voulu.cpu?, accorde.cpu?);
+        (v > a).then(|| (cores(v), cores(a)))
+    };
+    let trop = [
+        ("cpu", coeurs()),
+        ("memory", taille(voulu.memory, accorde.memory)),
+        ("disque", taille(voulu.disque, accorde.disque)),
+    ];
+    let (champ, (voulu, accorde)) = trop.into_iter().find_map(|(c, t)| Some((c, t?)))?;
     let msg = format!(
-        "quota de `{}` plus grand que celui {} : {} pour {}",
+        "quota de `{}` plus grand que celui {} : {voulu} pour {accorde}",
         n.path,
         de_qui(&equipe.path),
-        human(voulu.0),
-        human(accorde.0)
     );
     let aide =
         format!("baissez `{champ}` dans `[quota]`, ou demandez un quota plus grand pour l'équipe");
@@ -391,8 +394,10 @@ fn totaux(etat: &Store, n: &NamespaceSpec) -> Value {
     let [memoire, disque] = [q.memory, q.disque].map(|m| m.map(|m| m.0));
     json!({
         "namespace": n.path.to_string(),
+        "processeur": { "accorde": q.cpu.map(|c| c.0) },
         "memoire": { "promis": c.memoire, "accorde": memoire },
         "disque": { "promis": c.disque, "accorde": disque },
+        "debit_disque": { "accorde": q.debit_disque.map(|d| d.0) },
         "projets": { "promis": c.projets, "accorde": q.projets },
         "ports": { "promis": c.ports, "accorde": n.tcp_port_quota },
     })

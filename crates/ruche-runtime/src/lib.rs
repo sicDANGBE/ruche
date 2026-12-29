@@ -14,6 +14,7 @@ mod error;
 mod exec;
 pub mod execwatch;
 mod garde;
+pub mod groupe;
 mod instance;
 pub mod journal;
 mod landlock;

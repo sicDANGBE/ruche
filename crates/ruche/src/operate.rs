@@ -116,7 +116,7 @@ impl NodeOperator {
             .iter()
             .map(|s| {
                 let key = format!("{}/{}", s.namespace, s.name);
-                (key, self.driver.volume_warnings(s))
+                (key, self.driver.disk_warnings(s))
             })
             .collect();
         let mut old = self.volumes.lock().unwrap_or_else(|e| e.into_inner());

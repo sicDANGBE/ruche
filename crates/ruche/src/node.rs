@@ -734,6 +734,7 @@ pub async fn start(
             rec.set_stopped(&arrets);
             rec.set_partis(&partis(&state));
             rec.set_quotas(quota::libres(&state.read()));
+            driver.tenir_groupes();
             if tour == 0 {
                 // Les visiteurs attendent : d'abord ce qui marche déjà.
                 rec.retrouver(&specs, start.elapsed()).await;

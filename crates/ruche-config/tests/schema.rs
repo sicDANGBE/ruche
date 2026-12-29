@@ -68,7 +68,7 @@ registres = ["a.example"]
 domaines = ["b.example"]
 ports_tcp = 1
 images = { niveau = "compat" }
-quota = { memory = "8Gi", disque = "100Gi", projets = 10 }
+quota = { cpu = "4", memory = "8Gi", disque = "100Gi", debit_disque = "50Mi", projets = 10 }
 trace = { url = "https://s3.example/c", region = "d", identifiant = "e", secret = "f", retention_jours = 1 }
 "#
             .to_owned(),
