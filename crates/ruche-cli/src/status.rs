@@ -78,7 +78,8 @@ fn quotas(v: &Value, ns: Option<&str>) -> Vec<String> {
             let lire = |c: &str| q[c].as_u64().unwrap_or(0);
             let (promis, accorde) = (lire("promis"), lire("accorde"));
             format!(
-                "⚠ {nom} : {} de mémoire promis sur {} ({}), voir `ruche quota {nom}`",
+                "⚠ {nom} : {}, {} promis sur {} ({}), voir `ruche quota {nom}`",
+                text(&q["ressource"]),
                 human(promis),
                 human(accorde),
                 crate::quota::part(promis, accorde)

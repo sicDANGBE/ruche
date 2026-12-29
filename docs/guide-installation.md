@@ -183,7 +183,12 @@ s'arrêtent un moment :
 2. `sudo ruche uninstall` : arrête tout, garde les données ;
 3. relancez la commande d'installation, avec vos options, puis `sudo ruche unlock`.
 
-Un volume qui dépasse déjà son `size` n'est ni vidé ni bloqué : il reste sans plafond et
+`size` limite aussi le nombre de fichiers et de dossiers : un par tranche de 16 Kio, et jamais moins
+de 1024. Un volume de 1 Gio en permet donc 65 536. Sans cela, des millions de fichiers vides
+empêcheraient tous les autres services d'en créer. Le plafond se pose au prochain lancement de
+chaque instance.
+
+Un volume qui dépasse déjà son `size` ou ce nombre n'est ni vidé ni bloqué : il reste sans plafond et
 `ruche status` le signale.
 
 Le noyau doit avoir le module `quota_v2`. Debian l'a. Ubuntu l'a avec le paquet

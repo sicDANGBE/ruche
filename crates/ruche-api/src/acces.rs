@@ -362,7 +362,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
             | ["audit"]
             | ["audit", "verify"]
             | ["sauvegarde", "copies", ..]
-            | ["logs" | "historique" | "objects" | "quota", ..]
+            | ["logs" | "historique" | "objects" | "quota" | "volumes", ..]
             | ["debug", "sessions"]
             | ["maj"]
             | ["maj", "publiee"]
@@ -383,6 +383,8 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
         ("POST", ["depots", _, "accepter"])
         | ("POST" | "PUT" | "DELETE", ["rekey" | "mfa" | "noeuds" | "rejoindre", ..])
         | ("PUT", ["acces", "exterieur"])
+        // Des données effacées pour de bon.
+        | ("DELETE", ["volumes", ..])
         // Remplacer Ruche lui-même.
         | ("POST", ["maj"]) => Exige::Code(GRAVE),
         ("DELETE", ["objects", kind, ..]) => {
@@ -525,7 +527,7 @@ fn code_recent(ctx: &ApiContext, id: &Identity, max: u64) -> Result<(), Response
         return Err(coded(
             StatusCode::FORBIDDEN,
             "R1809",
-            "un robot ne touche ni aux personnes, ni aux droits, ni aux dépôts, ni aux machines, ni à Ruche",
+            "un robot ne touche ni aux personnes, ni aux droits, ni aux dépôts, ni aux machines, ni aux volumes, ni à Ruche",
             Some("faites-le avec votre propre clé"),
         ));
     }
@@ -777,9 +779,21 @@ mod tests {
 
     #[test]
     fn quotas_are_read_from_afar_with_the_key_alone() {
-        for segs in [&["quota"][..], &["quota", "boutique", "site"]] {
+        for segs in [
+            &["quota"][..],
+            &["quota", "boutique", "site"],
+            &["volumes"],
+            &["volumes", "boutique", "site"],
+        ] {
             assert!(matches!(exige(&Method::GET, segs), Exige::Cle), "{segs:?}");
         }
+    }
+
+    /// Des données effacées ne reviennent pas : un robot n'y touche pas non plus.
+    #[test]
+    fn deleting_a_volume_from_afar_takes_a_fresh_code() {
+        let segs = ["volumes", "boutique", "site", "base", "data"];
+        assert!(matches!(exige(&Method::DELETE, &segs), Exige::Code(GRAVE)));
     }
 
     #[test]

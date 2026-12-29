@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
@@ -22,12 +23,12 @@ use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::{Diagnostic, Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{EtatTache, Name, NamespacePath, human};
 use ruche_journal::Level;
-use ruche_state::{Command, Placement, StateError, Store, quota};
+use ruche_state::{Command, Placement, StateError, Store, VolumeKey, quota};
 use serde_json::{Value, json};
 
 use crate::audit::unavailable;
 use crate::mesures::{Historique, MesureMachine, MesureService};
-use crate::noeud::EtatRecu;
+use crate::noeud::{EtatRecu, NoeudError};
 use crate::quota::Refus;
 use crate::sauvegarde::sans_copie;
 use crate::server::{
@@ -139,6 +140,25 @@ pub trait Operator: Send + Sync {
     /// Mémoire de la machine, en octets ; `None` si elle n'est pas connue.
     fn memory(&self) -> Option<u64> {
         None
+    }
+    /// Taille du disque des volumes, en octets, si elle est connue.
+    fn disque(&self) -> Option<u64> {
+        None
+    }
+    /// Volumes de ce disque que l'état ignore, et leur place.
+    fn restes(&self) -> BTreeMap<String, u64> {
+        BTreeMap::new()
+    }
+    /// Place prise par chaque volume de ce disque, `ns/service/volume`, si le
+    /// disque la compte.
+    fn places(&self) -> BTreeMap<String, u64> {
+        BTreeMap::new()
+    }
+    /// Efface un volume de ce disque, s'il n'est ni déclaré ni utilisé. Rien
+    /// s'il n'y est plus.
+    fn effacer<'a>(&'a self, _: &'a VolumeKey) -> BoxFuture<'a, Result<(), NoeudError>> {
+        let e = NoeudError::new("R0839", "cette machine n'a pas de volumes", "");
+        Box::pin(async { Err(e) })
     }
     /// Lance `command` dans une instance. [`Trame::Donnees`] puis
     /// [`Trame::Fin`] forment son entrée ; détruire le résultat avant sa

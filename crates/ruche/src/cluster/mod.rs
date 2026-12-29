@@ -37,7 +37,9 @@ use ruche_lien::{
     completer, tls,
 };
 use ruche_proxy::{Entree, EntreeNoeuds};
-use ruche_state::{Annonce, Command, Forme, Local, Options, Registre, StateError, StateNode, Vue};
+use ruche_state::{
+    Annonce, Command, Forme, Local, Options, Registre, StateError, StateNode, VolumeKey, Vue,
+};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -80,6 +82,8 @@ const RATTACHER: u8 = 15;
 const SANTE: u8 = 16;
 /// Flux : un service en appelle un autre, sur une autre machine.
 const PASSAGE: u8 = 20;
+/// Appel : efface ce volume laissé sur ton disque.
+const EFFACE: u8 = 30;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
 const RETENU: &str = "registre";
 /// Entrées de retard au-delà desquelles une copie n'est pas à jour.
@@ -2492,6 +2496,7 @@ impl Service for Portier {
                 RELANCE => c.relancer_ici(&de, &corps).await,
                 RATTACHER => c.rattacher(&de, corps).await,
                 SANTE => c.dire_sante(&de, &corps).await,
+                EFFACE => c.effacer_ici(&de, &corps).await,
                 _ => Err(format!("demande inconnue de {VERSION} : {genre}")),
             }
         })
@@ -2642,6 +2647,21 @@ impl Noeuds for Cluster {
     }
     fn offres(&self) -> Vec<ruche_api::Offre> {
         self.offres()
+    }
+    fn disque(&self, nom: &str) -> Option<u64> {
+        self.disque_de(nom)
+    }
+    fn places(&self, nom: &str) -> BTreeMap<String, u64> {
+        self.places_de(nom)
+    }
+    fn effacer<'a>(
+        &'a self,
+        machine: &'a str,
+        volume: &'a VolumeKey,
+        revision: u64,
+        par: &'a str,
+    ) -> BoxFuture<'a, Result<(), NoeudError>> {
+        Box::pin(self.effacer_la_bas(machine, volume, revision, par))
     }
 }
 

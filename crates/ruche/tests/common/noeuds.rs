@@ -178,6 +178,14 @@ impl Machine {
         self.redemarrer()
     }
 
+    /// Fige la machine, comme coupée des autres, ou la réveille.
+    pub fn figer(&self, oui: bool) {
+        let signal = if oui { "-STOP" } else { "-CONT" };
+        let pid = self.child.id().to_string();
+        let fait = Command::new("kill").args([signal, &pid]).status();
+        assert!(fait.unwrap().success());
+    }
+
     pub fn commande(&self) -> Command {
         let mut c = bin_de(self.ancien.as_deref());
         c.arg("--socket").arg(self.data.join("api.sock"));

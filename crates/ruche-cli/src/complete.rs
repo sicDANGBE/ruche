@@ -305,6 +305,18 @@ pub(crate) fn taches() -> Vec<CompletionCandidate> {
     names_of(Kind::Tache)
 }
 
+/// Volumes laissés, `service/volume`.
+pub(crate) fn volumes() -> Vec<CompletionCandidate> {
+    let v = ask("/v1/volumes", &["volume"]);
+    let tous = v["volumes"].as_array().cloned().unwrap_or_default();
+    let laisses = tous.iter().filter(|v| v["laisse"].is_u64());
+    let nommes = laisses.filter_map(|v| {
+        let [ns, s, n] = ["namespace", "service", "volume"].map(|c| v[c].as_str());
+        Some((ns?.to_owned(), format!("{}/{}", s?, n?)))
+    });
+    named(nommes.collect(), namespace_typed(&words()).as_deref())
+}
+
 /// Services et tâches.
 pub(crate) fn programmes() -> Vec<CompletionCandidate> {
     let mut all = list(Kind::Service.as_str());

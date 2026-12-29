@@ -289,6 +289,13 @@ pub(crate) const NAMESPACE_QUOTA: &[Field] = &[
         "total de la mémoire déclarée, avec les copies, les conteneurs ajoutés et les tâches. Un service arrêté ne compte pas.",
     ),
     field(
+        "disque",
+        Type::Size,
+        Optional,
+        "\"100Gi\"",
+        "total des volumes : leur `size`, qui devient obligatoire, et ceux qu'un service supprimé a laissés. Un service arrêté compte.",
+    ),
+    field(
         "projets",
         Type::Int,
         Optional,
@@ -506,7 +513,7 @@ pub(crate) const SERVICE: &[Field] = &[
     .notes(&[
         "Un volume appartient à son service, il ne se partage pas. Il est chiffré et reste sur le disque quand le service est supprimé.",
         "Au-delà de `size`, l'écriture échoue dans l'application (« Disk quota exceeded »), et les autres services gardent leur place. Donnez de la marge à une base de données : PostgreSQL s'arrête quand il ne peut plus écrire. `ruche status` prévient dès 90 %.",
-        "Changer `size` relance l'instance. `size` compte les octets, pas le nombre de fichiers.",
+        "Changer `size` relance l'instance. `size` limite aussi le nombre de fichiers et de dossiers : un par tranche de 16 Kio, 1024 au moins.",
         "Un volume qui dépasse déjà la taille demandée reste **sans plafond**, pour ne pas bloquer l'application. `ruche status` le signale : augmentez `size`, ou libérez de la place puis lancez `ruche restart`.",
         "Il faut un disque avec quotas. Sinon `ruche status` affiche « taille non imposée » : [les activer](guide-installation.md#limiter-la-taille-des-volumes).",
     ]),

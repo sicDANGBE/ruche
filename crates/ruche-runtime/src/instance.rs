@@ -238,6 +238,25 @@ impl Runtime {
             .count()
     }
 
+    /// Instance en marche qui a monté ce volume.
+    pub fn utilise(&self, volume: &Path) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Montes {
+            volumes: Vec<crate::spec::VolumeMount>,
+        }
+        let monte = |id: &String| {
+            let spec = fs::read(self.instance_dir(id).join(SPEC_FILE)).ok();
+            let spec = spec.and_then(|t| serde_json::from_slice::<Montes>(&t).ok());
+            spec.is_some_and(|s| s.volumes.iter().any(|v| v.host == volume))
+        };
+        let ids = fs::read_dir(&self.state_root)
+            .into_iter()
+            .flatten()
+            .flatten();
+        let mut ids = ids.filter_map(|d| d.file_name().into_string().ok());
+        ids.find(|id| monte(id) && !matches!(self.status(id), InstanceStatus::Exited(_)))
+    }
+
     /// État observé.
     pub fn status(&self, id: &str) -> InstanceStatus {
         let dir = self.instance_dir(id);

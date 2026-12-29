@@ -158,6 +158,47 @@ pub fn ensure_volume(
     Ok(dir)
 }
 
+/// Début du nom d'un volume écarté, en cours d'effacement.
+const ECARTE: &str = ".efface-";
+
+/// Met de côté le volume `root/<owner>/<name>` : son nom est libre aussitôt, et
+/// [`finir_effacements`] rend sa place. Rien s'il n'existe pas. Le fichier
+/// d'époque reste : l'ancienne instance ne reprendrait pas un volume du même nom.
+pub fn ecarter(root: &Path, owner: &str, name: &str) -> Result<(), RuntimeError> {
+    let dir = volume_dir(root, owner, name);
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(RuntimeError::io(&dir, e)),
+        Ok(_) => {}
+    }
+    let parent = dir.parent().unwrap_or(root);
+    // Le même nom peut être écarté deux fois avant d'être effacé.
+    let depuis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let unique = depuis.map_or(0, |d| d.as_nanos());
+    let vers = parent.join(format!("{ECARTE}{name}-{unique:x}"));
+    fs::rename(&dir, &vers).map_err(|e| RuntimeError::io(&dir, e))?;
+    // Sur le disque avant de dire que c'est fait.
+    let synchro = File::open(parent).and_then(|d| d.sync_all());
+    synchro.map_err(|e| RuntimeError::io(parent, e))
+}
+
+/// Supprime les volumes écartés, ceux d'un effacement coupé compris. Un lien
+/// est supprimé, jamais suivi. Rend ce qui n'a pas pu l'être.
+pub fn finir_effacements(root: &Path) -> Vec<RuntimeError> {
+    let lire = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten();
+    let services = lire(root).filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+    let ecartes = services.flat_map(|s| lire(&s.path()));
+    let ecartes = ecartes.filter(|e| e.file_name().to_string_lossy().starts_with(ECARTE));
+    ecartes
+        .filter_map(|e| match fs::remove_dir_all(e.path()) {
+            Err(erreur) if erreur.kind() != std::io::ErrorKind::NotFound => {
+                Some(RuntimeError::io(e.path(), erreur))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Fichier d'époque, à côté du volume (hors de portée du conteneur).
 fn fence_file(vol: &Path) -> PathBuf {
     let mut name = vol
@@ -315,5 +356,51 @@ mod tests {
         echanger(&a, &b).unwrap();
         assert_eq!(lu(&a).as_deref(), Some("neuf"));
         assert_eq!(check_fence(&a, 6).unwrap_err().current, 7);
+    }
+
+    fn volume(root: &Path) -> PathBuf {
+        let vol = volume_dir(root, "b/base", "data");
+        fs::create_dir_all(vol.join("sous")).unwrap();
+        fs::write(vol.join("sous/f"), "x").unwrap();
+        write_fence(&vol, 4).unwrap();
+        vol
+    }
+
+    fn noms(d: &Path) -> Vec<String> {
+        let tous = fs::read_dir(d).unwrap().flatten();
+        let mut tous: Vec<_> = tous.map(|e| e.file_name().into_string().unwrap()).collect();
+        tous.sort();
+        tous
+    }
+
+    #[test]
+    fn cut_deletion_finishes_at_startup() {
+        let d = tempfile::tempdir().unwrap();
+        let vol = volume(d.path());
+        let parent = vol.parent().unwrap();
+        ecarter(d.path(), "b/base", "data").unwrap();
+        // Coupé ici : le nom est déjà libre.
+        assert!(!vol.exists() && noms(parent)[0].starts_with(".efface-data-"));
+        fs::create_dir(&vol).unwrap();
+        assert!(finir_effacements(d.path()).is_empty());
+        assert_eq!(noms(parent), ["data", "data.fence"]);
+        assert!(check_fence(&vol, 3).is_err(), "l'époque reste");
+        // Déjà effacé : rien à faire.
+        fs::remove_dir(&vol).unwrap();
+        ecarter(d.path(), "b/base", "data").unwrap();
+    }
+
+    #[test]
+    fn a_link_inside_the_volume_is_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let (root, dehors) = (d.path().join("volumes"), d.path().join("dehors"));
+        fs::create_dir(&dehors).unwrap();
+        fs::write(dehors.join("precieux"), "x").unwrap();
+        let vol = volume(&root);
+        std::os::unix::fs::symlink(&dehors, vol.join("lien")).unwrap();
+        ecarter(&root, "b/base", "data").unwrap();
+        assert!(finir_effacements(&root).is_empty());
+        assert!(dehors.join("precieux").exists());
+        assert_eq!(noms(vol.parent().unwrap()), ["data.fence"]);
     }
 }

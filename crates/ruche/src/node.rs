@@ -44,6 +44,8 @@ const IMAGES_TICK: Duration = Duration::from_secs(3600);
 const IMAGES_FIRST: Duration = Duration::from_secs(600);
 /// Rythme du regard sur la place des volumes.
 const VOLUMES_TICK: Duration = Duration::from_secs(5);
+/// Une fois sur tant, cherche aussi les volumes laissés.
+const RESTES_TOURS: u64 = 12;
 use ruche_proxy::RouteTable;
 use ruche_proxy::egress::EGRESS_PORT;
 /// Préfixe des ponts des projets.
@@ -274,8 +276,11 @@ async fn trim_logs(debugger: Arc<NodeDebugger>) {
 async fn watch_volumes(operator: Arc<NodeOperator>, state: Arc<StateNode>) {
     let mut interval = tokio::time::interval(VOLUMES_TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
+    for tour in 0u64.. {
         interval.tick().await;
+        if tour.is_multiple_of(RESTES_TOURS) {
+            chercher_restes(&operator, &state).await;
+        }
         let Some(specs) = services(&state) else {
             continue;
         };
@@ -296,6 +301,21 @@ async fn retenir_mesures(operator: Arc<NodeOperator>) {
         let o = operator.clone();
         let _ = tokio::task::spawn_blocking(move || o.retenir()).await;
     }
+}
+
+/// Cherche les volumes laissés que personne n'a notés.
+async fn chercher_restes(operator: &Arc<NodeOperator>, state: &Arc<StateNode>) {
+    let (o, s) = (operator.clone(), state.clone());
+    let trouver = move || {
+        crate::restes::finir(o.racine_volumes());
+        crate::restes::trouver(&s, o.racine_volumes())
+    };
+    // Rien de lisible, ou places inconnues : le prochain tour recommence.
+    let Ok(Some(trouves)) = tokio::task::spawn_blocking(trouver).await else {
+        return;
+    };
+    operator.noter_restes(&trouves.mesures);
+    crate::restes::ranger(state, &trouves).await;
 }
 
 /// Lance les tâches à leur heure, à part de la réconciliation : une image à
@@ -411,7 +431,8 @@ fn stopped(state: &StateNode, specs: &[ServiceSpec]) -> BTreeSet<(NamespacePath,
 pub const AMONTS: &str = "RUCHE_TEST_AMONTS";
 
 /// Dans les essais, sans conteneurs : le journal d'un service est le fichier
-/// `<données>/essai/<service>.log`, et une relance s'y écrit.
+/// `<données>/essai/<service>.log`, et une relance s'y écrit. Les volumes sont
+/// ceux de `<données>/volumes`.
 #[derive(Debug)]
 pub struct OperateurEssai(pub std::path::PathBuf, pub String, pub Arc<StateNode>);
 
@@ -506,6 +527,17 @@ impl ruche_api::Operator for OperateurEssai {
     }
     fn restart(&self, _: &NamespacePath, service: &Name) {
         self.ecrire(service, b"relance\n");
+    }
+    fn effacer<'a>(
+        &'a self,
+        v: &'a ruche_state::VolumeKey,
+    ) -> futures::future::BoxFuture<'a, Result<(), ruche_api::NoeudError>> {
+        let racine = self.0.join("volumes");
+        Box::pin(async move {
+            crate::restes::ecarter(&self.2, &racine, v)?;
+            crate::restes::finir(&racine);
+            Ok(())
+        })
     }
     /// Celles qui ont été lancées, comme en cours.
     fn taches(&self) -> BTreeMap<String, ruche_core::EtatTache> {

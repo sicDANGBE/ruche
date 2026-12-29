@@ -216,6 +216,9 @@ pub struct Quota {
     /// Total de la mémoire déclarée par les programmes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
+    /// Total des volumes, y compris ceux qu'un service supprimé a laissés.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disque: Option<Memory>,
     /// Nombre de projets, pour une équipe seulement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projets: Option<u32>,

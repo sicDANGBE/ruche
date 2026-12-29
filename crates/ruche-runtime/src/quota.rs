@@ -25,8 +25,9 @@ const PRJQUOTA: libc::c_int = 2;
 const Q_QUOTAON: libc::c_int = 0x80_0002;
 const Q_GETQUOTA: libc::c_int = 0x80_0007;
 const Q_SETQUOTA: libc::c_int = 0x80_0008;
-/// Seuls les plafonds en octets sont donnés.
+/// Plafonds en octets, puis en fichiers, donnés.
 const QIF_BLIMITS: u32 = 1;
+const QIF_ILIMITS: u32 = 4;
 /// Unité des plafonds.
 const BLOCK: u64 = 1024;
 
@@ -64,6 +65,28 @@ pub struct Usage {
     pub used: u64,
     /// Plafond imposé par le noyau, en octets.
     pub limit: Option<u64>,
+    /// Fichiers et dossiers.
+    pub files: u64,
+    /// Plafond de leur nombre, imposé par le noyau.
+    pub file_limit: Option<u64>,
+}
+
+impl Usage {
+    fn of(q: &IfDqblk) -> Self {
+        Usage {
+            used: q.curspace,
+            limit: (q.bhardlimit > 0).then_some(q.bhardlimit * BLOCK),
+            files: q.curinodes,
+            file_limit: (q.ihardlimit > 0).then_some(q.ihardlimit),
+        }
+    }
+}
+
+/// Fichiers permis à un volume de cette taille : un par tranche de 16 Kio,
+/// comme ext4 en prévoit pour tout le disque. Au-delà, un volume plein de
+/// fichiers vides prendrait ceux des voisins.
+pub fn file_cap(size: u64) -> u64 {
+    (size / 16384).max(1024)
 }
 
 #[allow(unsafe_code)]
@@ -181,32 +204,61 @@ fn adopt(vol: &Path, id: u32) -> Result<(), RuntimeError> {
 /// aucun programme ne doit y écrire pendant ce temps.
 ///
 /// Un volume qui dépasse déjà `size` reste **sans plafond** : le bloquer
-/// arrêterait l'application, une base de données en premier.
-pub fn prepare(vol: &Path, size: Option<u64>) -> Result<Usage, RuntimeError> {
+/// arrêterait l'application, une base de données en premier. De même pour le
+/// nombre de fichiers. Avec `ferme`, un volume qui avait un plafond en garde un,
+/// à ce qu'il occupe : baisser `size` ne libère pas d'un quota.
+pub fn prepare(vol: &Path, size: Option<u64>, ferme: bool) -> Result<Usage, RuntimeError> {
+    plafonner(vol, size, size.map(file_cap), ferme)
+}
+
+/// Comme [`prepare`], pour un volume neuf où une copie va être remise : le nombre
+/// de ses fichiers attend le prochain lancement. La copie d'un volume qui en avait
+/// déjà trop revient ainsi en entier.
+pub fn prepare_remise(vol: &Path, size: Option<u64>) -> Result<Usage, RuntimeError> {
+    plafonner(vol, size, None, false)
+}
+
+fn plafonner(
+    vol: &Path,
+    size: Option<u64>,
+    fichiers: Option<u64>,
+    ferme: bool,
+) -> Result<Usage, RuntimeError> {
     let id = project_of(vol)?;
     let ready = project(vol)? == (id, true);
     if !ready {
         // Sans taille demandée, rien à compter.
         if size.is_none() {
-            return Ok(Usage {
-                used: 0,
-                limit: None,
-            });
+            return Ok(Usage::of(&IfDqblk::default()));
         }
         adopt(vol, id)?;
     }
     let f = open(vol)?;
     let mut q = IfDqblk::default();
     quotactl(&f, Q_GETQUOTA, id, &mut q).map_err(|e| RuntimeError::io(vol, e))?;
-    let used = q.curspace;
-    let limit = size.filter(|s| used <= *s);
+    let (used, files) = (q.curspace, q.curinodes);
+    let plafond = |voulu: Option<u64>, pris: u64, avant: u64| {
+        let voulu = voulu?;
+        match pris <= voulu {
+            true => Some(voulu),
+            false => (ferme && avant > 0).then_some(pris),
+        }
+    };
+    let limit = plafond(size, used, q.bhardlimit);
+    let file_limit = plafond(fichiers, files, q.ihardlimit);
     let mut q = IfDqblk {
         bhardlimit: limit.unwrap_or(0).div_ceil(BLOCK),
-        valid: QIF_BLIMITS,
+        ihardlimit: file_limit.unwrap_or(0),
+        valid: QIF_BLIMITS | QIF_ILIMITS,
         ..IfDqblk::default()
     };
     quotactl(&f, Q_SETQUOTA, id, &mut q).map_err(|e| RuntimeError::io(vol, e))?;
-    Ok(Usage { used, limit })
+    Ok(Usage {
+        used,
+        limit,
+        files,
+        file_limit,
+    })
 }
 
 /// Place occupée et plafond en vigueur. `None` : volume absent, ou pas encore
@@ -221,8 +273,5 @@ pub fn usage(vol: &Path) -> Result<Option<Usage>, RuntimeError> {
     }
     let mut q = IfDqblk::default();
     quotactl(&open(vol)?, Q_GETQUOTA, id, &mut q).map_err(|e| RuntimeError::io(vol, e))?;
-    Ok(Some(Usage {
-        used: q.curspace,
-        limit: (q.bhardlimit > 0).then_some(q.bhardlimit * BLOCK),
-    }))
+    Ok(Some(Usage::of(&q)))
 }

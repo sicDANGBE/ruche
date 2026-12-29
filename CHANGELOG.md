@@ -26,10 +26,13 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
-- **Un quota par équipe** : `[quota]` dans un `namespace` limite la mémoire et le nombre de projets
-  d'une équipe. Son responsable y fait ce qu'il veut ; ce qui prendrait la part des voisins est
-  refusé à l'envoi, avec le compte exact. `ruche quota` montre où chacun en est.
+- **Un quota par équipe** : `[quota]` dans un `namespace` limite la mémoire, le disque et le
+  nombre de projets d'une équipe. Son responsable y fait ce qu'il veut ; ce qui prendrait la part des
+  voisins est refusé à l'envoi, avec le compte exact. `ruche quota` montre où chacun en est.
   [Guide](docs/guide-demarrage.md#8-partager-la-machine-entre-équipes).
+- **`ruche volume`** montre où sont les données et ce qu'elles prennent, celles d'anciens services
+  comprises, et `ruche volume delete` efface ces dernières. `ruche delete service` le rappelle.
+  [Guide](docs/guide-demarrage.md#effacer-les-données-dun-ancien-service).
 - **Le dépôt Git fait foi** : un objet qu'il déclare, changé ou supprimé à la main, est remis comme
   dans le dernier commit en quelques secondes. `ruche depot` montre ce qui l'a été, et ce que le dépôt
   n'a plus. `ruche depot pause <nom>` suspend le suivi pendant un incident, `ruche depot reprendre
@@ -39,6 +42,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Changé
 
+- `size` limite aussi le nombre de fichiers d'un volume, un par tranche de 16 Kio : des millions de
+  fichiers vides ne bloquent plus les autres services. Un volume qui en a déjà trop n'est pas
+  bloqué, et `ruche status` le signale.
+  [Guide](docs/guide-installation.md#limiter-la-taille-des-volumes).
+- Un namespace qui contient encore des données d'anciens services ne se supprime plus : effacez-les
+  d'abord avec `ruche volume delete`.
 - `ports_tcp` d'une équipe vaut pour l'équipe et ses projets réunis, et non plus pour chacun. Les
   ports déjà ouverts restent ; seul un port de plus est refusé.
 
