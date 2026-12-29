@@ -33,6 +33,7 @@ mod server;
 mod serveur;
 mod services;
 mod session;
+mod volume;
 
 pub use acces::{Acces, serve_remote};
 pub use alerte::{AlerteReglage, AlerteVue, Alertes};
@@ -64,3 +65,4 @@ pub use services::{
     Certificat, Journal, Lignes, LogFile, NoOperator, Operator, ServiceView, journal,
 };
 pub use session::{Live, Net, OpenError, SESSION_MEMORY, SessionSpec, Sessions, Tools};
+pub use volume::{declare as volume_declare, inconnu as effacement_inconnu};

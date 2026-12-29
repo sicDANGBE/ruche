@@ -9,7 +9,7 @@ use ruche_api::{CaaVu, EtatMachine, EtatRecu, Offre};
 use ruche_config::{Object, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_lien::{Machine, Role};
-use ruche_state::{Command, Store};
+use ruche_state::{Command, Store, restes};
 use tokio::time::Instant;
 
 use super::{Cluster, ETATS, options, verrou};
@@ -71,6 +71,9 @@ impl Cluster {
                 .and_then(|n| u32::try_from(n.get()).ok()),
             sorte: std::env::consts::ARCH.into(),
             taches: o.taches(),
+            disque: o.disque(),
+            restes: o.restes(),
+            places: o.places(),
             caa: verrou(&self.caa).clone(),
         })
     }
@@ -183,6 +186,47 @@ impl Cluster {
         offres
     }
 
+    /// Disque de cette machine, si elle l'a dit.
+    pub(super) fn disque_de(&self, nom: &str) -> Option<u64> {
+        let id = self.registre.lire()?.nommee(nom)?.id;
+        verrou(&self.releves).get(&id)?.etat.disque
+    }
+
+    /// Place des volumes de cette machine, si elle l'a dite.
+    pub(super) fn places_de(&self, nom: &str) -> BTreeMap<String, u64> {
+        let id = self.registre.lire().and_then(|r| Some(r.nommee(nom)?.id));
+        let releves = verrou(&self.releves);
+        let releve = id.and_then(|id| releves.get(&id));
+        releve.map(|r| r.etat.places.clone()).unwrap_or_default()
+    }
+
+    /// Chez le maître : range les volumes laissés que disent les témoins, qui
+    /// n'écrivent pas eux-mêmes. Un témoin peut mentir : il ne donne que la place
+    /// d'un volume déjà noté sans taille.
+    async fn ranger_restes(&self) -> Result<(), String> {
+        let Some(r) = self.registre.lire().filter(|_| self.mene()) else {
+            return Ok(());
+        };
+        let temoins = r.machines.iter().filter(|m| m.role == Role::Temoin);
+        for m in temoins {
+            let dits = verrou(&self.releves).get(&m.id).and_then(|r| {
+                let disque = r.etat.disque?;
+                let dits = r.etat.restes.iter();
+                let dits = dits.filter_map(|(n, t)| Some((restes::nomme(n)?, (*t).min(disque))));
+                Some(dits.collect::<BTreeMap<_, _>>())
+            });
+            let neufs = {
+                let etat = self.state.read();
+                restes::mesurer(&etat, Some(m.id), &dits.unwrap_or_default(), true)
+            };
+            if !neufs.is_empty() {
+                let ordre = Command::PutBlobs(neufs);
+                self.state.write(ordre).await.map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Chez le maître : les services déménagés dont la nouvelle machine a pris
     /// la suite quittent l'ancienne.
     async fn finir_trajets(&self) -> Result<(), String> {
@@ -268,6 +312,10 @@ pub(super) async fn suivre(cluster: Weak<Cluster>) {
         vues = reliees;
         if nouvelle || releve.is_none_or(|t| t.elapsed() >= RELEVE) {
             c.relever_tout().await;
+            // Sans majorité, le prochain relevé recommence.
+            if let Err(e) = c.ranger_restes().await {
+                ruche_journal::detail!("volumes laissés, à ranger : {e}");
+            }
             releve = Some(Instant::now());
         }
     }

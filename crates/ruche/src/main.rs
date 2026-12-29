@@ -27,6 +27,7 @@ mod pauses;
 mod people;
 mod premier;
 mod remise;
+mod restes;
 mod routes;
 mod sante;
 mod trail;

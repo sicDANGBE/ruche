@@ -540,7 +540,7 @@ fn namespace_obj(
 }
 
 /// Champs prévus : les accepter sans les appliquer tromperait.
-const QUOTA_A_VENIR: [&str; 3] = ["cpu", "disque", "debit_disque"];
+const QUOTA_A_VENIR: [&str; 2] = ["cpu", "debit_disque"];
 
 fn quota_obj(cx: &mut Cx<'_>, s: &Sec<'_>, parent: &NamespacePath) -> Option<Quota> {
     let champs = schema::NAMESPACE_QUOTA.iter().map(|f| f.name);
@@ -554,7 +554,7 @@ fn quota_obj(cx: &mut Cx<'_>, s: &Sec<'_>, parent: &NamespacePath) -> Option<Quo
     }
     if s.t.is_empty() {
         cx.err("R0106", "`[quota]` ne fixe rien", s.span.clone())
-            .help = Some("donnez `memory` ou `projets`, ou retirez la section".into());
+            .help = Some("donnez `memory`, `disque` ou `projets`, ou retirez la section".into());
     }
     let projets = cx.opt_int(s, "projets", 255);
     if projets == Some(0) {
@@ -569,6 +569,7 @@ fn quota_obj(cx: &mut Cx<'_>, s: &Sec<'_>, parent: &NamespacePath) -> Option<Quo
     }
     Some(Quota {
         memory: cx.parsed(s, "memory", "memory = \"8Gi\"", false),
+        disque: cx.parsed(s, "disque", "disque = \"100Gi\"", false),
         projets: projets.and_then(|n| u32::try_from(n).ok()),
     })
 }

@@ -33,6 +33,7 @@ mod secret;
 mod serveur;
 mod status;
 mod tache;
+mod volume;
 
 pub use ecoute::{EcouteAdmin, PORT_ADMIN, privee};
 use std::net::IpAddr;
@@ -456,6 +457,22 @@ Entrée pour ouvrir un service, Échap pour revenir.")]
         #[arg(requires = "namespace", add = Noms::new(complete::taches))]
         nom: Option<String>,
         /// Namespace, projets compris sans nom de tâche.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Volumes, ceux que d'anciens services ont laissés compris.
+    ///
+    /// Supprimer un service garde ses données : elles comptent dans le disque de
+    /// l'équipe jusqu'à `ruche volume delete`.
+    #[command(args_conflicts_with_subcommands = true)]
+    Volume {
+        /// Que faire ; sans rien, les liste.
+        #[command(subcommand)]
+        action: Option<VolumeAction>,
+        /// Namespace, projets compris.
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
         /// Sortie JSON.
@@ -1324,6 +1341,28 @@ pub enum MfaAction {
     },
 }
 
+/// Actions sur les volumes.
+#[derive(Debug, Subcommand)]
+pub enum VolumeAction {
+    /// Efface les données d'un volume laissé par un service, sans retour.
+    ///
+    /// Refusé tant qu'un service le déclare, même arrêté.
+    Delete {
+        /// Service et volume, `service/volume`.
+        #[arg(value_name = "SERVICE/VOLUME", add = Noms::new(complete::volumes))]
+        volume: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+        /// Machine, si le volume est resté sur plusieurs.
+        #[arg(long)]
+        machine: Option<String>,
+        /// N'attend pas de confirmation.
+        #[arg(long)]
+        oui: bool,
+    },
+}
+
 /// Actions sur les tâches planifiées.
 #[derive(Debug, Subcommand)]
 pub enum TacheAction {
@@ -1726,6 +1765,21 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             namespace,
             json,
         } => tache::show(&api, nom.as_deref(), namespace.as_deref(), *json).await,
+        Commande::Volume {
+            action:
+                Some(VolumeAction::Delete {
+                    volume,
+                    namespace,
+                    machine,
+                    oui,
+                }),
+            ..
+        } => volume::delete(&api, volume, namespace, machine.as_deref(), *oui).await,
+        Commande::Volume {
+            action: None,
+            namespace,
+            json,
+        } => volume::show(&api, namespace.as_deref(), *json).await,
         Commande::Debug(a) => debug::run(&api, a).await,
         Commande::Secret { action } => secret::run(&api, action).await,
         Commande::Harden {
@@ -1940,8 +1994,10 @@ async fn delete(api: &ApiClient, kind: &str, name: &str, ns: &str) -> ExitCode {
         )
         .await
     {
-        Ok((200, _)) => {
+        Ok((200, body)) => {
             println!("✓ {kind}/{ns}/{name} supprimé");
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            volume::restent(ns, name, &v["volumes"]);
             ExitCode::SUCCESS
         }
         Ok((_, body)) => mfa::refused(&serde_json::from_slice(&body).unwrap_or(Value::Null)),

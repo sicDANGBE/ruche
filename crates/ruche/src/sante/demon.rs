@@ -408,7 +408,10 @@ pub fn quotas(statut: &Value, namespaces: Option<&Value>, b: &mut Bilan) {
     for q in statut["quotas"].as_array().into_iter().flatten() {
         let nom = texte(&q["namespace"]);
         let lire = |c: &str| human(q[c].as_u64().unwrap_or(0));
-        let titre = format!("{nom} arrive au bout de son quota de mémoire");
+        let titre = format!(
+            "{nom} arrive au bout de son quota ({})",
+            texte(&q["ressource"])
+        );
         b.constats.push(
             Constat::new("W1670", Services, titre)
                 .detail(format!(
@@ -417,7 +420,7 @@ pub fn quotas(statut: &Value, namespaces: Option<&Value>, b: &mut Bilan) {
                     lire("accorde")
                 ))
                 .remede(format!(
-                    "qui prend quoi : `ruche quota {nom}` ; baissez `memory` d'un service, ou augmentez `[quota]`"
+                    "qui prend quoi : `ruche quota {nom}` ; baissez `memory` ou `size` d'un service, ou augmentez `[quota]`"
                 )),
         );
     }
@@ -716,7 +719,7 @@ mod tests {
         let c = codes(json!({}), mixte);
         assert_eq!(c.len(), 1);
         assert!(c[0].0 == "W1671" && c[0].1.ends_with(": b."), "{c:?}");
-        let plein = json!({ "quotas": [{ "namespace": "a", "promis": 9u64 << 30, "accorde": 10u64 << 30 }] });
+        let plein = json!({ "quotas": [{ "namespace": "a", "ressource": "disque", "promis": 9u64 << 30, "accorde": 10u64 << 30 }] });
         let c = codes(plein, json!([]));
         assert!(
             c[0].0 == "W1670" && c[0].1.contains("9 Gio promis sur 10 Gio"),

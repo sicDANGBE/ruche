@@ -578,6 +578,16 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::GET, ["mesures"]) => crate::mesures::read(ctx, id, &query).await,
         (Method::GET, ["quota"]) => crate::quota::montrer(ctx, id, None),
         (Method::GET, ["quota", ns @ ..]) => crate::quota::montrer(ctx, id, Some(&ns.join("/"))),
+        (Method::GET, ["volumes"]) => crate::volume::montrer(ctx, id, None),
+        (Method::GET, ["volumes", ns @ ..]) => crate::volume::montrer(ctx, id, Some(&ns.join("/"))),
+        (Method::DELETE, ["volumes", ns @ .., service, volume]) if !ns.is_empty() => {
+            let (Ok(ns), Ok(s), Ok(v)) = (ns.join("/").parse(), service.parse(), volume.parse())
+            else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            let machine = query.strip_prefix("machine=");
+            crate::volume::effacer(ctx, id, &ns, &s, &v, machine).await
+        }
         (Method::GET, ["sante"]) => crate::services::health(ctx, id),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
         (Method::POST, ["ensemble"]) => crate::ensemble::apply(ctx, id, req).await,
@@ -917,6 +927,12 @@ pub(crate) fn content(state: &Store, id: &Identity, n: &NamespaceSpec) -> Option
     let shown: Vec<&ObjectKey> = inside.iter().filter(readable).collect();
     let mut names: Vec<String> = shown.iter().map(|k| k.to_string()).collect();
     let hidden = inside.len() - names.len();
+    // Les données aussi : une équipe du même nom en hériterait.
+    let laisses = ruche_state::restes::restes(state, Some(&n.path));
+    let laisse = laisses.first().map(|(v, _)| v.clone());
+    let lisible = |ns| crate::quota::visible(id, ns);
+    let laisses = laisses.iter().filter(|(v, _)| lisible(&v.namespace));
+    names.extend(laisses.map(|(v, _)| format!("volume/{}", ruche_state::restes::nom(v))));
     if hidden > 0 {
         names.push(format!("{hidden} que vous ne pouvez pas lire"));
     }
@@ -924,6 +940,10 @@ pub(crate) fn content(state: &Store, id: &Identity, n: &NamespaceSpec) -> Option
         return None;
     }
     let help = match shown.last() {
+        None if let Some(v) = laisse => format!(
+            "effacez d'abord les données laissées, par exemple `ruche volume delete {}/{} -n {}`",
+            v.service, v.volume, v.namespace
+        ),
         Some(k) => format!(
             "supprimez d'abord ce contenu, par exemple `ruche delete {} {} -n {}` ; les volumes restent sur le disque",
             k.kind, k.name, k.namespace
@@ -1123,16 +1143,20 @@ pub(crate) async fn declare(
     let declared = levels(ctx);
     let mut refused = (ctx.validate)(&ctx.state.read(), &object);
     refused.extend(crate::placer::homonyme(&ctx.state.read(), &object));
+    // Là où il s'écrira : compté ailleurs que là où il est, il compterait deux fois.
+    let mut place = object.clone();
     if object.programme().is_some() {
         // Avant l'image : inutile de la tirer pour une machine inconnue.
         let offres = offres(ctx).await;
-        let placee = placement(ctx, id, offres.as_deref(), &mut object.clone());
-        refused.extend(placee.err().map(|d| *d));
+        let choix = placement(ctx, id, offres.as_deref(), &mut place);
+        refused.extend(choix.err().map(|d| *d));
     }
     {
         let etat = ctx.state.read();
         refused.extend(crate::quota::plafond(&etat, &etat, &object));
-        refused.extend(crate::quota::essayer(&etat, &object));
+        refused.extend(crate::quota::sans_taille(&etat, &etat, &place));
+        refused.extend(crate::quota::trop_petit(ctx, &etat, &etat, &place));
+        refused.extend(crate::quota::essayer(&etat, &place));
     }
     let mut exceptions = vec![];
     match &mut object {
@@ -1224,7 +1248,8 @@ pub(crate) async fn declare(
         return conflict(&d);
     }
     // Revu ici : tirer l'image a pris du temps, d'autres sont passés.
-    let trop = crate::quota::essayer(&ctx.state.read(), &object);
+    let place = placee(ctx, id, &object).await;
+    let trop = crate::quota::essayer(&ctx.state.read(), &place);
     if !trop.is_empty() {
         return refuse(shown(trop)).await;
     }
@@ -1270,7 +1295,11 @@ pub(crate) async fn declare(
     warnings.extend(no_key(&ctx.state.read(), &object));
     warnings.extend(crate::restaurer::a_confirmer(&ctx.state.read(), &object));
     // Sous quota, tout s'écrit d'un coup, ou rien.
-    let mut lot = crate::quota::concerne(&ctx.state.read(), &key).then(Vec::new);
+    let mut lot = {
+        let etat = ctx.state.read();
+        let lot = crate::quota::concerne(&etat, &key) || crate::quota::reprend(&etat, &object);
+        lot.then(Vec::new)
+    };
     // Un objet du dépôt Git lui reste : il ne change ici que le temps d'une pause.
     let suivi = |n: &Name| crate::depot::tient(&ctx.state.read(), n, &key);
     if owner.as_ref().is_some_and(|n| !suivi(n)) {
@@ -1331,6 +1360,18 @@ pub(crate) async fn etat_recu(ctx: &ApiContext) {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), recu).await;
 }
 
+/// L'objet là où il s'écrira. Sans `node`, un service reste où il est : le
+/// compter ailleurs le compterait deux fois.
+async fn placee(ctx: &ApiContext, id: &Identity, o: &Object) -> Object {
+    let mut o = o.clone();
+    if o.programme().is_some() {
+        let offres = offres(ctx).await;
+        // Un refus est déjà dit ailleurs.
+        let _ = placement(ctx, id, offres.as_deref(), &mut o);
+    }
+    o
+}
+
 fn placement(
     ctx: &ApiContext,
     id: &Identity,
@@ -1389,26 +1430,31 @@ async fn ecrire(
                 let mut blobs = crate::placer::blobs(essai.avant);
                 blobs.extend(essai.version);
                 blobs.extend(lot.iter().flatten().cloned());
-                let lot = Command::Lot {
+                let avant = ctx.state.read();
+                if avant.revision() != essai.revision {
+                    continue;
+                }
+                let ordre = |blobs| Command::Lot {
                     attendu: essai.revision,
-                    objets: vec![objet],
+                    objets: vec![objet.clone()],
                     retires: vec![],
                     blobs,
                 };
-                (lot, None)
+                let mut apres = avant.copie();
+                apres.essayer(ordre(blobs.clone()));
+                blobs.extend(crate::quota::laisser(&avant, &mut apres));
+                let trop = crate::quota::refus(&avant, &apres, &crate::quota::demandeur(&cle));
+                if let Some(d) = trop.first() {
+                    return Err((Outcome::Refus, conflict(d)));
+                }
+                (ordre(blobs), None)
             }
         };
-        if lot.is_some() {
-            let avant = ctx.state.read();
-            if avant.revision() != essai.revision {
-                continue;
-            }
-            let mut apres = avant.copie();
-            apres.essayer(cmd.clone());
-            let trop = crate::quota::refus(&avant, &apres, &crate::quota::demandeur(&cle));
-            if let Some(d) = trop.first() {
-                return Err((Outcome::Refus, conflict(d)));
-            }
+        // Un lot note déjà les volumes qu'il laisse.
+        if matches!(cmd, Command::Put(_))
+            && let Err(e) = crate::quota::prevoir(ctx, cmd.clone()).await
+        {
+            return Err(rate(crate::noeud::ecriture_refusee(&e)));
         }
         match ctx.state.write(cmd).await {
             Ok(Applied::Put { revision } | Applied::Lot { revision }) => {
@@ -1720,7 +1766,12 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
         {
             return e.response();
         }
-        last = match ctx.state.write(Command::Delete(key.clone())).await {
+        let ordre = Command::Delete(key.clone());
+        let ecrit = match crate::quota::prevoir(ctx, ordre.clone()).await {
+            Ok(()) => ctx.state.write(ordre).await,
+            Err(e) => Err(e),
+        };
+        last = match ecrit {
             Ok(Applied::Deleted { revision }) => {
                 if let Object::Personne(p) = &o {
                     ctx.acces.oublier(&p.name, &[]);
@@ -1732,9 +1783,10 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
                     }
                 }
                 ruche_journal::info!("{key} supprimé par {}", id.name);
+                let volumes = o.programme().map(|s| s.volumes.keys().collect::<Vec<_>>());
                 json_body(
                     StatusCode::OK,
-                    json!({ "key": key.to_string(), "revision": revision }),
+                    json!({ "key": key.to_string(), "revision": revision, "volumes": volumes.unwrap_or_default() }),
                 )
             }
             Ok(_) => absent(),

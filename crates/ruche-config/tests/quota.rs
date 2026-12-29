@@ -29,9 +29,10 @@ fn erreur(r: Result<NamespaceSpec, Vec<Diagnostic>>) -> (&'static str, String) {
 
 #[test]
 fn quota_is_read() {
-    let n = equipe("[quota]\nmemory = \"8Gi\"\nprojets = 10\n").unwrap();
+    let n = equipe("[quota]\nmemory = \"8Gi\"\ndisque = \"100Gi\"\nprojets = 10\n").unwrap();
     let attendu = Quota {
         memory: Some(Memory(8 << 30)),
+        disque: Some(Memory(100 << 30)),
         projets: Some(10),
     };
     assert_eq!(n.quota, Some(attendu));
@@ -67,11 +68,7 @@ fn projects_quota_belongs_to_a_team() {
 /// Les accepter sans les appliquer tromperait.
 #[test]
 fn not_yet_available_fields_say_so() {
-    for champ in [
-        "cpu = \"4\"",
-        "disque = \"100Gi\"",
-        "debit_disque = \"50Mi\"",
-    ] {
+    for champ in ["cpu = \"4\"", "debit_disque = \"50Mi\""] {
         let (_, texte) = erreur(equipe(&format!("[quota]\nmemory = \"1Gi\"\n{champ}\n")));
         assert!(texte.contains("pas encore disponible"), "{texte}");
     }
