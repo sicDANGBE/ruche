@@ -443,6 +443,11 @@ compté, et le noyau empêche le volume de le dépasser. `size` ne descend pas s
 occupe déjà (`R0843`). Un service déjà déclaré sans `size` continue,
 et `ruche quota` le nomme.
 
+Sur une machine où une équipe a un quota `disque` et des volumes, les images ne prennent jamais la
+place promise aux volumes. Quand elle manque, Ruche efface d'abord les images qui ne servent plus,
+puis refuse la nouvelle (`R0838`). La version en marche continue de servir, et une image déjà
+installée est toujours acceptée.
+
 ### Effacer les données d'un ancien service
 
 Supprimer un service garde ses données. Elles comptent toujours dans le disque de l'équipe, et le

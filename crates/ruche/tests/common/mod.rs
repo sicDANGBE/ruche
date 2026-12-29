@@ -25,6 +25,17 @@ pub fn probe_image(reg: &TestRegistry, user: &str) -> String {
 
 /// Même image, sous un autre nom, avec une autre action de `__probe`.
 pub fn probe_image_cmd(reg: &TestRegistry, user: &str, name: &str, action: &[&str]) -> String {
+    probe_image_plus(reg, user, name, action, 0)
+}
+
+/// Même image, avec par-dessus un fichier de `zeros` Mio qui se compresse bien.
+pub fn probe_image_plus(
+    reg: &TestRegistry,
+    user: &str,
+    name: &str,
+    action: &[&str],
+    zeros: usize,
+) -> String {
     let cmd = [&["/probe", "__probe"], action].concat();
     let probe = std::fs::read(bin()).unwrap();
     let l = reg.put_layer(layer(&[
@@ -41,7 +52,12 @@ pub fn probe_image_cmd(reg: &TestRegistry, user: &str, name: &str, action: &[&st
     .unwrap();
     let len = cfg.len();
     let c = (reg.put(image::CONFIG, cfg), len);
-    let manifest = reg.put_manifest(c, &[l]);
+    let mut couches = vec![l];
+    if zeros > 0 {
+        let gros = vec![0u8; zeros << 20];
+        couches.push(reg.put_layer(layer(&[E::File("gros", &gros)])));
+    }
+    let manifest = reg.put_manifest(c, &couches);
     format!("{}/test/{name}@{manifest}", reg.registry())
 }
 

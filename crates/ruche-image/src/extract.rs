@@ -19,6 +19,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::faits::{Collector, Entry};
+use crate::place::Suivi;
 use crate::{ImageError, LayerFacts};
 
 const WHITEOUT_PREFIX: &str = ".wh.";
@@ -33,14 +34,16 @@ pub(crate) fn extract_layer(
     blob: &Path,
     dest: &Path,
     layer: &str,
+    suivi: &Suivi,
 ) -> Result<LayerFacts, ImageError> {
-    Extractor { dest, layer }.run(open_tar(blob, layer)?, true)
+    let suivi = Some(suivi);
+    Extractor { dest, layer, suivi }.run(open_tar(blob, layer)?)
 }
 
 /// Relève les faits d'une couche sans rien écrire.
 pub(crate) fn scan_layer(blob: &Path, layer: &str) -> Result<LayerFacts, ImageError> {
-    let dest = Path::new("");
-    Extractor { dest, layer }.run(open_tar(blob, layer)?, false)
+    let (dest, suivi) = (Path::new(""), None);
+    Extractor { dest, layer, suivi }.run(open_tar(blob, layer)?)
 }
 
 fn open_tar(blob: &Path, layer: &str) -> Result<Box<dyn Read>, ImageError> {
@@ -66,6 +69,8 @@ pub(crate) fn is_file(kind: tar::EntryType) -> bool {
 struct Extractor<'a> {
     dest: &'a Path,
     layer: &'a str,
+    /// `None` : rien n'est écrit.
+    suivi: Option<&'a Suivi<'a>>,
 }
 
 impl Extractor<'_> {
@@ -88,8 +93,8 @@ impl Extractor<'_> {
         move |e| ImageError::io(path, e)
     }
 
-    /// Lit toutes les entrées ; `write` : les pose aussi dans `dest`.
-    fn run(&self, reader: Box<dyn Read>, write: bool) -> Result<LayerFacts, ImageError> {
+    /// Lit toutes les entrées, et les pose dans `dest` s'il y a un suivi.
+    fn run(&self, reader: Box<dyn Read>) -> Result<LayerFacts, ImageError> {
         let mut facts = Collector::default();
         let mut archive = tar::Archive::new(reader);
         let entries = archive.entries().map_err(|e| self.invalid(e.to_string()))?;
@@ -104,8 +109,10 @@ impl Extractor<'_> {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let parent = rel.parent().unwrap_or(Path::new("")).to_path_buf();
-            if !write && name.starts_with(WHITEOUT_PREFIX) {
-                continue;
+            match self.suivi {
+                Some(s) => s.entree()?,
+                None if name.starts_with(WHITEOUT_PREFIX) => continue,
+                None => {}
             }
             if name == OPAQUE_MARKER {
                 let dir = self.ensure_dir(&parent)?;
@@ -158,14 +165,14 @@ impl Extractor<'_> {
                 caps,
                 link: link.as_deref(),
             });
-            if !write {
+            let Some(suivi) = self.suivi else {
                 if is_file(kind) {
                     facts
                         .copy(&rel, &mut entry, &mut std::io::sink())
                         .map_err(|e| self.invalid(e.to_string()))?;
                 }
                 continue;
-            }
+            };
             let dir = self.ensure_dir(&parent)?;
             let target = dir.join(&name);
             match kind {
@@ -183,15 +190,15 @@ impl Extractor<'_> {
                 }
                 k if is_file(k) => {
                     self.remove_existing(&target, true)?;
-                    let mut out = OpenOptions::new()
+                    let out = OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .mode(0o600)
                         .open(&target)
                         .map_err(self.io(&target))?;
                     facts
-                        .copy(&rel, &mut entry, &mut out)
-                        .map_err(self.io(&target))?;
+                        .copy(&rel, &mut entry, &mut suivi.suivre(out))
+                        .map_err(|e| suivi.cause(ImageError::io(&target, e)))?;
                     // Retire setuid/setgid : défense en profondeur, en plus de no_new_privs.
                     fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o1777))
                         .map_err(self.io(&target))?;
