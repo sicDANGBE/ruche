@@ -66,6 +66,14 @@ impl Essais {
                 service: format!("m/{service}"),
                 date: SystemTime::now() - JOUR * *jours,
             };
+            // Le démon peut tenir le dépôt un instant, pour l'essayer ou le relire.
+            let mut essais = 0..100;
+            while let Err(CoffreError::Verrouille { .. }) =
+                Copie::commencer(&mut depot, origine.clone()).map(drop)
+            {
+                essais.next().expect("dépôt toujours tenu");
+                tokio::time::sleep(PAUSE).await;
+            }
             let mut copie = Copie::commencer(&mut depot, origine).unwrap();
             let racine = File::open(d.path()).unwrap();
             copie.dossier(racine.into(), "v", &choix).unwrap();
