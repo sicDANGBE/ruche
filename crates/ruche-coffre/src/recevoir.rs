@@ -31,7 +31,7 @@ use crate::depot::{CLES, CONFIG, INSTANTANES};
 use crate::distant::{MAX_FICHIER, MORCEAU, Reponse, Requete, entete, faux, lire_entete};
 use crate::fichier::MAX_PETIT;
 use crate::support::{ATTENTE, Avance, Dossier};
-use crate::{Empreinte, Support, index, verrou};
+use crate::{Empreinte, Support, index, relecture, verrou};
 
 /// Ce qui s'écrit entre deux passages au disque.
 const TRANCHE: usize = 4 << 20;
@@ -176,7 +176,7 @@ impl Nom {
 }
 
 /// Dossiers que la source peut lister.
-const LISTES: [&str; 7] = [
+const LISTES: [&str; 8] = [
     CLES,
     "data",
     index::DOSSIER,
@@ -184,6 +184,7 @@ const LISTES: [&str; 7] = [
     verrou::DOSSIER,
     "corbeille/.verrous",
     ABIMES,
+    relecture::NOTES,
 ];
 
 fn non(quoi: &str) -> io::Error {
@@ -203,7 +204,7 @@ pub fn occupe(dossier: &Dossier, pas: &mut Pas<'_>) -> io::Result<u64> {
     let mut total = 0;
     dossier.parcourir("", &mut |_, m| {
         pas()?;
-        total += cout(m.len());
+        total += m.map_or(0, |m| cout(m.len()));
         Ok(())
     })?;
     Ok(total)
@@ -279,7 +280,10 @@ impl Vue {
                 .filter(|_| jete.is_some())
                 .unwrap_or(nom);
             let genre = Nom::lire(nom, remplacables).filter(|g| !g.passager());
-            let (Some(genre), Ok(arrive)) = (genre, m.modified()) else {
+            let (Some(genre), Some(m)) = (genre, m) else {
+                return Ok(());
+            };
+            let Ok(arrive) = m.modified() else {
                 return Ok(());
             };
             let garde = match date {

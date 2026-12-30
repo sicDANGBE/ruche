@@ -279,6 +279,19 @@ impl Depot {
     /// saurait pas ce dont il a besoin. De même s'il est listé puis introuvable, quand
     /// `seuls` dit que personne d'autre ne peut l'avoir effacé.
     pub(crate) fn vues(&self, seuls: bool) -> Result<Vec<Vue>, CoffreError> {
+        let (vues, abimes, absents) = self.vues_lisibles()?;
+        let absents = absents.iter().filter(|_| seuls);
+        match abimes.iter().chain(absents).next() {
+            Some(id) => Err(CoffreError::Altere(format!("{INSTANTANES}/{id}"))),
+            None => Ok(vues),
+        }
+    }
+
+    /// Ceux qui se lisent, puis les noms des illisibles, et de ceux qui ne sont plus là.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn vues_lisibles(
+        &self,
+    ) -> Result<(Vec<Vue>, Vec<Empreinte>, Vec<Empreinte>), CoffreError> {
         let mut vues = Vec::new();
         let (abimes, absents) = self.chaque_instantane(|i, p| {
             vues.push(Vue {
@@ -292,11 +305,7 @@ impl Depot {
                 complet: i.complet,
             });
         })?;
-        let absents = absents.iter().filter(|_| seuls);
-        match abimes.iter().chain(absents).next() {
-            Some(id) => Err(CoffreError::Altere(format!("{INSTANTANES}/{id}"))),
-            None => Ok(vues),
-        }
+        Ok((vues, abimes, absents))
     }
 
     /// Dernière copie du même service sur la même machine, et les instantanés

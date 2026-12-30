@@ -7,12 +7,16 @@ use std::sync::atomic::Ordering;
 
 use crate::arbre::{Lecture, Noeud};
 use crate::index::{Index, Place};
+use crate::paquet::chemin;
+use crate::relecture::repond_encore;
 use crate::verrou::Verrou;
 use crate::{CoffreError, Depot, Empreinte, Sorte, Support};
 
 /// Ce qu'on lit d'un coup dans un paquet, et combien on en garde : 24 Mio.
 const BLOC: u64 = 4 << 20;
 const BLOCS: usize = 6;
+/// Le moins qu'on lise d'un coup, quand il ne faut presque rien lire.
+const SERRE: u64 = 64 << 10;
 /// Au-delà, un morceau se lit seul.
 const PETIT: usize = 1 << 20;
 /// Blocs regardés récemment et pas encore lus en entier.
@@ -113,6 +117,43 @@ impl<'d> Lecteur<'d> {
             .lire(index, id, ici, &mut |nom, p| cache.lire(support, nom, p))
     }
 
+    /// Lit d'un coup un bout de paquet.
+    pub(crate) fn tranche(&mut self, paquet: u32, debut: u64, taille: u64) -> io::Result<Vec<u8>> {
+        let nom = self.index().paquet(paquet).map(chemin);
+        let nom = nom.ok_or(io::ErrorKind::NotFound)?;
+        self.cache.lus += taille;
+        self.depot.support.lire(&nom, debut, taille as usize)
+    }
+
+    /// Contrôle un morceau que `tranche` vient de lire ; elle commence à `debut`.
+    pub(crate) fn dans_la_tranche(
+        &self,
+        id: &Empreinte,
+        ici: (Sorte, Place),
+        (tranche, debut): (&[u8], u64),
+    ) -> Result<Vec<u8>, CoffreError> {
+        self.depot.lire(self.index(), id, ici, &mut |_, p| {
+            let de = (u64::from(p.debut) - debut) as usize;
+            let bloc = tranche.get(de..de + p.taille as usize);
+            Ok(bloc.ok_or(io::ErrorKind::UnexpectedEof)?.to_vec())
+        })
+    }
+
+    /// Vrai si le dépôt répond encore.
+    pub(crate) fn repond(&self) -> bool {
+        repond_encore(&*self.depot.support)
+    }
+
+    /// Octets demandés au dépôt depuis le début, utiles ou non.
+    pub(crate) fn lus(&self) -> u64 {
+        self.cache.lus
+    }
+
+    /// Lit moins d'un coup, pour ne pas dépasser `max` octets avec quelques petits morceaux.
+    pub(crate) fn serrer(&mut self, max: u64) {
+        self.cache.pas = (max / 16).clamp(SERRE, BLOC);
+    }
+
     /// Un morceau de fichier.
     pub(crate) fn morceau(&mut self, id: &Empreinte) -> Result<&[u8], CoffreError> {
         let octets = match self.dernier.take() {
@@ -160,8 +201,11 @@ impl<'d> Lecteur<'d> {
 }
 
 /// Bouts de paquets gardés en mémoire.
-#[derive(Default)]
 struct Cache {
+    /// Taille d'un bloc.
+    pas: u64,
+    /// Octets demandés.
+    lus: u64,
     /// Taille de chaque paquet, d'après l'index.
     tailles: Vec<u64>,
     /// Paquet, numéro du bloc et contenu ; le plus récent à la fin.
@@ -169,6 +213,18 @@ struct Cache {
     /// Un bloc n'est lu en entier qu'à la seconde demande. Sinon, dix octets
     /// ici et là dans mille paquets feraient lire quatre Gio.
     vus: VecDeque<(u32, u64)>,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Cache {
+            pas: BLOC,
+            lus: 0,
+            tailles: Vec::new(),
+            blocs: VecDeque::new(),
+            vus: VecDeque::new(),
+        }
+    }
 }
 
 impl Cache {
@@ -179,6 +235,7 @@ impl Cache {
         {
             return Ok(octets);
         }
+        self.lus += u64::from(place.taille);
         support.lire(nom, place.debut.into(), taille)
     }
 
@@ -186,10 +243,11 @@ impl Cache {
         let debut = u64::from(place.debut);
         let fin = debut + u64::from(place.taille);
         let mut octets = Vec::with_capacity(place.taille as usize);
-        for n in debut / BLOC..fin.div_ceil(BLOC) {
-            let ici = n * BLOC;
+        let pas = self.pas;
+        for n in debut / pas..fin.div_ceil(pas) {
+            let ici = n * pas;
             let bloc = self.bloc(support, nom, (place.paquet, n))?;
-            let (de, a) = (debut.max(ici) - ici, fin.min(ici + BLOC) - ici);
+            let (de, a) = (debut.max(ici) - ici, fin.min(ici + pas) - ici);
             octets.extend_from_slice(bloc.get(de as usize..a as usize)?);
         }
         Some(octets)
@@ -201,9 +259,10 @@ impl Cache {
             self.blocs.remove(i)?
         } else if let Some(i) = self.vus.iter().position(|v| *v == cle) {
             self.vus.remove(i);
-            let debut = cle.1 * BLOC;
+            let debut = cle.1 * self.pas;
             let total = *self.tailles.get(cle.0 as usize)?;
-            let taille = total.checked_sub(debut)?.min(BLOC);
+            let taille = total.checked_sub(debut)?.min(self.pas);
+            self.lus += taille;
             if self.blocs.len() >= BLOCS {
                 self.blocs.pop_front();
             }

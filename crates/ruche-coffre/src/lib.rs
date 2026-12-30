@@ -7,12 +7,14 @@
 #![forbid(unsafe_code)]
 
 mod arbre;
+mod carte;
 mod chiffre;
 mod cible;
 mod corbeille;
 mod decoupe;
 mod depot;
 pub mod distant;
+mod echantillon;
 mod ecrire;
 mod fichier;
 mod index;
@@ -23,7 +25,9 @@ mod menage;
 mod paquet;
 mod polynome;
 mod recevoir;
+mod relecture;
 pub mod s3;
+mod soin;
 mod source;
 mod support;
 mod verrou;
@@ -36,6 +40,7 @@ use serde::{Deserialize, Serialize};
 pub use corbeille::Calendrier;
 pub use depot::Depot;
 pub use distant::Distant;
+pub use echantillon::Preleve;
 pub use ecrire::{Choix, Copie, Origine};
 pub use instantane::{Copies, Instantane, NonCopie};
 pub use lire::{Debut, Progres, Rendu};
@@ -43,6 +48,8 @@ pub use menage::{Abime, Bilan, Bornes, Regle, Retire, Retreci, Tri};
 pub use recevoir::{
     DE_COTE, Depositaire, Droit, Horloge, Pas, Recu, Regles, Vue, mettre_de_cote, occupe, retenir,
 };
+pub use relecture::{NUITS, Relu, Ronde, lire_relus, noter_relus, relire, repond_encore, sonder};
+pub use soin::{Chercheur, Lieu, Manque, Soin, paquets};
 pub use support::{Avance, Dossier, Support};
 pub use verrou::Jeton;
 

@@ -4,6 +4,7 @@
 //! ```text
 //! volumes/<projet_service>/<volume>               en place
 //! volumes/_neufs/<projet_service>/<e>/<volume>    en préparation, essai e
+//! volumes/_neufs/<projet_service>/essai-<e>/…     de même, et ne servira jamais
 //! volumes/_gardes/<projet_service>/<n>/<volume>   gardé 7 jours
 //! volumes/<projet_service>/.suite/<n>/<volume>    fichiers à venir ([`super::reste`])
 //! volumes/_corbeille/<n>                          à effacer
@@ -55,6 +56,9 @@ const PREFIXE: &str = "coffre/reprise/";
 /// Dossier des ateliers d'un service ([`super::reste`]). Un nom de volume ne commence pas
 /// par un point.
 pub(super) const ATELIERS: &str = ".suite";
+
+/// Début du nom d'un dossier de volumes neufs d'un essai de restauration.
+pub(crate) const A_L_ESSAI: &str = "essai-";
 
 /// Un volume à échanger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,12 +414,17 @@ impl Lieux {
         &self.service
     }
 
-    /// Un dossier pour des volumes neufs, à cet essai seulement.
-    pub fn neufs(&self) -> Neufs {
+    /// Un dossier pour des volumes neufs, à cette fois seulement. `essai` : ils ne serviront
+    /// jamais, et les images peuvent compter sur leur place.
+    pub fn neufs(&self, essai: bool) -> Neufs {
         static ESSAI: AtomicU64 = AtomicU64::new(0);
         let tous = self.racine.join("_neufs").join(&self.service);
         loop {
-            let dossier = tous.join(ESSAI.fetch_add(1, SeqCst).to_string());
+            let n = ESSAI.fetch_add(1, SeqCst);
+            let dossier = tous.join(match essai {
+                true => format!("{A_L_ESSAI}{n}"),
+                false => n.to_string(),
+            });
             if !dossier.exists() {
                 let racine = self.racine.clone();
                 return Neufs { racine, dossier };
@@ -1088,7 +1097,7 @@ mod tests {
 
         /// `a` et `b` en place, `a`, `b` et `c` neufs, et l'échange noté.
         fn prets(&self) -> (Neufs, Echange) {
-            let neufs = self.lieux.neufs();
+            let neufs = self.lieux.neufs(false);
             for v in ["a", "b"] {
                 poser(&self.place(v), "ancien");
             }
@@ -1434,7 +1443,7 @@ mod tests {
     #[test]
     fn missing_new_volume_is_refused() {
         let e = Essai::new();
-        let neufs = e.lieux.neufs();
+        let neufs = e.lieux.neufs(false);
         let v = [Garde {
             volume: "a".into(),
             existait: true,

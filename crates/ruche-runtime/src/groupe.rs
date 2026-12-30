@@ -239,6 +239,18 @@ impl Runtime {
         fs::write(&f, plafond(disque, debit)).map_err(e)
     }
 
+    /// Ce groupe passe après les autres sur les disques. Selon le noyau et l'ordonnanceur du
+    /// disque, l'un, l'autre ou aucun de ces réglages existe.
+    pub(crate) fn ceder_le_disque(&self, g: &Groupe) {
+        let dir = g.sous(&self.cgroup_root);
+        for (f, v) in [("io.prio.class", "idle"), ("io.weight", "1")] {
+            let f = dir.join(f);
+            if f.exists() {
+                let _ = fs::write(f, v);
+            }
+        }
+    }
+
     /// Retire ce groupe s'il est vide. Faux s'il sert encore.
     pub fn retirer_groupe(&self, g: &Groupe) -> bool {
         Cgroup::new(g.sous(&self.cgroup_root)).remove().is_ok()
@@ -248,6 +260,7 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::debug::DebugRuntime;
     use std::os::unix::fs::symlink;
 
     fn runtime(d: &Path) -> Runtime {
@@ -330,6 +343,30 @@ mod tests {
         fs::create_dir(d.path().join("cgroup/ruche/seule-1")).unwrap();
         assert_eq!(rt.groupes(), [g.clone(), groupe("a/b")]);
         assert!(!rt.retirer_groupe(&g), "il sert encore");
+    }
+
+    /// Freinées ou non, les copies d'un essai sont dans un groupe à elles, que le balayage ne
+    /// prend pas pour l'une d'elles.
+    #[tokio::test]
+    async fn trial_copies_have_their_own_group() {
+        let d = tempfile::tempdir().unwrap();
+        let racine = d.path().join("cgroup/ruche-reprise");
+        fs::create_dir_all(&racine).unwrap();
+        fs::write(racine.join("cgroup.controllers"), "cpu memory pids").unwrap();
+        let rt = DebugRuntime::new(d.path().join("etat"), &racine, "/bin/true").unwrap();
+        fs::create_dir_all(rt.dir("reprise-1")).unwrap();
+        let e = rt.freiner("reprise-1", d.path(), 1).unwrap_err();
+        assert!(e.contains("`io`"), "{e}");
+        let groupe = racine.join("eq.essais");
+        assert!(groupe.is_dir());
+        let ou = fs::read_to_string(rt.dir("reprise-1").join(FICHIER)).unwrap();
+        assert_eq!(ou, "eq.essais");
+        // Le noyau retire un cgroup avec ses fichiers.
+        for f in fs::read_dir(&groupe).unwrap().flatten() {
+            fs::remove_file(f.path()).unwrap();
+        }
+        assert_eq!(rt.prepare().await.unwrap(), ["reprise-1"]);
+        assert!(!groupe.exists() && !rt.dir("reprise-1").exists());
     }
 
     #[test]

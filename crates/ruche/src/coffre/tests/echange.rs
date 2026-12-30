@@ -275,9 +275,10 @@ impl Monde {
             arret,
             annule,
             recu,
+            essai: false,
         };
         let volumes: Vec<String> = self.cas.neufs.iter().map(|v| (*v).into()).collect();
-        let neufs = self.lieux().neufs();
+        let neufs = self.lieux().neufs(false);
         let garde = coffre.notes.lire(SERVICE).unwrap().a_remettre().cloned();
         let restes = self.restes();
         let remise = match garde {
@@ -367,6 +368,7 @@ impl Monde {
             arret,
             annule,
             recu,
+            essai: false,
         };
         let poste = Poste(tx);
         let fait = coffre.echanger(&self.s, Remise::Garde(g), &poste, &mut coupure);

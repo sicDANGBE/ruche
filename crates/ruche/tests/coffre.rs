@@ -447,6 +447,30 @@ fn cleanup_runs_under_the_same_filter() {
     assert_eq!(lu, b"trois");
 }
 
+/// La relecture de nuit aussi, sans clé : verrouillé, Ruche voit quand même un fichier qui
+/// n'est plus celui de son nom.
+#[test]
+fn night_reread_runs_under_the_same_filter() {
+    if sans_root() {
+        return;
+    }
+    let mut s = Serveur::new();
+    ok(&mut s.lancer());
+    // De la première part : relu dès la première nuit.
+    let faux = s.disque.mnt.join("machine-1-1/keys").join("0".repeat(64));
+    std::fs::write(&faux, "pas une clé").unwrap();
+    ok(Command::new("kill").arg(s.demon.id().to_string()));
+    s.demon.wait().unwrap();
+    s.demon = demon(&s.donnees.mnt.join("ruche"));
+    let mut dit = String::new();
+    attendre("relecture", || {
+        let o = s.client(&["sauvegarde"]).output().unwrap();
+        dit = String::from_utf8(o.stdout).unwrap();
+        dit.contains("W1690")
+    });
+    assert!(dit.contains("dépôt abîmé sur « coffre »"), "{dit}");
+}
+
 /// Pendant que le disque ne répond pas, tout le reste répond.
 #[test]
 fn unreachable_disk_never_blocks_the_api() {

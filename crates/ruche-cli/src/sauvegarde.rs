@@ -12,7 +12,7 @@ use crate::debug::printable;
 use crate::fail;
 use crate::master::{Screen, give_up, line, read_shares, send};
 use crate::mfa::{Echo, call, refused};
-use crate::rendu::jour;
+use crate::rendu::{jour, moment};
 use crate::restaurer::{attendus, reste};
 use crate::status::{json as brut, text};
 
@@ -58,6 +58,7 @@ pub(crate) async fn table(api: &ApiClient, en_json: bool) -> ExitCode {
         Ok(v) if en_json => brut(&v),
         Ok(v) => {
             print!("{}", tableau(&v));
+            print!("{}", projets(&v["projets"]));
             let soucis = problemes(&v["problemes"], |_| true);
             if !soucis.is_empty() {
                 println!();
@@ -107,6 +108,93 @@ fn case(c: &Value) -> String {
     format!("{quoi} ({})", printable(text(&c["disque"])))
 }
 
+/// Au-delà, un essai réussi ne dit plus que la copie d'aujourd'hui est bonne.
+const RECENT: u64 = 8 * 24 * 3600;
+
+/// « ✓ hier 03:00 », sans le signe s'il a plus de 8 jours.
+fn reussi(e: &Value, maintenant: &jiff::Zoned) -> String {
+    let a = e["a"].as_u64().unwrap_or_default();
+    let limite = a.saturating_add(RECENT);
+    let recent = maintenant.timestamp().as_second() < limite.cast_signed();
+    format!(
+        "{}{}",
+        if recent { "✓ " } else { "" },
+        moment(a, maintenant)
+    )
+}
+
+/// Le dernier essai de restauration dans sa case. Rien pour ce qui ne s'essaie pas.
+fn essai(e: &Value) -> String {
+    let maintenant = jiff::Zoned::now();
+    let quand = moment(e["a"].as_u64().unwrap_or_default(), &maintenant);
+    let bon = reussi(e, &maintenant);
+    match text(&e["resultat"]) {
+        "" => "-".into(),
+        "identique" => format!("{bon}, contenu identique"),
+        "different" if e["mauvais"] == true => format!("⚠ {quand}, contenu différent"),
+        "different" => format!("{bon}, rechargée"),
+        // Ni bonne, ni mauvaise : pas de signe qui rassure.
+        "incomparable" => format!("{quand}, rechargée, contenu non comparable"),
+        "echec" => format!("✗ {quand}, échec"),
+        "fichiers" if e["mauvais"] == true => format!("⚠ {quand}, fichiers abîmés"),
+        "fichiers" => format!("{bon}, {}", part(e)),
+        _ => "pas encore".into(),
+    }
+}
+
+/// « 7 Gio sur 212 Gio » : ce qui a été relu dans une copie de fichiers.
+fn part(e: &Value) -> String {
+    let taille = |n: &str| e[n].as_u64().unwrap_or_default();
+    match (taille("octets"), taille("sur")) {
+        (_, 0) => "aucun fichier dans la copie".into(),
+        (o, sur) => format!("{} sur {}", human(o), human(sur)),
+    }
+}
+
+/// « 40 s », « 35 min », « 2 h 10 min ».
+fn duree(s: u64) -> String {
+    match s {
+        0..120 => format!("{s} s"),
+        120..7200 => format!("{} min", s.div_ceil(60)),
+        _ => match (s / 3600, s % 3600 / 60) {
+            (h, 0) => format!("{h} h"),
+            (h, m) => format!("{h} h {m} min"),
+        },
+    }
+}
+
+/// Combien de temps prendrait la restauration, d'après ce qui a été mesuré ; avec
+/// `demarrer_apres`, avant que le service reparte, puis pour le reste.
+fn reprise(r: &Value) -> String {
+    if r.is_null() {
+        return "-".into();
+    }
+    match (r["secondes"].as_u64(), r["suite"].as_u64()) {
+        (None, _) => "inconnue".into(),
+        (Some(s), None) => duree(s),
+        (Some(s), Some(reste)) => format!(
+            "{} {}, le reste {}",
+            printable(text(&r["premiers"])),
+            duree(s),
+            duree(reste)
+        ),
+    }
+}
+
+/// Ce que la case ne dit pas. Un mauvais essai est déjà parmi les problèmes, sous le tableau.
+fn notes_d_essai(e: &Value) -> Vec<String> {
+    let mut notes = vec![];
+    if let Some(r) = e["raison"].as_str().filter(|_| e["mauvais"] == false) {
+        notes.push(format!("↳ essai : {}", printable(r)));
+    }
+    match (e["reporte"].as_str(), e["prochain"].as_u64()) {
+        (Some(r), _) => notes.push(format!("↳ essai reporté : {}", printable(r))),
+        (None, Some(t)) => notes.push(format!("↳ premier essai : {}", jour(t))),
+        _ => {}
+    }
+    notes
+}
+
 fn tableau(v: &Value) -> String {
     let lignes = v["services"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if lignes.is_empty() {
@@ -117,6 +205,8 @@ fn tableau(v: &Value) -> String {
         "SERVICE".into(),
         "COPIE LOCALE".into(),
         "COPIE AILLEURS".into(),
+        "ESSAI".into(),
+        "REPRISE ESTIMÉE".into(),
     ]];
     let mut notes = vec![vec![]];
     for l in lignes {
@@ -139,6 +229,14 @@ fn tableau(v: &Value) -> String {
                 nom,
                 mot(&ici).unwrap_or_else(|| vide(&ici)),
                 mot(&ailleurs).unwrap_or_else(|| vide(&ailleurs)),
+                match i {
+                    0 => essai(&l["essai"]),
+                    _ => String::new(),
+                },
+                match i {
+                    0 => reprise(&l["reprise"]),
+                    _ => String::new(),
+                },
             ]);
             notes.push(vec![]);
         }
@@ -166,6 +264,7 @@ fn tableau(v: &Value) -> String {
             }
         }
         fin.extend(horaire(copies).filter(|_| l["sur"].is_null()));
+        fin.extend(notes_d_essai(&l["essai"]));
         let r = &l["reste"];
         if r.is_object() {
             fin.push(format!(
@@ -206,10 +305,13 @@ fn tableau(v: &Value) -> String {
         let l = cases.iter().map(|c| c[i].chars().count());
         l.max().unwrap_or(0)
     };
-    let (a, b) = (large(0), large(1));
+    let (a, b, d, e) = (large(0), large(1), large(2), large(3));
     let mut t = String::new();
     for (c, notes) in cases.iter().zip(&notes) {
-        let ligne = format!("{:<a$}  {:<b$}  {}", c[0], c[1], c[2]);
+        let ligne = format!(
+            "{:<a$}  {:<b$}  {:<d$}  {:<e$}  {}",
+            c[0], c[1], c[2], c[3], c[4]
+        );
         t.push_str(ligne.trim_end());
         t.push('\n');
         for n in notes {
@@ -469,6 +571,186 @@ pub(crate) async fn accepter(api: &ApiClient, nom: &Name) -> ExitCode {
     }
 }
 
+/// `ruche sauvegarde essayer <service>`
+pub(crate) async fn essayer(
+    api: &ApiClient,
+    service: &str,
+    projet: &str,
+    depuis: Option<&Name>,
+) -> ExitCode {
+    eprintln!("Essai de la copie à part : le service n'est pas touché…");
+    let chemin = format!("/v1/sauvegarde/essayer/{projet}/{service}");
+    match call(api, "POST", &chemin, json!({ "depuis": depuis })).await {
+        Ok(v) => {
+            let (texte, bon) = essaye(&v);
+            print!("{texte}");
+            match bon {
+                true => ExitCode::SUCCESS,
+                false => ExitCode::FAILURE,
+            }
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// Ce qu'un essai demandé a donné, et si la copie est bonne.
+fn essaye(v: &Value) -> (String, bool) {
+    let mot = |n: &str| printable(text(&v[n]));
+    let service = mot("service");
+    let raison = mot("raison");
+    if v["resultat"] == "reporte" {
+        return (format!("↳ {service} : pas essayée : {raison}\n"), false);
+    }
+    if v["resultat"] == "fichiers" {
+        let disques = v["disques"].as_array().into_iter().flatten();
+        let dits = disques.map(|d| {
+            let ou = printable(text(&d["disque"]));
+            let quoi = match d["prise"].as_u64() {
+                Some(t @ 1..) => format!("copie du {} (« {ou} »)", jour(t)),
+                _ => format!("copie de « {ou} »"),
+            };
+            let n = d["fichiers"].as_u64().unwrap_or_default();
+            match (d["mauvais"] == true, n) {
+                (false, _) => format!(
+                    "✓ {service} : {quoi} relue, {n} fichier(s) comparés, {}\n",
+                    part(d)
+                ),
+                (true, 0) => format!("✗ {service} : la {quoi} ne se lit pas\n"),
+                (true, _) => format!(
+                    "⚠ {service} : {quoi} abîmée, {} fichier(s) sur {n} comparés\n  ↳ la prochaine nuit la répare, si un autre disque a ce qui manque\n",
+                    d["differents"]
+                ),
+            }
+        });
+        return (dits.collect(), v["mauvais"] == false);
+    }
+    let quoi = match v["prise"].as_u64() {
+        Some(t @ 1..) => format!("copie du {} (« {} »)", jour(t), mot("disque")),
+        _ => format!("copie de « {} »", mot("disque")),
+    };
+    let duree = duree(v["secondes"].as_f64().unwrap_or(0.0).ceil() as u64);
+    let octets = v["octets"].as_u64().unwrap_or_default();
+    let mesure = format!("{} en {duree}", human(octets));
+    let bon = v["mauvais"] == false;
+    let texte = match (text(&v["resultat"]), bon) {
+        ("identique", _) => format!("✓ {service} : {quoi} rechargée, contenu identique ; {mesure}"),
+        ("incomparable", _) => format!(
+            "↳ {service} : {quoi} rechargée, contenu non comparable ; {mesure}\n  ↳ {raison}"
+        ),
+        ("different", true) => format!("✓ {service} : {quoi} rechargée ; {mesure}\n  ↳ {raison}"),
+        ("different", false) => {
+            format!("⚠ {service} : {quoi} rechargée, contenu différent ; {mesure}\n  ↳ {raison}")
+        }
+        _ => format!("✗ {service} : la {quoi} ne se recharge pas\n  ↳ {raison}"),
+    };
+    (texte + "\n", bon)
+}
+
+/// `ruche sauvegarde essayer -n <projet>`
+pub(crate) async fn essayer_projet(api: &ApiClient, projet: &str) -> ExitCode {
+    eprintln!(
+        "Essai du projet « {projet} » à part, avec ses vrais secrets et sans aucun accès à l'extérieur : ses services ne sont pas touchés…"
+    );
+    let chemin = format!("/v1/sauvegarde/essayer-projet/{projet}");
+    match call(api, "POST", &chemin, Value::Null).await {
+        Ok(v) => {
+            print!("{}", projet_essaye(&v));
+            match v["mauvais"] == false {
+                true => ExitCode::SUCCESS,
+                false => ExitCode::FAILURE,
+            }
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// « 3 service(s) sur 4 prêts ».
+fn combien(services: &[Value]) -> String {
+    let prets = services.iter().filter(|s| s["pret"] == true).count();
+    match services.len() {
+        n if n == prets => format!("{n} service(s) prêts"),
+        n => format!("{prets} service(s) sur {n} prêts"),
+    }
+}
+
+/// Ce que l'essai d'un projet a donné, service par service.
+fn projet_essaye(v: &Value) -> String {
+    let projet = printable(text(&v["projet"]));
+    if v["resultat"] == "reporte" {
+        let raison = printable(text(&v["raison"]));
+        return format!("↳ {projet} : pas essayé : {raison}\n");
+    }
+    let liste = |n: &str| v[n].as_array().map(Vec::as_slice).unwrap_or(&[]).to_owned();
+    let services = liste("services");
+    let secondes = |s: &Value| duree(s["secondes"].as_f64().unwrap_or(0.0).ceil() as u64);
+    let mut t = String::new();
+    for s in &services {
+        let nom = printable(text(&s["service"]));
+        let copie = match s["prise"].as_u64() {
+            Some(d) => format!(
+                "copie du {} (« {} »), ",
+                jour(d),
+                printable(text(&s["disque"]))
+            ),
+            None => String::new(),
+        };
+        let manque = s["manque"].as_str();
+        t += &match (s["pret"] == true, manque) {
+            (true, None) => format!("✓ {nom} : {copie}prêt en {}\n", secondes(s)),
+            (true, Some(_)) => format!("⚠ {nom} : {copie}prêt en {}\n", secondes(s)),
+            (false, _) => format!("✗ {nom} : {copie}{}\n", printable(text(&s["raison"]))),
+        };
+        let notes = s["notes"].as_array().into_iter().flatten();
+        for n in manque.into_iter().chain(notes.map(text)) {
+            t += &format!("  ↳ {}\n", printable(n));
+        }
+    }
+    for a in liste("absents") {
+        let (nom, raison) = (text(&a["service"]), text(&a["raison"]));
+        t += &format!("- {} : {}\n", printable(nom), printable(raison));
+    }
+    let signe = match (v["mauvais"] == true, v["resultat"] == "pret") {
+        (false, _) => "✓",
+        (true, true) => "⚠",
+        (true, false) => "✗",
+    };
+    t + &format!(
+        "{signe} {projet} : {}, en {} ; tout est effacé\n",
+        combien(&services),
+        secondes(v)
+    )
+}
+
+/// Le dernier essai de chaque projet, sous le tableau.
+fn projets(v: &Value) -> String {
+    let maintenant = jiff::Zoned::now();
+    let lignes = v.as_array().into_iter().flatten().map(|p| {
+        let services = p["services"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let quand = match p["mauvais"] == true {
+            false => reussi(p, &maintenant),
+            true => {
+                let quand = moment(p["a"].as_u64().unwrap_or_default(), &maintenant);
+                let signe = if p["resultat"] == "pret" {
+                    "⚠"
+                } else {
+                    "✗"
+                };
+                format!("{signe} {quand}")
+            }
+        };
+        let projet = printable(text(&p["projet"]));
+        format!(
+            "Projet {projet} relancé à part : {quand}, {}\n",
+            combien(services)
+        )
+    });
+    let lignes: String = lignes.collect();
+    match lignes.is_empty() {
+        true => lignes,
+        false => format!("\n{lignes}"),
+    }
+}
+
 /// Ce qu'il y a à accepter pour ce service, dans le tableau des copies.
 fn a_accepter(v: &Value, nom: &str) -> Vec<String> {
     let lignes = v["services"].as_array().into_iter().flatten();
@@ -657,7 +939,7 @@ mod tests {
             l[1].contains(&jour(1_800_000_000)) && l[1].contains("(coffre)"),
             "{t}"
         );
-        assert!(l[1].ends_with("⚠ échec, aucune bonne (nas)"), "{t}");
+        assert!(l[1].contains("⚠ échec, aucune bonne (nas)  -"), "{t}");
         assert_eq!(l[2].trim(), "pas encore (usb)");
         assert_eq!(l[3], "  ↳ nas : R1720 : absent");
         assert!(l[4].contains("ruche restaurer base -n m --annuler"), "{t}");
@@ -676,6 +958,171 @@ mod tests {
             "  ↳ sur « b » : `ruche sauvegarde` y montre ses copies"
         );
         assert!(tableau(&json!({ "services": [] })).contains("Rien à copier"));
+    }
+
+    #[test]
+    fn table_tells_the_last_trial() {
+        let maintenant = jiff::Timestamp::now().as_second();
+        let ligne = |essai: Value| {
+            let v = json!({ "services": [{ "service": "m/base", "essai": essai, "copies": [
+                { "disque": "coffre", "local": true, "etat": "jamais" },
+            ] }] });
+            let t = tableau(&v);
+            // Rien de mesuré ici : la dernière case est vide.
+            let l = t.lines().skip(1).map(|l| l.trim_end_matches(['-', ' ']));
+            l.collect::<Vec<_>>().join("\n")
+        };
+        let vu = |resultat: &str, mauvais: bool| json!({ "resultat": resultat, "a": maintenant, "mauvais": mauvais, "raison": "3 lignes" });
+        let t = ligne(json!({ "resultat": "identique", "a": maintenant, "mauvais": false }));
+        assert!(
+            t.contains("  ✓ ") && t.ends_with(", contenu identique"),
+            "{t}"
+        );
+        let t = ligne(vu("different", true));
+        assert!(t.contains("⚠") && t.ends_with("contenu différent"), "{t}");
+        let t = ligne(vu("different", false));
+        assert!(
+            t.contains("✓") && t.ends_with("rechargée\n  ↳ essai : 3 lignes"),
+            "{t}"
+        );
+        let t = ligne(vu("incomparable", false));
+        assert!(
+            !t.contains('✓')
+                && t.ends_with(", rechargée, contenu non comparable\n  ↳ essai : 3 lignes"),
+            "{t}"
+        );
+        assert!(ligne(vu("echec", true)).ends_with("échec"));
+        let fichiers = |mauvais: bool, a: i64| {
+            json!({ "resultat": "fichiers", "a": a, "octets": 7u64 << 30,
+            "sur": 212u64 << 30, "mauvais": mauvais })
+        };
+        let t = ligne(fichiers(false, maintenant));
+        assert!(
+            t.contains("  ✓ ") && t.ends_with(", 7 Gio sur 212 Gio"),
+            "{t}"
+        );
+        assert!(ligne(fichiers(true, maintenant)).contains("⚠"));
+        // Réussi, mais il y a plus de 8 jours : il ne rassure plus.
+        let jours = |n: i64| ligne(fichiers(false, maintenant - n * 86_400 + 60));
+        assert!(jours(8).contains('✓') && !jours(9).contains('✓'));
+        let t = ligne(json!({ "resultat": "jamais", "prochain": 1_800_000_000 }));
+        assert!(
+            t.contains("pas encore (coffre)  -") && t.contains("  pas encore\n"),
+            "{t}"
+        );
+        assert!(t.ends_with(&jour(1_800_000_000)), "{t}");
+        let mut v = vu("identique", false);
+        v["raison"] = Value::Null;
+        v["reporte"] = json!("plus de mémoire");
+        let t = ligne(v);
+        assert!(
+            t.contains("contenu identique\n  ↳ essai reporté : plus de mémoire"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn table_estimates_recovery() {
+        let ligne = |reprise: Value| {
+            let v =
+                json!({ "services": [{ "service": "m/base", "copies": [], "reprise": reprise }] });
+            let t = tableau(&v);
+            assert!(t.lines().next().unwrap().ends_with("  REPRISE ESTIMÉE"));
+            t.lines().nth(1).unwrap().to_owned()
+        };
+        let r = |secondes: Value, suite: Value| json!({ "disque": "coffre", "secondes": secondes, "suite": suite, "premiers": "config" });
+        for (dit, voulu) in [
+            (Value::Null, "  -"),
+            (r(Value::Null, Value::Null), "  inconnue"),
+            (r(json!(40), Value::Null), "  40 s"),
+            (r(json!(7800), Value::Null), "  2 h 10 min"),
+            (r(json!(5), json!(2100)), "  config 5 s, le reste 35 min"),
+        ] {
+            let l = ligne(dit);
+            assert!(l.ends_with(voulu), "{l}");
+        }
+    }
+
+    #[test]
+    fn only_a_good_trial_succeeds() {
+        let v = |resultat: &str, mauvais: bool| {
+            json!({ "service": "m/base", "disque": "usb", "prise": 1_800_000_000, "octets": 2048,
+                "secondes": 7.2, "resultat": resultat, "mauvais": mauvais, "raison": "pourquoi" })
+        };
+        let (t, bon) = essaye(&v("identique", false));
+        let voulu = format!(
+            "✓ m/base : copie du {} (« usb ») rechargée, contenu identique ; 2 Kio en 8 s\n",
+            jour(1_800_000_000)
+        );
+        assert_eq!((t, bon), (voulu, true));
+        for (r, mauvais, signe, voulu) in [
+            ("different", false, "✓", true),
+            ("incomparable", false, "↳", true),
+            ("different", true, "⚠", false),
+            ("echec", true, "✗", false),
+            ("reporte", false, "↳", false),
+        ] {
+            let (t, bon) = essaye(&v(r, mauvais));
+            assert!(t.starts_with(signe) && t.contains("pourquoi"), "{t}");
+            assert_eq!(bon, voulu, "{t}");
+        }
+        let f = |mauvais: bool, n: u64| {
+            json!({ "disque": "usb", "prise": 1_800_000_000, "fichiers": n, "octets": 2048,
+                "sur": 4096, "differents": 1, "mauvais": mauvais })
+        };
+        let v = |disques: Vec<Value>| {
+            let mauvais = disques.iter().any(|d| d["mauvais"] == true);
+            json!({ "service": "m/site", "resultat": "fichiers", "mauvais": mauvais, "disques": disques })
+        };
+        let (t, bon) = essaye(&v(vec![f(false, 3)]));
+        assert!(
+            bon && t.ends_with("3 fichier(s) comparés, 2 Kio sur 4 Kio\n"),
+            "{t}"
+        );
+        let (t, bon) = essaye(&v(vec![f(false, 3), f(true, 3), f(true, 0)]));
+        let signes: String = t.lines().filter_map(|l| l.chars().next()).collect();
+        assert!(!bon && signes == "✓⚠ ✗", "{t}");
+    }
+
+    #[test]
+    fn project_trial_tells_each_service() {
+        let maintenant = jiff::Timestamp::now().as_second();
+        let v = |web: Value, mauvais: bool, resultat: &str, a: i64| {
+            json!({ "projet": "m/site", "resultat": resultat, "mauvais": mauvais, "a": a,
+                "secondes": 61.2, "absents": [{ "service": "cron", "raison": "arrêté par zoe" }],
+                "services": [
+                    { "service": "base", "pret": true, "secondes": 3.1, "disque": "usb",
+                        "prise": 1_800_000_000, "notes": ["une note"] },
+                    web,
+                ] })
+        };
+        let bon = json!({ "service": "web", "pret": true, "secondes": 5.0 });
+        let t = projet_essaye(&v(bon.clone(), false, "pret", maintenant));
+        let voulu = format!(
+            "✓ base : copie du {} (« usb »), prêt en 4 s\n  ↳ une note\n✓ web : prêt en 5 s\n- cron : arrêté par zoe\n✓ m/site : 2 service(s) prêts, en 62 s ; tout est effacé\n",
+            jour(1_800_000_000)
+        );
+        assert_eq!(t, voulu);
+        let mut troue = bon.clone();
+        troue["manque"] = json!("aucune sauvegarde");
+        let t = projet_essaye(&v(troue, true, "pret", maintenant));
+        assert!(t.contains("⚠ web : prêt en 5 s\n  ↳ aucune sauvegarde\n"));
+        assert!(t.contains("⚠ m/site : 2 service(s) prêts"), "{t}");
+        let rate = json!({ "service": "web", "pret": false, "raison": "code 1" });
+        let echec = v(rate, true, "echec", maintenant);
+        let t = projet_essaye(&echec);
+        assert!(t.contains("✗ web : code 1\n") && t.contains("✗ m/site : 1 service(s) sur 2"));
+        let r = json!({ "projet": "m", "resultat": "reporte", "raison": "plus de place" });
+        assert_eq!(projet_essaye(&r), "↳ m : pas essayé : plus de place\n");
+
+        // Sous le tableau : ✓ seulement s'il a réussi il y a moins de 8 jours.
+        let dit = |v: Value| projets(&json!([v]));
+        let t = dit(v(bon.clone(), false, "pret", maintenant));
+        assert!(t.starts_with("\nProjet m/site relancé à part : ✓ "), "{t}");
+        assert!(t.ends_with(", 2 service(s) prêts\n"), "{t}");
+        assert!(!dit(v(bon, false, "pret", maintenant - 9 * 86_400)).contains('✓'));
+        assert!(dit(echec).contains("✗"));
+        assert_eq!(projets(&Value::Null) + &projets(&json!([])), "");
     }
 
     #[test]

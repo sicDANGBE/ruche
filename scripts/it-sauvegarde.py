@@ -33,6 +33,7 @@ IMAGES = {
 }
 ICI = "/ruche/sauvegarde"
 COFFRE = "/mnt/coffre"
+USB = "/mnt/usb"
 REGISTRE = 5000
 # Un verrou laissé par la lecture d'une copie ferme le dépôt à restic pendant 30 minutes : la
 # recette le refuse. True, seulement pour passer outre et voir la suite.
@@ -178,6 +179,27 @@ def patienter(quoi, f, delai=60):
         time.sleep(0.2)
 
 
+def morceaux(depot):
+    return {os.path.join(d, f) for d, _, fs in os.walk(f"{depot}/data") for f in fs}
+
+
+def gater(parmi):
+    """Change des octets partout dans le plus gros de ces morceaux, comme un disque qui lâche."""
+    gros = max(parmi, key=os.path.getsize)
+    droits = os.stat(gros).st_mode
+    os.chmod(gros, 0o600)
+    with open(gros, "r+b") as f:
+        # La fin dit où est chaque fichier : la laisser.
+        for ou in range(5_000, os.path.getsize(gros) - 100_000, 10_000):
+            f.seek(ou)
+            o = f.read(1)[0]
+            f.seek(ou)
+            f.write(bytes([o ^ 0xFF]))
+    os.chmod(gros, droits)
+    print(f"-- des octets changés dans {gros}")
+    return gros
+
+
 def monter(racine, nom, options=()):
     """Un disque à part, dans un fichier."""
     image, ou = f"{racine}/{nom}.img", f"{racine}/{nom}"
@@ -263,6 +285,19 @@ vers = ["coffre", "chez-pc"]
     pc.taper("disque accepter chez-pc")
     dit = dsm01.taper("sauvegarde lancer")
     assert "✓ maison/photos → chez-pc" in dit and "✗" not in dit, dit
+    print("=== un disque s'abîme : l'essai le voit, et l'autre copie est bonne")
+    essai = "sauvegarde essayer photos -n maison"
+    dit = dsm01.taper(essai)
+    assert dit.count("✓ maison/photos") == 2, dit
+    ligne = next(x for x in dsm01.taper("sauvegarde").splitlines() if x.startswith("maison/photos"))
+    assert "✓" in ligne and "inconnue" not in ligne, ligne
+    gater(morceaux(f"{usb}/machine-1-1"))
+    dit = dsm01.taper(essai, code=1)
+    assert "⚠ maison/photos" in dit and "(« coffre »)" in dit and "✓ maison/photos" in dit, dit
+    assert "W1690" in dsm01.taper("sauvegarde") and "W1690" in dsm01.taper("status")
+    dit = dsm01.taper(f"{essai} --depuis chez-pc")
+    assert "« chez-pc »" in dit and "coffre" not in dit, dit
+
     time.sleep(1.1)
     date = time.strftime("%Y-%m-%d %H:%M:%S")
     time.sleep(1.1)
@@ -519,6 +554,82 @@ def etat():
     }
 
 
+def taper(commande, code=0):
+    """Une commande du guide, comme au clavier."""
+    print(f"$ {commande}", flush=True)
+    dit = sh(commande, code)
+    print(dit, end="", flush=True)
+    return dit
+
+
+def tableau(service):
+    """La ligne d'un service dans `ruche sauvegarde`."""
+    dit = taper("ruche sauvegarde")
+    assert "ESSAI" in dit and "REPRISE ESTIMÉE" in dit, dit
+    return next(x for x in dit.splitlines() if x.startswith(f"perso/site/{service}"))
+
+
+def essais(fichiers):
+    """Les copies s'essaient, une par une puis tout le projet ; un morceau abîmé est repris de l'autre disque."""
+    quand = os.stat(volume("fichiers"))
+    quand = (quand.st_atime_ns, quand.st_mtime_ns)
+    print("=== un second disque pour les fichiers")
+    sh(f"mkdir {USB} && truncate -s 1G {USB}.img && mkfs.ext4 -q {USB}.img && mount -o loop {USB}.img {USB}")
+    appliquer(f'kind = "disque"\nname = "usb"\nnamespace = "plateforme"\ntype = "vm"\nmachine = "{os.uname().nodename}"\ndossier = "{USB}"\nusage = "sauvegarde"\n')
+    appliquer(fichiers + '[sauvegarde]\nvers = ["coffre", "usb"]\n')
+    attendre("services prêts", prets)
+    dit = taper("sudo ruche sauvegarde lancer fichiers -n perso/site")
+    assert "→ usb" in dit and "✗" not in dit, dit
+
+    print("=== chaque copie, essayée à la main")
+    assert "contenu identique" in taper("sudo ruche sauvegarde essayer base -n perso/site")
+    dit = taper("sudo ruche sauvegarde essayer fichiers -n perso/site")
+    assert "« coffre »" in dit and "« usb »" in dit and "⚠" not in dit, dit
+    dit = taper("sudo ruche sauvegarde essayer fichiers -n perso/site --depuis usb")
+    assert "« usb »" in dit and "« coffre »" not in dit, dit
+
+    print("=== le projet entier, relancé à part")
+    avant = etat()
+    dit = taper("sudo ruche sauvegarde essayer -n perso/site")
+    assert f"{len(SERVICES)} service(s) prêts" in dit and "✗" not in dit and "tout est effacé" in dit, dit
+    pareil("le vrai projet, après l'essai", avant, etat())
+    for d in ("reprises", "netns-reprises", "volumes/_neufs"):
+        assert sh(f"ls -A /var/lib/ruche/{d}", None).strip() in ("", "perso_site_base\nperso_site_cache\nperso_site_fichiers"), d
+    for s in SERVICES:
+        ligne = tableau(s)
+        # `cache` n'a été essayé qu'avec le projet.
+        assert "inconnue" not in ligne and ("✓" in ligne or s == "cache"), ligne
+    assert "Projet perso/site relancé à part : ✓" in taper("ruche sauvegarde")
+
+    print("=== un morceau abîmé : vu, puis repris de l'autre disque")
+    depot, photos = f"{COFFRE}/machine-1-1", f"{volume('fichiers')}/photos"
+    vus = morceaux(depot)
+    os.mkdir(photos)
+    for i in range(400):
+        with open(f"{photos}/{i}", "wb") as f:
+            f.write(os.urandom(20_000))
+    sh(f"chown -R {base_uid()} {photos}")
+    taper("sudo ruche sauvegarde lancer fichiers -n perso/site")
+    abime = gater(morceaux(depot) - vus)
+    dit = taper("sudo ruche sauvegarde essayer fichiers -n perso/site", 1)
+    assert "⚠ perso/site/fichiers" in dit and "✓ perso/site/fichiers" in dit, dit
+    assert "W1690" in taper("ruche status")
+    # La nuit de ce jour n'a pas eu lieu : au redémarrage, Ruche la rattrape.
+    taper("sudo systemctl restart ruche")
+    attendre("retour de Ruche", lambda: "état à la révision" in sh("ruche status", None))
+    attendre("réparation", lambda: "W1690" not in sh("ruche status"), 600)
+    dit = taper("sudo ruche sauvegarde essayer fichiers -n perso/site")
+    assert dit.count("✓") == 2 and "⚠" not in dit, dit
+
+    # Le serveur neuf n'aura que le premier disque, et les fichiers d'avant.
+    shutil.rmtree(photos)
+    os.utime(volume("fichiers"), ns=quand)
+    appliquer(fichiers)
+    taper("sudo ruche delete disque usb -n plateforme")
+    attendre("services prêts", prets)
+    return abime
+
+
 def ancien():
     parts = installer()
     appliquer(f'kind = "disque"\nname = "coffre"\nnamespace = "plateforme"\ntype = "vm"\nmachine = "{os.uname().nodename}"\ndossier = "{COFFRE}"\nusage = "sauvegarde"\ndefaut = true\n')
@@ -582,7 +693,7 @@ vers = ["coffre"]
 arret = true
 ''')
     # Sans `[sauvegarde]` : il va sur le disque par défaut.
-    appliquer(f'''{tete}name = "fichiers"
+    fichiers = f'''{tete}name = "fichiers"
 command = ["sh", "-c", "cd /run/secrets; for s in *; do echo secret $s $(sha256sum < $s); done; exec sleep 1000000"]
 [image]
 ref = "{redis_ref}"
@@ -594,7 +705,8 @@ pg-password = "/run/secrets/pg-password"
 [volumes.data]
 path = "/data"
 size = "1Gi"
-''')
+'''
+    appliquer(fichiers)
     attendre("services prêts", prets, 1200)
 
     sql(SEMIS)
@@ -609,9 +721,13 @@ size = "1Gi"
     print(dit + f"-- en {time.time() - debut:.0f} s")
     assert "⚠" not in dit and "✗" not in dit
     attendre("services prêts après la copie", prets)
+    abime = essais(fichiers)
+    pareil("rien n'a changé pour les services", e, etat())
+    dit = sh("ruche sauvegarde lancer")
+    assert "⚠" not in dit and "✗" not in dit, dit
     # Écrit après la copie : ne reviendra pas.
     with open(f"{ICI}/ancien.json", "w", encoding="utf-8") as f:
-        json.dump({"parts": parts, "image": image, "etat": e}, f)
+        json.dump({"parts": parts, "image": image, "etat": e, "abime": abime}, f)
     sql("\\c autre\nINSERT INTO seule VALUES (43);\n")
 
 
@@ -646,7 +762,8 @@ def neuf():
     print("=== les copies de l'ancien, relues par restic")
     cle = subprocess.run(["ruche", "sauvegarde", "cle"], input="\n".join(parts[:2]) + "\n", stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
     verrous(cle)
-    print(restic(["check", "--read-data"], cle).decode())
+    # Le morceau abîmé, remplacé, reste dans `data` jusqu'au prochain ménage : relu plus bas.
+    print(restic(["check"], cle).decode())
     restic(["restore", "latest", "--tag", "service=perso/site/fichiers", "--target", "/root/relu"], cle)
     d = sh("find /root/relu -name gros.bin").strip()
     pareil("fichiers rendus par restic", avant["etat"]["fichiers"], releve(os.path.dirname(d), 0))
@@ -657,6 +774,8 @@ def neuf():
     print(dit)
     assert "⚠" not in dit and "✗" not in dit
     encore = restic(["dump", "--tag", "service=perso/site/base", "latest", "/export"], cle)
+    attendre("ménage : le morceau abîmé quitte les copies", lambda: not os.path.exists(avant["abime"]), 600)
+    attendre("fin du ménage", lambda: "ménage de « coffre »" in sh("journalctl -u ruche"), 600)
     verrous(cle)
     pareil(f"export de la base, à l'octet ({len(export)} octets)", hashlib.sha256(export).hexdigest(), hashlib.sha256(encore).hexdigest())
     print(restic(["check", "--read-data"], cle).decode())

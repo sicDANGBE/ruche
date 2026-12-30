@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::Echec;
+use super::estimation::Mesuree;
 use super::hote::Atelier;
 use super::processus::{EnDeux, Nouvelle, Ordre, TOUT, Usage};
 use super::reprise::{ATELIERS, Echange, Lieux, Perte, Reprise, cle, nom};
@@ -479,10 +480,12 @@ impl Coffre {
     ) -> Result<Progres, Echec> {
         let mut depart: Option<(Instant, u64)> = None;
         let mut notee = Instant::now();
+        let mut dernier = 0;
         loop {
             match e.lire().await {
                 Ok(Nouvelle::Passes(fichiers, octets)) => {
                     let (debut, premiers) = *depart.get_or_insert((Instant::now(), octets));
+                    dernier = octets;
                     let temps = debut.elapsed();
                     self.voir(service, reste, |v| {
                         (v.fichiers, v.octets, v.erreur) = (fichiers, octets, None);
@@ -496,7 +499,16 @@ impl Coffre {
                         self.noter_vue(service);
                     }
                 }
-                Ok(Nouvelle::Suivie(fait)) if fait.fini => return Ok(fait),
+                Ok(Nouvelle::Suivie(fait)) if fait.fini => {
+                    // Coupée, seul son dernier passage est chronométré.
+                    if let Some((debut, premiers)) = depart.filter(|_| dernier > 0) {
+                        let octets = dernier.saturating_sub(premiers);
+                        let m = Mesuree::new(octets, debut.elapsed(), true);
+                        let disque = reste.depuis.disque.name.as_str();
+                        self.essais.mesurer(service, |v| v.noter_suite(disque, m));
+                    }
+                    return Ok(fait);
+                }
                 r => return Err(refus(r)),
             }
         }

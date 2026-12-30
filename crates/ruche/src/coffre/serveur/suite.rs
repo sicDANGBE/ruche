@@ -166,10 +166,13 @@ impl Coffre {
     ) -> Result<Value, Echec> {
         let _en_cours = self.entrer().await?;
         let (_place, annule) = self.reprises.inscrire(MACHINE)?;
+        // Un essai lui laisse la mémoire, la place et les disques.
+        let _appel = self.essais.ecarter().await;
         let mut coupure = Coupure {
             arret: self.arret.subscribe(),
             annule,
             recu,
+            essai: false,
         };
         let demande: Demande = match demande.is_null() {
             true => Demande::default(),

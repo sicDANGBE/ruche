@@ -1,6 +1,7 @@
 //! Copies de bout en bout, relues par le vrai `restic`.
 
 mod echange;
+mod essai;
 mod etat;
 mod horaire;
 mod loin;
@@ -8,6 +9,8 @@ mod machines;
 mod menage;
 mod nas;
 mod pertes;
+mod projet;
+mod relecture;
 mod restaurer;
 mod reste;
 mod s3;
@@ -107,6 +110,23 @@ pub fn attendre_le_disque(depot: &Path) {
     }
 }
 
+/// Un fichier `debranche` à côté du dépôt : le disque rend encore autant de bouts de paquets
+/// qu'il le dit, puis plus rien, comme un disque débranché.
+pub fn debrancher(depot: &Path, nom: &str) -> std::io::Result<()> {
+    let fil = depot.with_file_name("debranche");
+    let Ok(reste) = std::fs::read_to_string(&fil) else {
+        return Ok(());
+    };
+    let reste: u32 = reste.trim().parse().unwrap_or(0);
+    if reste == 0 {
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    if nom.starts_with("data") {
+        std::fs::write(&fil, (reste - 1).to_string())?;
+    }
+    Ok(())
+}
+
 /// Un fichier `gel` à côté d'un volume : le disque des données ne répond plus.
 pub fn attendre_la_source(volume: &Path) {
     while volume.with_file_name("gel").exists() {
@@ -147,6 +167,16 @@ struct Faux {
     exports: AtomicUsize,
     /// Place libre annoncée ; 0 : beaucoup.
     libre: AtomicU64,
+    /// Taille du disque ; 0 : inconnue.
+    taille: AtomicU64,
+    /// Mémoire disponible, sur 1000 ; 0 : inconnue.
+    memoire: AtomicU64,
+    /// Instances lancées à part.
+    a_part: AtomicUsize,
+    /// Aucune image ne s'obtient.
+    sans_image: AtomicBool,
+    /// Projets lancés à part.
+    ensembles: Mutex<projet::Ensembles>,
     /// Fichier sans lequel `v` ne permet pas d'être prêt.
     exige: Mutex<Option<&'static str>>,
     /// Volumes neufs créés, et le numéro de celui qui échoue.
@@ -316,6 +346,16 @@ impl Hote for Arc<Faux> {
         })
     }
 
+    fn disque(&self) -> Option<(u64, u64)> {
+        let taille = self.taille.load(SeqCst);
+        (taille > 0).then(|| (self.libre().unwrap(), taille))
+    }
+
+    fn memoire(&self) -> Option<(u64, u64)> {
+        let libre = self.memoire.load(SeqCst);
+        (libre > 0).then_some((libre << 30, 1000 << 30))
+    }
+
     fn occupe<'a>(&'a self, _: &'a ServiceSpec, _: Vec<String>) -> BoxFuture<'a, u64> {
         Box::pin(async { 0 })
     }
@@ -328,9 +368,25 @@ impl Hote for Arc<Faux> {
         &'a self,
         _: &'a ServiceSpec,
         volumes: Volumes,
+        _: bool,
     ) -> BoxFuture<'a, Result<Box<dyn super::banc::Banc>, Echec>> {
+        self.a_part.fetch_add(1, SeqCst);
         let v = volumes.dossiers[0].1.clone();
+        if self.sans_image.load(SeqCst) {
+            return Box::pin(async { Err(super::banc::sans_image("R0838")) });
+        }
         Box::pin(async move { Ok(Box::new(restaurer::FauxBanc(v)) as _) })
+    }
+
+    fn ensemble<'a>(
+        &'a self,
+        projet: &'a NamespacePath,
+        services: Vec<(ServiceSpec, Volumes)>,
+    ) -> BoxFuture<'a, Result<Vec<super::banc::Releve>, Echec>> {
+        if self.sans_image.load(SeqCst) {
+            return Box::pin(async { Err(super::banc::sans_image("R0838")) });
+        }
+        Box::pin(projet::ensemble(self, projet, services))
     }
 }
 

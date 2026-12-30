@@ -105,6 +105,9 @@ pub(crate) struct Index {
     abimes: HashSet<Empreinte>,
     /// Morceaux qui ne se lisent pas dans ce paquet, pourtant entier.
     mauvais: HashSet<(Empreinte, Sorte, u32)>,
+    /// Paquets qui n'ont pas l'empreinte de leur nom, alors que leurs morceaux se lisent :
+    /// à récrire ailleurs au prochain ménage.
+    casses: HashSet<u32>,
     /// Paquets absents ou coupés : leurs morceaux sont à renvoyer, mais se
     /// lisent peut-être encore.
     douteux: HashSet<u32>,
@@ -313,11 +316,38 @@ impl Index {
         trouves
     }
 
-    /// Morceaux notés illisibles, par paquet nommé.
+    /// Morceaux notés illisibles, par paquet nommé. Un paquet cassé y est à la place du
+    /// morceau : aucun ne porte ce nom, et un Ruche plus ancien n'en fait rien.
     pub(crate) fn mauvais(&self) -> BTreeSet<Mauvais> {
         let tous = self.mauvais.iter();
-        tous.filter_map(|(id, sorte, n)| Some((*id, *sorte, *self.paquet(*n)?)))
+        let tous = tous.filter_map(|(id, sorte, n)| Some((*id, *sorte, *self.paquet(*n)?)));
+        let casses = self.casses.iter().filter_map(|n| self.paquet(*n));
+        tous.chain(casses.map(|p| (*p, Sorte::Donnees, *p)))
             .collect()
+    }
+
+    /// Note qu'un paquet n'a pas l'empreinte de son nom.
+    pub(crate) fn noter_casse(&mut self, paquet: u32) {
+        self.casses.insert(paquet);
+    }
+
+    pub(crate) fn est_casse(&self, paquet: u32) -> bool {
+        self.casses.contains(&paquet)
+    }
+
+    pub(crate) fn casses(&self) -> impl Iterator<Item = u32> {
+        self.casses.iter().copied()
+    }
+
+    /// Reprend les paquets cassés de `connus` qui sont encore dans l'index.
+    pub(crate) fn reprendre_casses(&mut self, connus: &BTreeSet<Mauvais>) {
+        let noms = connus.iter().filter(|(id, _, paquet)| id == paquet);
+        let noms: HashSet<&Empreinte> = noms.map(|(id, ..)| id).collect();
+        if !noms.is_empty() {
+            let tous = (0..).zip(&self.paquets);
+            let la = tous.filter(|(_, p)| p.as_ref().is_some_and(|p| noms.contains(p)));
+            self.casses.extend(la.map(|(n, _)| n));
+        }
     }
 
     /// Note un arbre illisible : le déposer encore l'écrira de nouveau.

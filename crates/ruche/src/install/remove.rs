@@ -11,7 +11,11 @@ use crate::entree::COMPTE;
 use super::disk::{self, Place};
 use super::{DATA, ENTREE, ask, need_root, run, unit};
 
-const CGROUPS: [&str; 2] = ["/sys/fs/cgroup/ruche", "/sys/fs/cgroup/ruche-debug"];
+const CGROUPS: [&str; 3] = [
+    "/sys/fs/cgroup/ruche",
+    "/sys/fs/cgroup/ruche-debug",
+    "/sys/fs/cgroup/ruche-reprise",
+];
 
 /// Une étape déjà faite n'est pas une erreur.
 fn gone(r: std::io::Result<()>, what: &Path) -> Result<(), String> {

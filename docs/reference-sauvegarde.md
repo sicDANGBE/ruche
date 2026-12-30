@@ -295,6 +295,13 @@ point 4.
   une quinzaine par heure et par machine. Pour cela, Ruche garde ce que chaque copie relit, chiffré, dans
   `/var/lib/ruche/cache-copies` : 1 Gio environ par stockage. Il l'efface s'il reste moins de 2 Gio, et
   dans l'heure quand le disque n'est plus déclaré. Effacer ce dossier est sans danger.
+- **Coût de la vérification** : tout relire serait facturé. Chaque nuit, Ruche contrôle donc par la liste
+  que chaque fichier est là, avec sa taille, et n'en relit que 64 Mio tirés au sort : 2 Go par mois et par
+  machine au plus, et 64 Mio de plus par service et par semaine, listes de dossiers comprises. S'y ajoute la
+  liste de tout le dépôt, relue chaque nuit : 3 Mo environ pour 60 000 petits fichiers. Une vingtaine de
+  requêtes par nuit pour un petit dépôt, plus une par copie gardée, et jusqu'à 2 000 par essai de la semaine.
+  Après un échec, Ruche attend la nuit suivante, et un tirage n'est payé qu'une fois par jour. Un fichier abîmé à taille égale peut donc rester longtemps
+  inconnu : gardez une copie ailleurs. Voir [La vérification des copies](#la-vérification-des-copies).
 - **Ce cache ne cache pas une panne** : la taille de chaque fichier est comparée à chaque copie, et trois fichiers,
   les plus anciennement relus, sont redemandés au stockage. Vérifier, restaurer et ranger ne s'en servent
   jamais.
@@ -437,17 +444,26 @@ Sur le disque, chaque machine a son dossier, `machine-<numéro>-<numéro de clé
 
 ```console
 $ sudo ruche sauvegarde
-SERVICE            COPIE LOCALE                   COPIE AILLEURS
-ruche/machine      2026-12-28 à 03:00 (coffre)    -
-maison/site/base   2026-12-28 à 03:01 (coffre)    -
-maison/site/web    -                              -
+SERVICE           COPIE LOCALE                 COPIE AILLEURS  ESSAI                            REPRISE ESTIMÉE
+ruche/machine     2026-12-28 à 03:00 (coffre)  -               -                                -
+maison/site/base  2026-12-28 à 03:01 (coffre)  -               ✓ hier 11:42, contenu identique  40 s
+maison/site/docs  2026-12-28 à 03:02 (coffre)  -               ✓ hier 16:05, 1 Gio sur 42 Gio   config 5 s, le reste 35 min
+maison/site/web   -                            -               -                                -
   ⚠ aucune sauvegarde : ses données ne sont copiées nulle part
+
+Projet maison/site relancé à part : ✓ hier 18:20, 3 service(s) prêts
 ```
 
 - « Locale » : sur un disque de cette machine. « Ailleurs » : sur celui d'une autre machine, ou dans
   un stockage S3 ou un serveur NFS. Les disques ne sont pas lus : c'est ce que Ruche sait de ses dernières copies.
 - `⚠ incomplète`, `⚠ échec` : la dernière copie n'est pas sûre ; la ligne dit de quand date la
   dernière bonne, et la suite dit pourquoi. « Nouvel essai » : Ruche recommencera seul à cette heure.
+- « Essai » : la dernière fois que la copie d'une base a été [rechargée à part](#lessai-de-chaque-semaine), ou
+  qu'une part des fichiers a été relue et comparée. `✓` seulement si c'est bon, et depuis moins de 8 jours ;
+  pas non plus si le contenu n'est [pas comparable](#lessai-de-chaque-semaine).
+- « Reprise estimée » : le temps que prendrait `ruche restaurer`, d'après ce qui a été mesuré ici
+  ([comment](#la-reprise-estimée)). « Inconnue » tant que rien n'a été mesuré.
+- « Projet … relancé à part » : le dernier [essai d'un projet entier](#essayer-un-projet-entier).
 - **`⚠ aucune sauvegarde`** : ce service a des données, et rien ne les copie. `ruche apply`
   (`W0245`) et `ruche status` le disent aussi. Déclarez un disque avec `defaut = true`, ou
   `[sauvegarde]` dans le service ; si ces données ne comptent pas, `ephemere = true` sur le volume.
@@ -560,6 +576,62 @@ Il ne retire rien s'il n'est pas sûr de lui. `ruche sauvegarde` et `ruche statu
   autre jour, même des mois plus tard. Un disque branché moins d'une fois par mois est donc nettoyé une
   fois sur deux.
 - **la plupart des copies sont datées du futur** (`R1741`) : remettez la machine à l'heure.
+
+## La vérification des copies
+
+Un disque peut abîmer ce qu'il garde sans rien dire. Ruche le cherche seul, chaque jour à partir de 2 h UTC,
+ou plus tard si la machine était éteinte. Rien à régler, et rien ne tourne sans disque de sauvegarde.
+
+| Où est le disque | Chaque nuit |
+|---|---|
+| sur cette machine, ou un NFS | un trentième de chaque dépôt est relu en entier : tout l'est en 30 jours, même s'il grandit |
+| sur une autre machine | c'est elle qui relit, sans la clé, et qui laisse à la vôtre le nom des fichiers abîmés |
+| dans un S3 | présence et taille de tout, et 64 Mio relus au hasard ([coût](#dans-un-stockage-s3)) |
+
+- **Chaque semaine**, au moment de [son essai](#lessai-de-chaque-semaine), pour chaque service et chaque disque, des fichiers tirés au sort sont récupérés de la
+  dernière copie et comparés à ce qu'elle annonce : 3 % de la copie au plus, 2 000 fichiers au plus, et jamais
+  plus de 1 Gio lu (256 Mio depuis une autre machine, 64 Mio depuis un S3). Vos fichiers d'aujourd'hui ne servent pas : ils ont
+  le droit d'avoir changé. Un export de base n'est pas concerné.
+- **Un gros fichier peut n'être jamais tiré au sort** : sous 270 Mio de copie environ, un seul de ses blocs peut
+  dépasser les 3 %. Un petit fichier est alors pris à sa place. La relecture de nuit couvre ce gros fichier, sauf dans
+  un S3, où seul le tirage de 64 Mio peut le voir abîmé.
+- **Un bloc qui a disparu** ne se voit pas en relisant ceux qui restent : une fois par semaine, Ruche compare aussi
+  la liste de ses blocs à ce qui est sur le disque.
+- **Une erreur de lecture** est relue avant d'être dite. Un fichier que le disque refuse n'arrête pas les
+  autres ; si plus rien ne se lit, Ruche ne dit pas les copies abîmées, il réessaie la nuit suivante.
+- **Vos services d'abord** : 32 Mio par seconde au plus, et jamais plus de la moitié du temps du disque. Une
+  copie, un ménage, une restauration ou un essai l'arrêtent en une seconde environ ; elle reprend où elle en était, même après un
+  redémarrage. À ce débit, 80 To tiennent en 30 jours.
+- Une machine qui se sert de ses copies chez vous n'en suspend que la relecture, une heure par jour au plus.
+- **Les anciens dépôts**, d'avant `cle --renouveler`, sont relus aussi, mais jamais réparés.
+- Verrouillé, Ruche relit quand même. Comparer des fichiers et réparer attendent `ruche unlock`.
+
+### Un disque qui abîme ses copies
+
+Ruche répare seul, la nuit suivante, si le service est copié sur deux disques. Il reprend de l'autre ce qui
+manque, et ne l'accepte que si c'est exactement le même contenu. Il écrit le bon bloc, le relit, et
+seulement ensuite le ménage passe l'ancien à la [corbeille](#la-corbeille). Rien n'est effacé avant, et une
+coupure ne fait rien perdre. Jusqu'à ce ménage, après la prochaine copie, `restic check --read-data` se plaint
+encore de l'ancien bloc : vos copies sont pourtant réparées.
+
+Une nuit répare 4 Gio au plus sur un disque de la machine, 256 Mio ailleurs. S'il en reste, `W1690` le dit et
+la nuit suivante continue, chaque bloc à son tour.
+
+Ce qui ne se répare pas est dit (`W1690`), avec les services et les copies touchés :
+
+1. `sudo ruche sauvegarde lancer <service> -n <namespace>` : la copie renvoie ce que le service a encore, au lieu de
+   le croire présent. L'alerte part la nuit suivante.
+2. Si elle reste, le service n'a plus ces données : voir [Quand le ménage refuse](#quand-le-ménage-refuse).
+3. Regardez le disque : `sudo smartctl -a /dev/sdX`. Un disque qui a abîmé un fichier en abîmera d'autres.
+
+- Un **dossier** abîmé, c'est-à-dire la liste de ses fichiers, ne se reprend de l'autre disque que si sa
+  liste y est identique. Avec un fichier de plus de 512 Kio dedans, elle ne l'est pas : c'est la prochaine copie
+  qui la récrit. L'autre disque, lui, restaure toujours tout.
+- **Le fichier d'une copie** (`snapshots/…`) ne se reprend pas d'un autre disque : `W1690` dit combien de copies
+  ne s'ouvrent plus. Les autres copies restent bonnes.
+- **Un index ou une clé** : `restic repair index` refait un index. Une clé perdue ne se refait pas.
+- La machine qui prête son disque dit seulement combien de fichiers sont abîmés, et de quelle machine.
+- `W1691` : un dépôt n'est plus relu depuis 30 jours. Laissez le disque branché quelques heures de suite.
 
 ## Restaurer
 
@@ -697,6 +769,116 @@ L'instance à part n'a pas les conteneurs ajoutés du service : la base doit dé
 Sans `[load]`, une copie par `export` ne se restaure pas (`R1729`). Si le nouvel export n'est pas
 identique à la copie, Ruche le dit avant l'accord : la base peut dater ou trier autrement ses
 exports, contrôlez-la après la restauration.
+
+### L'essai de chaque semaine
+
+Une copie jamais rechargée ne vaut peut-être rien. Une fois par semaine, Ruche prend la dernière copie
+de chaque base qui a un `export` et un `[load]`, et fait la première moitié de `ruche restaurer` :
+instance à part, sans réseau, volumes neufs, nouvel export, comparaison. Puis il efface tout. Ni le
+service ni ses volumes ne sont touchés, rien n'est lu ni écrit dans la base en service.
+
+Un service copié par ses fichiers suit le même calendrier : une part en est relue sur chacun de ses
+disques et comparée à ce que la copie annonce ([combien](#la-vérification-des-copies)). Une différence est
+réparée la nuit suivante, puis essayée de nouveau ; sinon, `W1690`.
+
+- **Quand** : toujours au même moment de la semaine, tiré du nom du service. Machine éteinte : au
+  retour, une seule fois. Un service neuf attend son premier moment.
+- **Un service à la fois**, chaque machine pour les siennes. Une copie, une restauration, un arrêt ou une
+  mise à jour de Ruche passe devant : l'essai s'arrête et reprend plus tard.
+- **Reporté** s'il ne resterait pas 10 % de la mémoire libre, ou, la base écrite une seconde fois, 10 % du
+  disque des volumes (20 Gio au plus). Si l'une ou l'autre vient à manquer en route, il s'arrête et rend tout.
+  Des fichiers sont comparés sans rien écrire : un disque des volumes presque plein ne les gêne pas.
+  De même si le disque de sauvegarde n'est pas là, refuse l'accès ou cesse de répondre en route, si l'image du
+  service ne s'obtient pas, ou si l'essai n'a pas fini en 24 h (retenté le lendemain). Rien n'est alors dit de la
+  copie. Sinon, il est retenté après 1 h, puis de moins en moins souvent, au moins une fois par jour. Deux
+  semaines sans essai : `W1689`.
+- **Vos services d'abord** : processeur au poids le plus bas, et 64 Mio lus et autant d'écrits par seconde au
+  plus sur le disque des volumes. Ce frein demande le contrôleur `io` des cgroups et un disque simple, comme
+  `debit_disque` ; sinon, le journal dit « disque de l'essai non freiné » et l'essai a lieu quand même. Une vraie
+  restauration n'est pas freinée. Un essai ne compte dans le quota d'aucune équipe.
+- **Une base sur plusieurs disques** : chacun son tour. Celui dont la copie était mauvaise passe d'abord, une semaine
+  sur deux, et toujours si vous lancez l'essai à la main. Une mauvaise copie reste dite tant qu'une autre du
+  même disque n'est pas passée ; « non comparable » n'y suffit pas après un « contenu différent ».
+- **Le résultat reste sur cette machine**, avec la durée, pour les 10 derniers. Aucune donnée : des
+  tailles et des nombres de lignes.
+
+À la main, par un administrateur : `sudo ruche sauvegarde essayer base -n maison/site`, avec
+`--depuis usb` pour choisir le disque.
+
+```console
+✓ maison/site/base : copie du 2026-12-28 à 03:01 (« coffre ») rechargée, contenu identique ; 12 Mio en 21 s
+```
+
+**Contenu différent** (`W1688`) : la suite donne les lignes et les tailles. Moins de lignes une fois
+rechargée : `[load]` en perd. Plus de lignes : l'export de la copie était coupé, recopiez. Pour voir
+lesquelles, comparez l'export de la copie, tiré par restic
+([comment](guide-sauvegarde.md#6-tout-est-perdu-sauf-le-disque)), à celui de la base. Ne comptent pas :
+la date et la version que `pg_dump` et `mysqldump` écrivent dans leur en-tête et leur dernière ligne, et les mêmes
+lignes dans un autre ordre. Juste après une mise à jour majeure de la base, l'export peut s'écrire autrement : recopiez,
+puis essayez de nouveau.
+
+**Contenu non comparable** : la copie se recharge, mais votre `export` change à chaque fois, même sans rien toucher (il
+écrit une date, par exemple). Ruche ne peut pas dire si tout y est, et n'affiche pas de `✓`. S'il manque nettement
+plus que ce qui change d'un export à l'autre, c'est `W1688`. Pour être fixé, retirez de l'export ce qui change.
+
+Un `export` qui oublie toujours les mêmes données donne deux fois la même chose : l'essai le dit identique.
+Relisez votre commande, il ne peut pas la juger.
+
+### Essayer un projet entier
+
+```sh
+sudo ruche sauvegarde essayer -n maison/site
+```
+
+Sans nom de service, c'est tout le projet : un mot avant `-n` est toujours un service, même s'il porte le
+nom du projet. Ruche rend la dernière copie de chaque service dans des volumes neufs, puis lance tous les
+services ensemble, à part. Ils se joignent par leurs noms, comme en vrai, et chacun doit devenir prêt
+d'après sa propre sonde. Celui qui s'arrête parce que la base n'est pas encore là est relancé. À la fin, tout
+est effacé.
+
+```console
+✓ base : copie du 2026-12-28 à 03:01 (« coffre »), prêt en 21 s
+✓ web : prêt en 34 s
+✓ maison/site : 2 service(s) prêts, en 62 s ; tout est effacé
+```
+
+- **Rien ne sort.** Le projet à l'essai a son propre réseau, que rien ne relie à celui de la machine : ni
+  courriel, ni paiement, ni appel, même vers un domaine d'un `envol`. Aucun port n'est ouvert.
+- **Les secrets sont les vrais**, sinon les services ne démarreraient pas. Ils ne sont donnés qu'à ces
+  instances. Ce qu'elles écrivent n'est ni montré ni gardé : en cas d'échec, vous avez le code et ce que
+  dit la sonde.
+- **Vos services et leurs volumes ne sont pas touchés**, et continuent de tourner.
+- **La place et la mémoire sont comptées avant** : ses données une seconde fois, et toutes les limites
+  `memory` du projet, en laissant 10 % de la mémoire et du disque libres (20 Gio de disque au plus). Sinon il
+  est refusé, sans rien commencer.
+- Une copie, une restauration, une mise à jour ou un arrêt de Ruche l'arrête. Si Ruche est tué, le
+  démarrage suivant efface ce qui reste.
+- `⚠` : tout est prêt, mais une restauration perdrait quelque chose ; la ligne dit quoi.
+
+Ruche ne le lance jamais seul. Ce qu'il ne montre pas :
+
+- Un service à qui il faut Internet, ou un service d'un autre projet, pour démarrer échoue ici, et ce n'est
+  pas la faute de la copie.
+- Les tâches, les conteneurs ajoutés et les services arrêtés ne sont pas lancés ; un service à plusieurs
+  copies n'en a qu'une. La réponse les nomme.
+- Un volume sans copie démarre vide : c'est dit.
+- Entre eux, les services à l'essai se joignent sur tous leurs ports, déclarés ou non.
+- Un projet dont une partie tourne sur une autre machine ne s'essaie pas (`R1724`).
+
+### La reprise estimée
+
+Ruche ne devine rien : il retient la durée de la dernière vraie mesure, par disque.
+
+- **Une base** : toute la recharge à part, celle d'un essai ou d'une restauration.
+- **Des fichiers** : la dernière restauration ; à défaut, la vitesse de lecture du dernier essai.
+- **Avec `demarrer_apres`**, deux temps : avant que le service reparte, puis pour le reste.
+- **« Inconnue »** : jamais mesuré, ou la mesure est trop petite pour la taille d'aujourd'hui, ou le service
+  est passé des fichiers à un `export` depuis, ou l'inverse.
+
+Le premier disque de `vers` compte. Le temps de donner votre accord et celui que met le service à
+démarrer n'y sont pas. Juste après une copie, un essai peut lire plus vite que le disque : l'estimation est
+alors trop courte. Une grosse base peut au contraire revenir plus vite que dit : son essai est freiné, sa
+restauration non.
 
 ## Remonter un serveur entier
 
@@ -1068,4 +1250,9 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1743` | la clé d'accès du stockage S3 manque ou ne se lit pas | `ruche secret set <nom> -n plateforme`, sur une ligne : `identifiant:clé` |
 | `R1744` | un autre Ruche copie déjà à cet endroit d'un S3 ou d'un NFS | donner à ce disque un autre `prefixe`, ou un autre export ; rien n'y a été écrit |
 | `R1745` | personne n'a confirmé ce disque, ou son nouveau dossier ou sa nouvelle part, sur la machine qui l'a | y lancer [`sudo ruche disque accepter <nom>`](#sur-le-disque-dune-autre-machine) |
+| `R1687` | la copie de cette base ne se recharge pas | corriger `export` ou `[load]`, recopier, puis `ruche sauvegarde essayer` ([détails](#lessai-de-chaque-semaine)) |
+| `W1688` | rechargée, la base ne donne pas le même export | comparer `export` et `[load]` ([détails](#lessai-de-chaque-semaine)) |
+| `W1689` | aucun essai depuis deux semaines | régler ce que dit le détail, ou `ruche sauvegarde essayer` |
+| `W1690` | un disque a abîmé des copies, et rien n'a pu tout réparer | regarder ce disque avec `smartctl -a`, recopier ce qui manque ([détails](#un-disque-qui-abîme-ses-copies)) |
+| `W1691` | un disque n'est plus relu depuis trente jours | le laisser branché quelques heures ; la relecture reprend seule ([détails](#un-disque-qui-abîme-ses-copies)) |
 | `R1750` | pas de copie : une restauration n'a pas fini de rendre les fichiers de ce service | attendre, `ruche status` dit combien ; ou `ruche restaurer <service> --renoncer` ([détails](#repartir-avant-la-fin)) |

@@ -128,7 +128,7 @@ pub(super) fn servir(
     });
     let droit = match tenu.but {
         But::Copier | But::Menage => Droit::Copier,
-        But::Lire => Droit::Lire,
+        But::Lire | But::Essayer => Droit::Lire,
         But::Avant(t) => Droit::Avant(UNIX_EPOCH + Duration::from_secs(t)),
     };
     let dire = voix.clone();
@@ -179,6 +179,8 @@ pub(super) struct Visites {
     /// De quoi renvoyer celle qui écrit, par disque et machine.
     ecrivent: Mutex<BTreeMap<(Name, u64), watch::Sender<bool>>>,
     lisent: Mutex<BTreeMap<u64, Arc<Semaphore>>>,
+    /// Combien chaque machine en a sur chaque disque.
+    chez: Arc<Mutex<BTreeMap<(Name, u64), usize>>>,
     /// Compte des jours : un seul écrit à la fois.
     jours: Mutex<()>,
 }
@@ -187,7 +189,32 @@ fn tenir<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Une machine est chez elle, tant qu'on la garde.
+struct Chez(Arc<Mutex<BTreeMap<(Name, u64), usize>>>, (Name, u64));
+
+impl Drop for Chez {
+    fn drop(&mut self) {
+        let mut c = tenir(&self.0);
+        if let Some(n) = c.get_mut(&self.1) {
+            *n -= 1;
+        }
+        c.retain(|_, n| *n > 0);
+    }
+}
+
 impl Visites {
+    fn entrer(&self, disque: &Name, de: u64) -> Chez {
+        let ou = (disque.clone(), de);
+        *tenir(&self.chez).entry(ou.clone()).or_default() += 1;
+        Chez(self.chez.clone(), ou)
+    }
+
+    /// Vrai si cette machine se sert de ses copies sur ce disque.
+    pub(super) fn chez(&self, disque: &str, de: u64) -> bool {
+        let c = tenir(&self.chez);
+        c.keys().any(|(d, m)| d.as_str() == disque && *m == de)
+    }
+
     /// Processus lancés pour des visites.
     #[cfg(test)]
     pub(super) fn lances(&self) -> u64 {
@@ -268,7 +295,7 @@ impl Coffre {
     }
 
     /// Ce disque, si quelqu'un a confirmé ici sa place telle que l'état la dit.
-    fn confirme(&self, nom: &Name) -> Result<(DisqueSpec, Confirmee), Echec> {
+    pub(super) fn confirme(&self, nom: &Name) -> Result<(DisqueSpec, Confirmee), Echec> {
         let d = self.a_moi(nom)?;
         let Lieu::Vm { dossier, machine } = &d.lieu else {
             return Err(super::processus::mauvais_disque(nom.as_str()));
@@ -374,8 +401,9 @@ impl Coffre {
         admise: &mut bool,
     ) -> Result<Recu, Echec> {
         let _en_cours = self.entrer().await?;
-        // Un ménage coupé reprendra.
-        let _occupe = (q.but != But::Menage).then(|| self.occuper());
+        // Un ménage ou un essai coupé reprendra.
+        let _occupe = (!matches!(q.but, But::Menage | But::Essayer)).then(|| self.recevoir());
+        let _chez = self.visites.entrer(&q.disque, de.id);
         let place = self.confirme(&q.disque)?;
         let d = &place.0;
         let ecrit = matches!(q.but, But::Copier | But::Menage);

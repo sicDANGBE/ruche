@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -9,6 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use ring::rand::{SecureRandom, SystemRandom};
+use rustix::fs::{Advice, fadvise};
+
+use crate::distant::MAX_FICHIER;
+use crate::fichier::refuse;
 
 /// Ouvrir un lien est une erreur, ouvrir un tube n'attend pas. Ces nombres
 /// viennent du noyau et changent avec le processeur.
@@ -29,6 +34,8 @@ const OUBLIE: Duration = Duration::from_secs(24 * 3600);
 /// Ce qui passe d'un coup entre deux signes que le disque avance : assez peu pour
 /// qu'un disque lent en donne, assez pour ne pas ralentir les autres.
 const TRANCHE: usize = 4 << 20;
+/// Tranche d'un fichier déroulé.
+const DEROULE: usize = 1 << 20;
 
 /// Rangement d'un dépôt : un dossier, et plus tard une autre machine ou S3.
 /// Les noms sont relatifs au dépôt, comme `data/ab/abcd…`.
@@ -45,8 +52,14 @@ pub trait Support: Send + Sync {
     /// Lit tout le fichier s'il fait `max` octets au plus, sinon rend
     /// `FileTooLarge` sans le lire.
     fn lire_tout(&self, nom: &str, max: usize) -> io::Result<Vec<u8>>;
+    /// Donne à `vu` tout un fichier, tranche par tranche, relu si possible sur le disque
+    /// et non dans la mémoire de la machine. `Break` arrête, sans erreur.
+    fn derouler(&self, nom: &str, vu: &mut dyn FnMut(&[u8]) -> ControlFlow<()>) -> io::Result<()> {
+        let _ = vu(&self.lire_tout(nom, MAX_FICHIER as usize)?);
+        Ok(())
+    }
     /// Fichiers sous `dossier`, sous-dossiers compris : nom relatif à
-    /// `dossier`, et taille. Un dossier absent est vide.
+    /// `dossier`, et taille, zéro si elle ne se lit plus. Un dossier absent est vide.
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>>;
     /// Quand ce fichier a été écrit, à l'horloge du support.
     fn date(&self, nom: &str) -> io::Result<SystemTime>;
@@ -294,8 +307,8 @@ fn lier(neuf: &Path, cible: &Path, octets: &[u8], avance: &Avance) -> io::Result
     }
 }
 
-/// Reçoit le nom et l'état d'un fichier.
-pub(crate) type Vu<'a> = dyn FnMut(&str, &fs::Metadata) -> io::Result<()> + 'a;
+/// Reçoit le nom et l'état d'un fichier ; rien si le disque ne sait plus le dire.
+pub(crate) type Vu<'a> = dyn FnMut(&str, Option<&fs::Metadata>) -> io::Result<()> + 'a;
 
 fn parcourir(dossier: &Path, avant: &str, vu: &mut Vu<'_>, avance: &Avance) -> io::Result<()> {
     let entrees = match fs::read_dir(dossier) {
@@ -311,13 +324,18 @@ fn parcourir(dossier: &Path, avant: &str, vu: &mut Vu<'_>, avance: &Avance) -> i
         let meta = match entree.metadata() {
             // Effacé pendant le parcours, un verrou par exemple.
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            // Un fichier que le disque refuse ne cache pas les autres.
+            Err(e) if refuse(&e) => {
+                vu(&format!("{avant}{nom}"), None)?;
+                continue;
+            }
             autre => autre?,
         };
         avance.pas();
         if meta.is_dir() {
             parcourir(&entree.path(), &format!("{avant}{nom}/"), vu, avance)?;
         } else if meta.is_file() {
-            vu(&format!("{avant}{nom}"), &meta)?;
+            vu(&format!("{avant}{nom}"), Some(&meta))?;
         }
     }
     Ok(())
@@ -380,12 +398,32 @@ impl Support for Dossier {
         Ok(octets)
     }
 
+    fn derouler(&self, nom: &str, vu: &mut dyn FnMut(&[u8]) -> ControlFlow<()>) -> io::Result<()> {
+        let (mut f, _) = self.ouvrir_fichier(nom)?;
+        // Encore en mémoire, il cacherait ce que le disque a fait ; et l'y laisser en
+        // chasserait ce qui sert aux services. Un refus ne change rien d'autre.
+        let oublier = |f: &File| {
+            let _ = fadvise(f, 0, None, Advice::DontNeed);
+        };
+        oublier(&f);
+        let mut tranche = vec![0; DEROULE];
+        loop {
+            let n = f.read(&mut tranche)?;
+            self.avance.pas();
+            if n == 0 || vu(&tranche[..n]).is_break() {
+                break;
+            }
+        }
+        oublier(&f);
+        Ok(())
+    }
+
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>> {
         let chemin = self.chemin(dossier)?;
         let mut liste = Vec::new();
         if vrai_dossier(&chemin)? {
-            let vu = &mut |nom: &str, m: &fs::Metadata| {
-                liste.push((nom.to_owned(), m.len()));
+            let vu = &mut |nom: &str, m: Option<&fs::Metadata>| {
+                liste.push((nom.to_owned(), m.map_or(0, fs::Metadata::len)));
                 Ok(())
             };
             parcourir(&chemin, "", vu, &self.avance)?;
