@@ -24,12 +24,14 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ## [Non publié]
 
-## [0.6.0] - 2026-12-29
+## [0.6.0] - 2026-12-30
 
 En bref :
 
 - **Les sauvegardes se font seules**, à l'heure dite, sur un disque, une autre machine du cluster, un
   stockage S3 ou un NAS. Une copie ratée se réessaie, et votre téléphone le dit.
+- **Ruche essaie vos copies pour vous** : chaque semaine, vos bases sont rechargées à part et
+  comparées, et ce qu'un disque a abîmé est réparé depuis un autre.
 - **Plusieurs équipes se partagent une machine** : un quota fixe la part de chacune.
 - **Le dépôt Git fait foi** : ce qui est changé à la main revient au dernier commit.
 - **Moins de coupures** : la nouvelle image arrive avant l'arrêt d'un service à volume.
@@ -49,6 +51,23 @@ Lisez **À faire en mettant à jour**, plus bas, avant d'installer.
   absent, Ruche recommence après 15 min, 30 min, 1 h, puis toutes les 2 h, et dès que le disque est
   remonté. Un service à `arret = true` n'est jamais arrêté pour un disque absent.
   [Référence](docs/reference-sauvegarde.md#à-heure-fixe).
+- **Ruche essaie seul vos copies** : une fois par semaine, la dernière copie de chaque base qui a
+  un `export` et un `[load]` est rechargée dans une instance à part, sans réseau, exportée à nouveau et
+  comparée ; d'un service copié par ses fichiers, une part est relue. Le service n'est pas touché, et
+  passe avant pour le processeur, la mémoire et le disque. Colonne ESSAI de `ruche sauvegarde` ; `R1687`,
+  `W1688` et `W1689` disent une copie qui ne se recharge pas, qui diffère, ou pas essayée depuis deux
+  semaines. Un disque débranché en route ou une image introuvable reporte l'essai, sans accuser la copie. Un
+  export qui change à chaque fois est dit « non comparable ».
+  `sudo ruche sauvegarde essayer <service> -n <projet>` en lance un tout de suite, avec `--depuis <disque>`
+  pour choisir la copie.
+  [Référence](docs/reference-sauvegarde.md#lessai-de-chaque-semaine).
+- **Essayer un projet entier** : `sudo ruche sauvegarde essayer -n <projet>` relance à part tous ses services
+  avec leurs dernières copies. Ils se joignent par leurs noms et chacun doit devenir prêt ; rien ne sort,
+  ni courriel ni paiement. Seulement à la demande : il faut la place et la mémoire d'un projet de plus.
+  [Référence](docs/reference-sauvegarde.md#essayer-un-projet-entier).
+- **Reprise estimée** : la colonne REPRISE ESTIMÉE de `ruche sauvegarde` dit combien de temps
+  prendrait la restauration de chaque service, d'après les durées mesurées ; « inconnue » sinon.
+  [Référence](docs/reference-sauvegarde.md#la-reprise-estimée).
 - **Les problèmes de copies arrivent sur votre téléphone** si `ruche alerte` est réglé : deux copies
   prévues manquées, dernière copie complète trop vieille, données copiées nulle part ou seulement sur la
   même machine, disque bientôt plein, ménage arrêté. `ruche sauvegarde`, `ruche status`, `ruche doctor` et
@@ -88,6 +107,12 @@ Lisez **À faire en mettant à jour**, plus bas, avant d'installer.
   même si ses données sont abîmées. Une horloge qui saute ne vide pas la corbeille. `ruche status` dit
   quand le ménage n'y arrive plus. Au premier ménage, les copies déjà accumulées suivent la même règle.
   [Référence](docs/reference-sauvegarde.md#le-ménage-des-vieilles-copies).
+- **Vos copies se vérifient et se réparent seules** : chaque nuit, un trentième de chaque dépôt est relu ;
+  chaque semaine, des fichiers sont récupérés et comparés à ce que la copie annonce. Ce qu'un disque a
+  abîmé est repris d'un autre disque du service, et rien n'est effacé avant. Sinon, `W1690` nomme les
+  services et les copies touchés ; `W1691` dit un dépôt pas relu depuis 30 jours. Dans un S3,
+  seule une petite part est relue, 2 Go par mois environ.
+  Rien à régler. [Référence](docs/reference-sauvegarde.md#la-vérification-des-copies).
 
 #### Partager la machine entre équipes
 

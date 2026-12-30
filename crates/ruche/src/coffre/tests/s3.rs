@@ -2,28 +2,31 @@
 //! `restic` pour relire ce qui y est arrivé. Le vrai processus enfermé : `coffre_vm.rs`.
 
 #[path = "../../../../ruche-coffre/tests/faux_s3/mod.rs"]
-mod faux_s3;
+pub(super) mod faux_s3;
 
 use faux_s3::{CLE, SECRET};
 use ruche_config::{Object, SecretSource};
 use ruche_state::StateNode;
 
+use super::super::essai::Resultat;
 use super::super::mesure::sonder_distant;
 use super::super::s3::CleS3;
 use super::super::serveur::choix::lire;
 use super::super::serveur::lointain::{comprendre, rendre, trouver};
 use super::super::serveur::{Contenu, Endroit};
-use super::restaurer::{accepter, suite};
+use super::essai::reporte;
+use super::horaire::NUIT;
+use super::restaurer::{accepter, base_vers, suite};
 use super::serveur::Neuf;
 use super::*;
 use crate::keyring::Keyring;
 
-const PREFIXE: &str = "ruche/copies";
+pub(super) const PREFIXE: &str = "ruche/copies";
 
 /// La machine de test, et son seul disque `loin`, dans un faux stockage.
-struct Loin {
-    e: Essais,
-    faux: faux_s3::Faux,
+pub(super) struct Loin {
+    pub(super) e: Essais,
+    pub(super) faux: faux_s3::Faux,
 }
 
 fn disque(adresse: &str, plus: &str) -> String {
@@ -49,7 +52,7 @@ async fn secret_de(state: &StateNode, ring: &Keyring, valeur: &str) {
 }
 
 impl Loin {
-    async fn new() -> Loin {
+    pub(super) async fn new() -> Loin {
         let l = Loin {
             e: Essais::new().await,
             faux: faux_s3::Faux::avec(false),
@@ -74,7 +77,7 @@ impl Loin {
     }
 
     /// Relit le dépôt avec restic, et rend ses instantanés.
-    async fn relire(&self) -> Vec<Value> {
+    pub(super) async fn relire(&self) -> Vec<Value> {
         let d = tempfile::tempdir().unwrap();
         self.faux
             .verser_de(&format!("{PREFIXE}/machine-1-1"), d.path());
@@ -411,4 +414,66 @@ async fn real_server() {
     assert_eq!(fin, 0, "{dit}");
     assert_eq!(std::fs::read_to_string(page).unwrap(), "bonsoir");
     assert_eq!(l.faux.etat().connexions, 0, "rien n'est allé au faux");
+}
+
+/// Une clé refusée ou illisible : l'essai attend, sans accuser la copie ni recommencer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_key_postpones_the_trial() {
+    for (secret, dit) in [("AUTRE:faux", "loin"), ("illisible", "`cle-s3`")] {
+        let l = Loin::new().await;
+        base_vers(&l.e, "cat > base", "loin").await;
+        l.secret(secret).await;
+        let v = l.e.une_fois("m/base", l.e.audit.clone()).await;
+        assert!(v["reporte"].as_str().unwrap().contains(dit), "{v}");
+        assert!(l.e.mauvais().is_empty() && l.e.lances() == 0);
+        l.faux.etat().fautes.clear();
+    }
+}
+
+/// De même quand un autre disque a la copie : il sert à la place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trial_moves_on_when_the_key_is_unreadable() {
+    let l = Loin::new().await;
+    base_vers(&l.e, "cat > base", "loin\", \"coffre").await;
+    l.secret("illisible").await;
+    for n in 0..2 {
+        let r = l.e.mise(NUIT + n).await;
+        assert_eq!(
+            (&r.resultat, &*r.disque),
+            (&Resultat::Identique, "coffre"),
+            "{r:?}"
+        );
+    }
+    std::fs::rename(l.e.depot(), l.e.disque.path().join("parti")).unwrap();
+    reporte(&l.e.mise(NUIT + 2).await);
+    assert!(l.e.mauvais().is_empty());
+}
+
+/// Le stockage refuse tout à partir du milieu d'un essai : la copie n'y est pour rien. S'il ne
+/// refuse que les paquets, si.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_lost_midway_is_not_a_bad_copy() {
+    use faux_s3::Panne;
+    let l = Loin::new().await;
+    l.garni("site", &"bonjour".repeat(20_000)).await;
+    let site = cle_de("site");
+    let essayer = async |a| l.e.coffre.essayer_service(&site, None, a).await.unwrap();
+    l.faux.recues();
+    l.faux.panne("GET", "/data/", Panne::Statut(403), 1000);
+    let (v, ()) = tokio::join!(essayer(NUIT), async {
+        let vu = || {
+            let e = l.faux.etat();
+            e.recues.iter().any(|r| r.to_string().contains("/data/"))
+        };
+        while !vu() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        l.faux.panne("GET", "", Panne::Statut(403), 1000);
+    });
+    assert_eq!(v["resultat"], "reporte", "{v}");
+    assert!(super::relecture::codes(&l.e.coffre, "W1690").is_empty());
+    l.faux.etat().pannes.truncate(1);
+    // Une lecture coupée d'un S3 ne reprend que le lendemain.
+    let v = essayer(NUIT + super::horaire::JOUR).await;
+    assert_eq!(v["mauvais"], true, "{v}");
 }

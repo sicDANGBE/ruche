@@ -261,6 +261,18 @@ Dès qu'un disque de sauvegarde est déclaré. `ruche sauvegarde`, `ruche status
   que ce n'est pas à plus de 21 jours.
 - `W1685` : [le ménage ne peut plus se faire](reference-sauvegarde.md#quand-le-ménage-refuse). Les copies
   continuent, mais les vieilles restent.
+- `R1687` : à l'[essai de chaque semaine](reference-sauvegarde.md#lessai-de-chaque-semaine), la copie
+  d'une base ne se recharge pas. Une restauration échouerait de même : corrigez, recopiez, puis
+  `ruche sauvegarde essayer <service> -n <namespace>`.
+- `W1688` : elle se recharge, mais la base obtenue ne donne plus le même export : `export` ou `[load]`
+  oublie peut-être des données. Un export qui change à chaque fois n'alerte que s'il en manque nettement.
+- `W1689` : la copie d'un service n'a pas été essayée depuis deux semaines. Le détail dit pourquoi : mémoire ou
+  disque trop pleins, disque de sauvegarde absent ou qui refuse l'accès, image introuvable, copies trop fréquentes, Ruche verrouillé.
+- `W1690` : un disque a [abîmé des copies](reference-sauvegarde.md#un-disque-qui-abîme-ses-copies), et aucun
+  autre disque n'a pu les réparer, ou pas encore. Le détail nomme les services et les copies touchés. Sur la machine qui
+  prête son disque, il dit seulement combien de fichiers, et de quelle machine.
+- `W1691` : un dépôt n'est plus relu depuis 30 jours, souvent parce que son disque n'est jamais branché assez
+  longtemps, ou qu'il ne rend plus rien. Le détail dit la dernière cause. Une copie abîmée ne se verrait pas.
 
 ## Réseau
 

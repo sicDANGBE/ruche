@@ -21,7 +21,7 @@
         # Seulement ce qui porte le nom de Ruche : cgroups, table nft, rb-*, rv-*.
         cmd: |
           fait=
-          for cg in /sys/fs/cgroup/ruche /sys/fs/cgroup/ruche-debug; do
+          for cg in /sys/fs/cgroup/ruche /sys/fs/cgroup/ruche-debug /sys/fs/cgroup/ruche-reprise; do
             [ -d $cg ] || continue
             echo 1 > $cg/cgroup.kill
             n=0

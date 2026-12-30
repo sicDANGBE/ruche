@@ -199,11 +199,14 @@ pub enum Commande {
     ///
     /// « Copie locale » : sur un disque de cette machine. « Copie ailleurs » : sur
     /// celui d'une autre. La date est celle de la dernière copie écrite. Dessous, celle de
-    /// la prochaine : l'horaire s'écrit dans le `disque` ou dans `[sauvegarde]`.
+    /// la prochaine : l'horaire s'écrit dans le `disque` ou dans `[sauvegarde]`. « Essai » :
+    /// la dernière fois que la copie d'une base a été rechargée à part, et comparée.
     #[command(after_help = "Exemples :
   sudo ruche sauvegarde                             où en est chaque service
   sudo ruche sauvegarde lister base -n maison/site  les copies d'un service
   sudo ruche sauvegarde lancer                      copie tout, maintenant
+  sudo ruche sauvegarde essayer base -n maison/site vérifie que la copie se recharge
+  sudo ruche sauvegarde essayer -n maison/site      relance tout le projet à part
 
 Pour remettre un service comme il était : `ruche restaurer`.")]
     Sauvegarde {
@@ -1250,6 +1253,35 @@ pub enum SauvegardeAction {
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: String,
     },
+    /// Essaie la dernière copie d'un service, ou de tout un projet, à part.
+    ///
+    /// Une base (un `export` dans `[sauvegarde]`, et un `[load]`) est relancée sans réseau,
+    /// sur des volumes neufs, avec l'export de la copie, puis exportée à nouveau et comparée.
+    /// Pour un service copié par ses fichiers, une part en est relue et comparée.
+    ///
+    /// Le service et ses volumes ne sont pas touchés, et tout est effacé à la fin. Ruche le
+    /// fait seul une fois par semaine : `ruche sauvegarde` montre le dernier. Une copie ou
+    /// une restauration qui commence l'arrête.
+    ///
+    /// Sans service, tout le projet est relancé à part avec ses dernières copies : ses
+    /// services se joignent par leurs noms, et chacun doit devenir prêt. Ils reçoivent leurs
+    /// vrais secrets, mais rien ne sort : ni courriel, ni paiement, ni appel. Il faut la place
+    /// et la mémoire d'un projet de plus. Ruche ne le fait pas seul.
+    #[command(after_help = "Exemples :
+  sudo ruche sauvegarde essayer base -n maison/site
+  sudo ruche sauvegarde essayer -n maison/site          tout le projet
+  sudo ruche sauvegarde essayer base -n maison/site --depuis usb")]
+    Essayer {
+        /// Service ; sans lui, tout le projet.
+        #[arg(add = Noms::new(complete::services))]
+        service: Option<String>,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+        /// Copie de ce disque ; sinon, celui essayé il y a le plus longtemps.
+        #[arg(long, value_name = "DISQUE", requires = "service")]
+        depuis: Option<ruche_core::Name>,
+    },
     /// Montre les copies d'un service, relues sur chacun de ses disques.
     #[command(after_help = "Exemple :
   sudo ruche sauvegarde lister base -n maison/site
@@ -1562,6 +1594,18 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             action: Some(SauvegardeAction::Accepter { service, namespace }),
             ..
         } => sauvegarde::accepter_petite(&api, service, namespace).await,
+        Commande::Sauvegarde {
+            action:
+                Some(SauvegardeAction::Essayer {
+                    service,
+                    namespace,
+                    depuis,
+                }),
+            ..
+        } => match service {
+            Some(s) => sauvegarde::essayer(&api, s, namespace, depuis.as_ref()).await,
+            None => sauvegarde::essayer_projet(&api, namespace).await,
+        },
         Commande::Disque { action: None, json } => disque::liste(&api, *json).await,
         Commande::Disque {
             action: Some(DisqueAction::Mesurer { nom }),

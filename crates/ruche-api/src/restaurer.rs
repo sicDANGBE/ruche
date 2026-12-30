@@ -87,9 +87,18 @@ pub(crate) fn table(ctx: &ApiContext, id: &Identity) -> Response<Body> {
         Decision::Allow => ctx.sauvegardes.problemes(),
         Decision::Deny(_) => vec![],
     };
+    // Qui lit tous les services d'un projet voit son essai.
+    let mut projets = ctx.sauvegardes.projets();
+    projets.retain(|p| {
+        let ns = p["projet"].as_str().unwrap_or_default().parse();
+        ns.is_ok_and(|ns| {
+            let lu = authorize(id, Verb::Read, Kind::Service, &ns);
+            matches!(lu, Decision::Allow)
+        })
+    });
     json_body(
         StatusCode::OK,
-        json!({ "services": lignes, "problemes": problemes }),
+        json!({ "services": lignes, "projets": projets, "problemes": problemes }),
     )
 }
 

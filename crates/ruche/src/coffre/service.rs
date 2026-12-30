@@ -28,7 +28,7 @@ use tokio::sync::watch;
 
 use super::Echec;
 use super::cle::{self, Acces};
-use super::etat::{Suivis, interrompue};
+use super::etat::{Suivis, interrompue, secondes};
 use super::horaire::{Dus, Pourquoi};
 use super::hote::{Export, Garde, Hote};
 use super::jetons::Jetons;
@@ -98,6 +98,16 @@ pub struct Delais {
     pub suite_fin: Duration,
     /// Passé ce temps, un ménage ne récrit plus rien ; au triple, il s'arrête.
     pub menage_temps: Duration,
+    /// Octets par seconde lus la nuit sur un disque, au plus.
+    pub relecture_debit: u64,
+    /// Temps passé d'affilée sur un dépôt, avant de regarder les autres.
+    pub relecture_temps: Duration,
+    /// Octets lus, puis remis, par nuit dans un dépôt à réparer : ici, et ailleurs.
+    pub soin: (u64, u64),
+    /// Ce qu'une autre machine peut faire attendre par jour à la relecture de ses copies.
+    pub visite: Duration,
+    /// Un essai de restauration, du début à la fin.
+    pub essai: Duration,
 }
 
 impl Default for Delais {
@@ -116,6 +126,11 @@ impl Default for Delais {
             menage: Duration::from_secs(20 * 3600),
             menage_apres: Duration::from_secs(30),
             menage_temps: Duration::from_secs(30 * 60),
+            relecture_debit: 32 << 20,
+            relecture_temps: Duration::from_secs(3 * 3600),
+            soin: (4 << 30, 256 << 20),
+            visite: Duration::from_secs(3600),
+            essai: Duration::from_secs(24 * 3600),
             oisive: Duration::from_secs(30 * 60),
             suite: Duration::from_secs(30),
             suite_fin: Duration::from_secs(60),
@@ -236,7 +251,10 @@ pub struct Fait {
 }
 
 /// Une copie en cours, tant qu'on la garde.
-pub(super) struct Occupe(Arc<AtomicUsize>);
+pub(super) struct Occupe(
+    Arc<AtomicUsize>,
+    #[allow(dead_code)] Option<super::essai::Appel>,
+);
 
 impl Drop for Occupe {
     fn drop(&mut self) {
@@ -269,6 +287,10 @@ pub struct Coffre {
     pub(super) horaires: super::horaire::Horaires,
     /// Ménage des vieilles copies.
     pub(super) menages: super::menage::Menages,
+    /// Essais de restauration.
+    pub(super) essais: super::essai::Essais,
+    /// Relecture de nuit.
+    pub(super) relectures: super::relecture::Relectures,
     /// Processus lancés, pour reconnaître les verrous des morts.
     pub(super) jetons: Arc<Jetons>,
     /// Ce coffre, pour ce qui continue après la réponse.
@@ -279,6 +301,8 @@ pub struct Coffre {
     pub(super) visites: super::recevoir::Visites,
     /// Copies et passages en cours.
     pub(super) copies: Arc<AtomicUsize>,
+    /// Visites d'autres machines. Elles n'arrêtent que la relecture de leurs copies.
+    recues: Arc<AtomicUsize>,
     /// Débit vers chaque autre machine.
     debits: Mutex<BTreeMap<u64, Arc<super::debit::Debit>>>,
 }
@@ -305,6 +329,8 @@ impl Coffre {
             suivis: Suivis::ouvrir(ici.local.clone()),
             notes: super::reprise::Notes::new(ici.local.clone()),
             menages: super::menage::Menages::ouvrir(ici.local.clone()),
+            essais: super::essai::Essais::ouvrir(ici.local.clone()),
+            relectures: super::relecture::Relectures::ouvrir(ici.local.clone()),
             jetons: Jetons::ouvrir(&ici.local),
             moi: moi.clone(),
             ici: Arc::new(ici),
@@ -320,6 +346,7 @@ impl Coffre {
             route: OnceLock::new(),
             visites: super::recevoir::Visites::default(),
             copies: Arc::default(),
+            recues: Arc::default(),
             debits: Mutex::default(),
         })
     }
@@ -339,7 +366,20 @@ impl Coffre {
     /// Compte une copie de plus, pour ce qui doit en attendre la fin.
     pub(super) fn occuper(&self) -> Occupe {
         self.copies.fetch_add(1, Ordering::SeqCst);
-        Occupe(self.copies.clone())
+        // Un essai de restauration attendra.
+        Occupe(self.copies.clone(), Some(self.essais.appeler()))
+    }
+
+    /// Compte une visite d'une autre machine. Un essai continue : elle pourrait rester
+    /// des jours.
+    pub(super) fn recevoir(&self) -> Occupe {
+        self.recues.fetch_add(1, Ordering::SeqCst);
+        Occupe(self.recues.clone(), None)
+    }
+
+    /// Vrai si cette machine copie ou restaure.
+    pub(super) fn occupee(&self) -> bool {
+        !self.reprises.aucune() || self.copies.load(Ordering::SeqCst) > 0
     }
 
     /// Ce qu'un arrêt de Ruche couperait : `copie` ou `restauration`.
@@ -347,7 +387,9 @@ impl Coffre {
         if !self.reprises.aucune() {
             return Some("restauration");
         }
-        (self.copies.load(Ordering::SeqCst) > 0).then_some("copie")
+        let copies = [&self.copies, &self.recues];
+        let une = copies.iter().any(|c| c.load(Ordering::SeqCst) > 0);
+        une.then_some("copie")
     }
 
     /// Copie un service vers chacun de ses disques. L'échec de l'un n'arrête
@@ -1253,6 +1295,35 @@ impl Sauvegardes for Coffre {
         Coffre::restaurer(self, r)
     }
 
+    fn mettre_a_l_essai(
+        self: Arc<Self>,
+        service: ObjectKey,
+        depuis: Option<Name>,
+    ) -> BoxFuture<'static, Result<Value, Value>> {
+        Box::pin(async move {
+            let maintenant = i64::try_from(secondes(SystemTime::now())).unwrap_or(i64::MAX);
+            let r = self
+                .essayer_service(&service, depuis.as_ref(), maintenant)
+                .await;
+            r.map_err(|e| refusee(&e))
+        })
+    }
+
+    fn mettre_un_projet_a_l_essai(
+        self: Arc<Self>,
+        projet: NamespacePath,
+    ) -> BoxFuture<'static, Result<Value, Value>> {
+        Box::pin(async move {
+            let maintenant = i64::try_from(secondes(SystemTime::now())).unwrap_or(i64::MAX);
+            let r = self.essayer_projet(&projet, maintenant).await;
+            r.map_err(|e| refusee(&e))
+        })
+    }
+
+    fn projets(&self) -> Vec<Value> {
+        self.projets_essayes()
+    }
+
     fn alertes(&self) -> BTreeMap<String, Vec<String>> {
         Coffre::alertes(self)
     }
@@ -1592,9 +1663,11 @@ impl Lanceur {
         let lecteur = lecteur(m.usage);
         let nom = match m.usage {
             // L'un après l'autre : le même.
-            Usage::Copier | Usage::Menage => m.disque.nom.clone(),
+            Usage::Copier | Usage::Menage | Usage::Soigner => m.disque.nom.clone(),
+            Usage::Relire => format!("relecture.{}", m.disque.nom),
             Usage::Lire | Usage::Rendre => format!("lecture.{}", m.disque.nom),
             // Des heures peut-être : à part, pour ne gêner aucune autre lecture.
+            Usage::Essayer | Usage::RendreAPart => format!("essai.{}", m.disque.nom),
             Usage::Suivre => format!("suite.{}", m.disque.nom),
             Usage::Chercher(de) => format!("cherche.{}.{de}", m.disque.nom),
             // Une question à la fois.

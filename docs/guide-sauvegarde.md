@@ -196,6 +196,34 @@ le dit dans `ruche status`. Vérifiez ses données, puis, si c'est voulu :
 `sudo ruche sauvegarde accepter base -n maison/site`. Même chose si des données sont abîmées :
 [que faire](reference-sauvegarde.md#quand-le-ménage-refuse).
 
+### La copie se recharge-t-elle ?
+
+Une fois par semaine, Ruche recharge la dernière copie de chaque base dans une instance à part, sans
+réseau, l'exporte à nouveau et compare. Il faut un `export` et un `[load]`. D'un service copié par ses
+fichiers, il en relit une part sur chaque disque. Le service n'est pas touché. `ruche sauvegarde` montre
+le résultat, et un échec part dans les alertes.
+
+Pour ne pas attendre une semaine :
+
+```sh
+sudo ruche sauvegarde essayer base -n maison/site
+```
+
+[Comment, et que faire si c'est différent](reference-sauvegarde.md#lessai-de-chaque-semaine).
+
+**Et l'application avec ?** Sans nom de service, tout le projet est relancé à part avec ses copies, et
+chaque service doit devenir prêt :
+
+```sh
+sudo ruche sauvegarde essayer -n maison/site
+```
+
+Ses services reçoivent leurs vrais secrets, mais rien ne sort de l'essai : ni courriel, ni paiement. Les vrais
+continuent. [Ce qu'il faut, et ses limites](reference-sauvegarde.md#essayer-un-projet-entier).
+
+`ruche sauvegarde` donne aussi le temps qu'une restauration prendrait, [une fois
+mesuré](reference-sauvegarde.md#la-reprise-estimée).
+
 ## 4. Restaurer un service
 
 ```sh
@@ -361,14 +389,17 @@ n'abîme pas celles d'avant.
 
 ## 7. Limites
 
-**Pas encore là** : les essais de restauration automatiques.
+**L'essai de chaque semaine ne lance pas vos applications** : il recharge les bases, et relit une part des
+fichiers. `ruche sauvegarde essayer -n <projet>` les lance, à la demande.
 
 **Un pirate devenu root efface aussi le disque branché** : gardez-en un débranché, ou copiez aussi
 [sur une autre machine](reference-sauvegarde.md#sur-le-disque-dune-autre-machine).
 
 **Le format**
 
-- Un morceau abîmé ne se voit qu'en le lisant : à la restauration, ou avec `restic check --read-data`.
+- Un morceau abîmé ne se voit qu'en le lisant. Ruche relit tout en 30 jours, et répare depuis un second
+  disque s'il y en a un : [détails](reference-sauvegarde.md#la-vérification-des-copies). Dans un S3, il n'en
+  relit qu'une petite part chaque nuit.
 - Si le disque revient en entier à un état ancien, rien ne le montre, sauf la date de la dernière copie.
 - La même clé écrit et lit : ce qui peut copier peut lire toutes les copies. Après un vol de parts :
   [quoi faire](reference-sauvegarde.md#des-parts-ont-été-volées).

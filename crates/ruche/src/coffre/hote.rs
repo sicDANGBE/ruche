@@ -14,7 +14,7 @@ use ruche_runtime::{quota, volume};
 use ruche_state::{Local, VolumeKey};
 
 use super::Echec;
-use super::banc::{Banc, Bancs};
+use super::banc::{Banc, Bancs, Releve};
 use crate::alloc::Alloc;
 use crate::driver::{RuntimeDriver, VOLUME_LABEL};
 use crate::keyring::Keyring;
@@ -94,17 +94,31 @@ pub trait Hote: Send + Sync {
     ) -> BoxFuture<'a, Result<u32, Echec>>;
     /// Place libre pour les volumes, en octets.
     fn libre(&self) -> Result<u64, Echec>;
+    /// Place libre pour les volumes, et taille de leur disque, en octets ; `None` si on ne le
+    /// sait pas.
+    fn disque(&self) -> Option<(u64, u64)>;
+    /// Mémoire encore disponible, et toute celle de la machine, en octets ; `None` si on ne
+    /// le sait pas.
+    fn memoire(&self) -> Option<(u64, u64)>;
     /// Place que ces volumes du service occupent.
     fn occupe<'a>(&'a self, s: &'a ServiceSpec, noms: Vec<String>) -> BoxFuture<'a, u64>;
     /// Augmente l'époque de ces volumes : une instance d'avant n'y écrit plus.
     fn epoque(&self, s: &ServiceSpec, noms: &[String]) -> Result<(), Echec>;
     /// Lance le service à part, sans réseau, sur ces volumes, et attend qu'il
-    /// soit prêt.
+    /// soit prêt. `essai` : il laisse le disque aux services.
     fn a_part<'a>(
         &'a self,
         s: &'a ServiceSpec,
         volumes: Volumes,
+        essai: bool,
     ) -> BoxFuture<'a, Result<Box<dyn Banc>, Echec>>;
+    /// Lance ces services d'un même projet à part, chacun sur ses volumes : ils se joignent
+    /// par leurs noms, et rien d'autre. Attend qu'ils soient prêts, puis efface tout.
+    fn ensemble<'a>(
+        &'a self,
+        projet: &'a NamespacePath,
+        services: Vec<(ServiceSpec, Volumes)>,
+    ) -> BoxFuture<'a, Result<Vec<Releve>, Echec>>;
 }
 
 /// Cette machine.
@@ -350,6 +364,17 @@ impl Hote for Machine {
         Ok(s.f_bavail * s.f_frsize)
     }
 
+    fn disque(&self) -> Option<(u64, u64)> {
+        let s = rustix::fs::statvfs(&self.volumes).ok()?;
+        Some((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize))
+    }
+
+    fn memoire(&self) -> Option<(u64, u64)> {
+        let lu = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let de = |n| crate::debug::meminfo(&lu, n);
+        Some((de("MemAvailable")?, de("MemTotal")?))
+    }
+
     fn occupe<'a>(&'a self, s: &'a ServiceSpec, noms: Vec<String>) -> BoxFuture<'a, u64> {
         let (racine, qui) = (self.volumes.clone(), format!("{}/{}", s.namespace, s.name));
         Box::pin(async move {
@@ -392,6 +417,7 @@ impl Hote for Machine {
         &'a self,
         s: &'a ServiceSpec,
         volumes: Volumes,
+        essai: bool,
     ) -> BoxFuture<'a, Result<Box<dyn Banc>, Echec>> {
         Box::pin(async move {
             let Some((driver, _)) = &self.conteneurs else {
@@ -404,9 +430,26 @@ impl Hote for Machine {
             let plage = plage.map_err(|e| Echec::new("R1728", e))?;
             let base = self
                 .bancs
-                .lancer(driver, s, volumes.dossiers, plage)
+                .lancer(driver, s, volumes.dossiers, plage, essai)
                 .await?;
             Ok(Box::new(base) as Box<dyn Banc>)
+        })
+    }
+
+    fn ensemble<'a>(
+        &'a self,
+        projet: &'a NamespacePath,
+        services: Vec<(ServiceSpec, Volumes)>,
+    ) -> BoxFuture<'a, Result<Vec<Releve>, Echec>> {
+        Box::pin(async move {
+            let Some((driver, _)) = &self.conteneurs else {
+                return Err(Echec::new("R1729", "ce démon ne lance aucun conteneur"));
+            };
+            let plage = self.plage(projet).await;
+            let plage = plage.map_err(|e| Echec::new("R1728", e))?;
+            let services = services.into_iter().map(|(s, v)| (s, v.dossiers));
+            let services = services.collect();
+            self.bancs.ensemble(driver, projet, services, plage).await
         })
     }
 }

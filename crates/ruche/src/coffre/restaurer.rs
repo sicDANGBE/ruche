@@ -15,6 +15,7 @@
 //! occupe, ou dont un verrou est abîmé, se lit quand même.
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hasher};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 
+use super::estimation::Mesuree;
 use super::etat::{Compte, Essai, Suivi, interrompue, secondes};
 use super::horaire::Prevue;
 use super::hote::Atelier;
@@ -249,9 +251,19 @@ pub(super) struct Coupure {
     pub(super) arret: watch::Receiver<bool>,
     pub(super) annule: watch::Receiver<bool>,
     pub(super) recu: mpsc::Receiver<Trame>,
+    /// Ce n'est qu'un essai : il ne retient ni le disque, ni la machine d'où il lit.
+    pub(super) essai: bool,
 }
 
 impl Coupure {
+    /// Pour quoi lire un dépôt.
+    fn lire(&self) -> Usage {
+        match self.essai {
+            true => Usage::Essayer,
+            false => Usage::Lire,
+        }
+    }
+
     /// Attend une raison d'arrêter. `accord` : ou l'accord, rendu par `None`.
     async fn ecouter(&mut self, accord: bool) -> Option<Echec> {
         let client = async {
@@ -345,11 +357,11 @@ impl Ou {
 }
 
 /// Une copie choisie.
-struct Choisie {
-    depuis: Depuis,
-    copie: Instantane,
+pub(super) struct Choisie {
+    pub(super) depuis: Depuis,
+    pub(super) copie: Instantane,
     /// Date de la dernière complète, si celle-ci ne l'est pas.
-    complete: Option<Instantane>,
+    pub(super) complete: Option<Instantane>,
 }
 
 /// Temps que le service se donne pour démarrer.
@@ -413,6 +425,16 @@ impl Prete {
         ))
     }
 
+    /// Dossier des volumes neufs, tant que `self` existe.
+    pub(super) fn dossier(&self) -> &std::path::Path {
+        &self.neufs.dossier
+    }
+
+    /// Disque de la copie.
+    pub(super) fn disque(&self) -> &Name {
+        &self.choisie.depuis.disque.name
+    }
+
     /// Date de la copie.
     pub(super) fn date(&self) -> u64 {
         secondes(self.choisie.copie.date)
@@ -470,7 +492,7 @@ fn abimee(r: &Revenu) -> bool {
 }
 
 /// Dernière copie écrite, d'après le suivi.
-fn derniere(s: &Suivi) -> Option<&Compte> {
+pub(super) fn derniere(s: &Suivi) -> Option<&Compte> {
     match &s.essai {
         Essai::Faite(c) => Some(c),
         _ => s.bonne.as_ref(),
@@ -513,7 +535,7 @@ pub(super) fn choisir(copies: Vec<Instantane>, voulue: Option<&str>) -> Result<T
 pub(super) type Trouvee = (Instantane, Option<Instantane>);
 
 /// Vrai si la copie est un export, et non des volumes.
-fn est_un_export(i: &Instantane, s: &ServiceSpec) -> bool {
+pub(super) fn est_un_export(i: &Instantane, s: &ServiceSpec) -> bool {
     i.chemins == ["/export"] && !s.volumes.keys().any(|v| v.as_str() == "export")
 }
 
@@ -523,12 +545,49 @@ fn volume_de(chemin: &str) -> &str {
     c.split('/').next().unwrap_or(c)
 }
 
-/// Empreinte d'un export, sans les lignes qui changent à chaque fois.
+/// Ce qu'un export contient, sans les lignes qui changent à chaque fois. Seuls les
+/// nombres se gardent : ni donnée, ni empreinte.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mesure {
+    /// Lignes comptées.
+    pub lignes: u64,
+    /// Leur taille.
+    pub octets: u64,
+    #[serde(skip)]
+    somme: Vec<u8>,
+    /// Somme des empreintes de chaque ligne : l'ordre n'y change rien.
+    #[serde(skip)]
+    melange: u64,
+}
+
+impl Mesure {
+    /// Vrai si les deux exports ont le même contenu, octet pour octet.
+    pub(super) fn pareille(&self, autre: &Mesure) -> bool {
+        self.somme == autre.somme
+    }
+
+    /// Vrai s'ils ont les mêmes lignes, dans un ordre ou un autre.
+    pub(super) fn memes_lignes(&self, autre: &Mesure) -> bool {
+        (self.lignes, self.octets, self.melange) == (autre.lignes, autre.octets, autre.melange)
+    }
+}
+
+/// Mesure d'un export, au fil de sa lecture.
 struct Controle {
     somme: ring::digest::Context,
     /// Début de la ligne en cours, tant qu'on ne sait pas s'il faut la compter.
     debut: Vec<u8>,
+    lieu: Lieu,
+    /// Fin de la ligne en cours, si c'est un `COPY`.
+    fin: Option<Vec<u8>>,
+    /// Écrit par `mysqldump` : aucune de ses données ne commence une ligne.
+    mysql: bool,
+    /// Le mot au hasard de `pg_dump`.
+    mot: Vec<u8>,
     etat: Ligne,
+    vu: Mesure,
+    /// Empreinte de la ligne en cours, si elle est commencée.
+    ligne: Option<DefaultHasher>,
 }
 
 enum Ligne {
@@ -537,42 +596,61 @@ enum Ligne {
     Passee,
 }
 
-/// `pg_dump` y met un mot au hasard, `mysqldump` la date.
-const CHANGENT: [&[u8]; 3] = [b"\\restrict ", b"\\unrestrict ", b"-- Dump completed on "];
+/// Où en est la lecture d'un export.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lieu {
+    /// Avant la première instruction : des commentaires.
+    Entete,
+    Corps,
+    /// Les lignes d'un `COPY … FROM stdin;`.
+    Donnees,
+}
+
+/// La version de l'outil et du serveur, dans l'en-tête : elle change avec l'image.
+const VERSIONS: [&[u8]; 3] = [
+    b"-- Dumped from database version ",
+    b"-- Dumped by pg_dump version ",
+    b"-- Server version",
+];
+/// De même, et cela dit qui a écrit l'export.
+const MYSQL: [&[u8]; 2] = [b"-- MySQL dump ", b"-- MariaDB dump "];
+/// Fin d'une ligne qui ouvre des données.
+const COPY: &[u8] = b" FROM stdin;\n";
+/// Assez du début d'une ligne pour la reconnaître.
+const DEBUT: usize = 128;
 
 impl Controle {
     fn new() -> Self {
         Controle {
             somme: ring::digest::Context::new(&ring::digest::SHA256),
             debut: vec![],
+            lieu: Lieu::Entete,
+            fin: None,
+            mysql: false,
+            mot: vec![],
             etat: Ligne::Debut,
+            vu: Mesure::default(),
+            ligne: None,
         }
     }
 
     fn lire(&mut self, mut octets: &[u8]) {
         while !octets.is_empty() {
             if let Ligne::Debut = self.etat {
-                let Some((o, suite)) = octets.split_first() else {
-                    return;
-                };
+                let voulu = octets.len().min(DEBUT - self.debut.len());
+                let fin = octets[..voulu].iter().position(|o| *o == b'\n');
+                let (debut, suite) = octets.split_at(fin.map_or(voulu, |f| f + 1));
+                self.debut.extend_from_slice(debut);
                 octets = suite;
-                self.debut.push(*o);
-                if CHANGENT.contains(&&self.debut[..]) {
-                    self.debut.clear();
-                    self.etat = Ligne::Passee;
-                } else if !CHANGENT.iter().any(|c| c.starts_with(&self.debut)) {
-                    self.somme.update(&self.debut);
-                    self.debut.clear();
-                    if *o != b'\n' {
-                        self.etat = Ligne::Comptee;
-                    }
+                if fin.is_some() || self.debut.len() == DEBUT {
+                    self.commencer(fin.is_some());
                 }
                 continue;
             }
             let fin = octets.iter().position(|o| *o == b'\n');
             let (ligne, suite) = octets.split_at(fin.map_or(octets.len(), |f| f + 1));
             if let Ligne::Comptee = self.etat {
-                self.somme.update(ligne);
+                self.compter(ligne);
             }
             if fin.is_some() {
                 self.etat = Ligne::Debut;
@@ -581,10 +659,116 @@ impl Controle {
         }
     }
 
-    fn finir(mut self) -> Vec<u8> {
-        self.somme.update(&self.debut);
-        self.somme.finish().as_ref().to_vec()
+    /// Le début d'une ligne est là, ou toute la ligne.
+    fn commencer(&mut self, entiere: bool) {
+        let debut = std::mem::take(&mut self.debut);
+        let passee = self.passer(&debut);
+        if !passee {
+            self.compter(&debut);
+        }
+        self.etat = match (entiere, passee) {
+            (true, _) => Ligne::Debut,
+            (false, true) => Ligne::Passee,
+            (false, false) => Ligne::Comptee,
+        };
     }
+
+    /// Vrai si la ligne change sans que la base change : `pg_dump` y met un mot au hasard,
+    /// `mysqldump` la date, et tous deux leur version. Jamais une donnée.
+    fn passer(&mut self, ligne: &[u8]) -> bool {
+        let est = |debuts: &[&[u8]]| debuts.iter().any(|d| ligne.starts_with(d));
+        if self.lieu == Lieu::Donnees {
+            if ligne == b"\\.\n" {
+                self.lieu = Lieu::Corps;
+            }
+            return false;
+        }
+        if let Some(mot) = ligne.strip_prefix(b"\\unrestrict ") {
+            return !self.mot.is_empty() && mot.trim_ascii() == self.mot;
+        }
+        if self.mysql && ligne.starts_with(b"-- Dump completed on ") {
+            return true;
+        }
+        if self.lieu == Lieu::Entete {
+            if let Some(mot) = ligne.strip_prefix(b"\\restrict ") {
+                self.mot = mot.trim_ascii().to_vec();
+                return true;
+            }
+            if est(&MYSQL) {
+                self.mysql = true;
+                return true;
+            }
+            if est(&VERSIONS) {
+                return true;
+            }
+        }
+        if ligne.starts_with(b"\\connect ") {
+            // `pg_dumpall` : l'en-tête d'une autre base suit.
+            self.lieu = Lieu::Entete;
+        } else if ligne != b"\n" && !est(&[b"--", b"/*"]) {
+            self.lieu = Lieu::Corps;
+        }
+        self.fin = (!self.mysql && ligne.starts_with(b"COPY ")).then(Vec::new);
+        false
+    }
+
+    /// Un morceau d'une seule ligne, sa fin comprise si elle y est.
+    fn compter(&mut self, morceau: &[u8]) {
+        if let Some(fin) = &mut self.fin {
+            fin.extend_from_slice(&morceau[morceau.len().saturating_sub(COPY.len())..]);
+            if fin.ends_with(COPY) {
+                self.lieu = Lieu::Donnees;
+            }
+            fin.drain(..fin.len().saturating_sub(COPY.len()));
+        }
+        self.somme.update(morceau);
+        self.vu.octets += morceau.len() as u64;
+        self.ligne.get_or_insert_default().write(morceau);
+        if morceau.ends_with(b"\n") {
+            self.finir_ligne();
+        }
+    }
+
+    fn finir_ligne(&mut self) {
+        self.fin = None;
+        if let Some(l) = self.ligne.take() {
+            self.vu.lignes += 1;
+            self.vu.melange = self.vu.melange.wrapping_add(l.finish());
+        }
+    }
+
+    fn finir(mut self) -> Mesure {
+        if !self.debut.is_empty() {
+            self.commencer(false);
+        }
+        self.finir_ligne();
+        Mesure {
+            somme: self.somme.finish().as_ref().to_vec(),
+            ..self.vu
+        }
+    }
+}
+
+/// Une base rechargée à part, puis exportée à nouveau.
+pub(super) struct Rechargee {
+    /// L'export a été lu sans verrou.
+    pub(super) sans_verrou: bool,
+    /// Ce que la copie contenait.
+    pub(super) avant: Mesure,
+    pub(super) controle: Recontrole,
+}
+
+/// Ce que le nouvel export a donné.
+pub(super) enum Recontrole {
+    /// Le service n'a plus d'`export`.
+    Sans,
+    /// Il n'a pas pu être fait.
+    Rate(Echec),
+    /// `encore` : un second export de la même base, s'il a servi à voir ce qui change seul.
+    Fait {
+        apres: Mesure,
+        encore: Option<Mesure>,
+    },
 }
 
 /// Une liste bornée, et le nombre de ce qui n'y est pas.
@@ -720,10 +904,13 @@ impl Coffre {
             });
         }
         let (place, annule) = self.reprises.inscrire(&service)?;
+        // Un essai lui laisse la mémoire, la place et les disques.
+        let _appel = self.essais.ecarter().await;
         let mut coupure = Coupure {
             arret: self.arret.subscribe(),
             annule,
             recu,
+            essai: false,
         };
         let s = self.service(&r.service)?;
         if r.annuler {
@@ -760,7 +947,7 @@ impl Coffre {
     /// Dépôts où chercher : ceux des disques dans l'ordre de [`Coffre::ou_chercher`], un
     /// disque en retard après les autres ; puis les anciens, leurs copies sont plus
     /// vieilles. Avec eux, les disques qui n'ont pas pu être regardés.
-    async fn candidats(
+    pub(super) async fn candidats(
         &self,
         s: &ServiceSpec,
         r: &Restauration,
@@ -797,7 +984,10 @@ impl Coffre {
             for depuis in std::iter::once(ici).chain(autres) {
                 let mut date = None;
                 if !muet {
-                    match coupure.sous(self.copies(&depuis, &nom(&r.service))).await {
+                    match coupure
+                        .sous(self.copies(&depuis, &nom(&r.service), coupure.lire()))
+                        .await
+                    {
                         Ok((l, _)) => date = l.last().map(|i| secondes(i.date)),
                         Err(e) if coupee(&e) => return Err(e),
                         // Il sera nommé à la vraie lecture.
@@ -817,7 +1007,7 @@ impl Coffre {
 
     /// Disques où chercher : ceux du service dans l'ordre de `vers`, puis les autres de
     /// cette machine ; et la date de la dernière copie, d'après le suivi.
-    fn ou_chercher(
+    pub(super) fn ou_chercher(
         &self,
         s: &ServiceSpec,
         r: &Restauration,
@@ -978,13 +1168,18 @@ impl Coffre {
             },
         };
         let appel = self.menages.ecarter(d.name.as_str()).await;
-        // Une suite dure des heures : elle n'attend qu'une autre suite.
+        // Une suite ou un essai dure des heures : personne d'autre n'attend sa fin.
         let quoi = match usage {
             Usage::Suivre => "suite",
+            Usage::Essayer | Usage::RendreAPart => "essai",
             _ => "lecture",
         };
         let tour = self.file(&format!("{quoi} {}", d.name)).lock_owned().await;
-        let but = depuis.avant.map_or(But::Lire, But::Avant);
+        let but = match (depuis.avant, usage) {
+            (Some(t), _) => But::Avant(t),
+            (None, Usage::Essayer | Usage::RendreAPart) => But::Essayer,
+            (None, _) => But::Lire,
+        };
         let porte = match (&depuis.depot, &source.dossier) {
             // Son dossier est sur cette machine.
             (Ou::Serveur(_), Endroit::Dossier(_)) => None,
@@ -1059,12 +1254,15 @@ impl Coffre {
         }
     }
 
-    async fn copies(
+    /// Les copies d'un service. `usage` : un essai ne passe pas pour une copie chez celui
+    /// qui a le disque.
+    pub(super) async fn copies(
         &self,
         d: &Depuis,
         service: &str,
+        usage: Usage,
     ) -> Result<(Vec<Instantane>, Illisibles), Echec> {
-        let mut e = self.relire(d, Usage::Lire, vec![], None).await?;
+        let mut e = self.relire(d, usage, vec![], None).await?;
         let lues = lister(&mut e, service).await;
         e.sortir().await;
         lues
@@ -1079,7 +1277,7 @@ impl Coffre {
             avant: None,
         };
         let (mut l, mut manque) = (Lues::default(), None);
-        match self.copies(&ici, service).await {
+        match self.copies(&ici, service, Usage::Lire).await {
             Ok((copies, abimees)) => (l.copies, l.abimees) = (copies, abimees.nombre),
             Err(e) if illisible(&e) => return Err(e),
             Err(e) => manque = Some(e),
@@ -1088,7 +1286,7 @@ impl Coffre {
         // Sans fiche, « rien copié ici » ne dit pas que le disque ne se lit pas.
         manque = panne.or(manque);
         for a in anciens {
-            match self.copies(&a, service).await {
+            match self.copies(&a, service, Usage::Lire).await {
                 Ok((copies, abimees)) => {
                     l.copies.extend(copies);
                     l.abimees += abimees.nombre;
@@ -1222,7 +1420,9 @@ impl Coffre {
             poste.avis(format!("{quoi} « {} »", d.name)).await;
             let mut visee = None;
             let essai = async {
-                let (copies, abimees) = coupure.sous(self.copies(&depuis, &service)).await?;
+                let (copies, abimees) = coupure
+                    .sous(self.copies(&depuis, &service, coupure.lire()))
+                    .await?;
                 illisibles.push((d.name.clone(), abimees));
                 // Chez une autre machine, l'heure d'arrivée a déjà trié, à son horloge.
                 let trie = depuis.avant.is_some()
@@ -1326,7 +1526,7 @@ impl Coffre {
         coupure: &mut Coupure,
     ) -> Result<(), Echec> {
         let mut e = coupure
-            .sous(self.relire(&c.depuis, Usage::Lire, vec![], None))
+            .sous(self.relire(&c.depuis, coupure.lire(), vec![], None))
             .await?;
         e.dire(&Ordre::Verifier(c.copie.id.to_string())).await?;
         let quoi = format!(
@@ -1420,9 +1620,9 @@ impl Coffre {
         };
         coupure.sous(attendre).await?;
         let reserve = self
-            .assez_de_place(s, &choisie.copie, export, &volumes, &mut alertes)
+            .assez_de_place(s, &choisie.copie, export, &volumes, 0, &mut alertes)
             .await?;
-        let neufs = Lieux::new(&racine, &service).neufs();
+        let neufs = Lieux::new(&racine, &service).neufs(coupure.essai);
         let tot = s.sauvegarde.as_ref().map(|r| r.demarrer_apres.clone());
         let mut tot = tot.unwrap_or_default();
         if !tot.is_empty() && self.vidable(&choisie.depuis)? {
@@ -1432,9 +1632,23 @@ impl Coffre {
         let debut = Instant::now();
         let revenu = match export {
             true => {
-                let sans_verrou = self
-                    .recharger(s, &choisie, &neufs, &mut alertes, poste, coupure)
+                let r = self
+                    .recharger(s, &choisie, &neufs, false, poste, coupure)
                     .await?;
+                match &r.controle {
+                    Recontrole::Sans => alertes.push(
+                        "base rechargée, mais pas contrôlée : le service n'a plus d'`export` à comparer"
+                            .into(),
+                    ),
+                    Recontrole::Fait { apres, .. } if apres.pareille(&r.avant) => {}
+                    Recontrole::Fait { .. } => alertes.push(
+                        "base rechargée, mais son nouvel export n'est pas identique à la copie : contrôlez-la une fois relancée".into(),
+                    ),
+                    Recontrole::Rate(e) => alertes.push(format!(
+                        "base rechargée, mais pas contrôlée : {}",
+                        e.texte
+                    )),
+                }
                 // Ceux-là n'ont servi qu'à la base à part.
                 for v in s.volumes.keys().map(ToString::to_string) {
                     if !volumes.contains(&v) {
@@ -1442,14 +1656,26 @@ impl Coffre {
                     }
                 }
                 Revenu {
-                    sans_verrou,
+                    sans_verrou: r.sans_verrou,
                     ..Revenu::default()
                 }
             }
             false => {
                 let vers = (&neufs, &volumes[..], &tot[..]);
-                self.rendre(s, &choisie, vers, reserve.as_ref(), poste, coupure)
-                    .await?
+                let r = self
+                    .rendre(s, &choisie, vers, reserve.as_ref(), poste, coupure)
+                    .await?;
+                if !abimee(&r) {
+                    self.essais.mesurer(&service, |m| {
+                        let disque = choisie.depuis.disque.name.as_str();
+                        let lu = Mesuree::new(r.octets, debut.elapsed(), true);
+                        m.noter(disque, lu);
+                        if !r.restes.is_empty() {
+                            m.noter_premiers(&tot, r.octets);
+                        }
+                    });
+                }
+                r
             }
         };
         drop(reserve);
@@ -1506,13 +1732,15 @@ impl Coffre {
     }
 
     /// Dit avant de commencer s'il n'y aura pas assez de place, et la réserve. Une
-    /// taille seulement annoncée ne refuse rien : le quota et le disque trancheront.
+    /// taille seulement annoncée ne refuse rien : le quota et le disque trancheront. `garder` :
+    /// à laisser libre en plus.
     pub(super) async fn assez_de_place(
         &self,
         s: &ServiceSpec,
         copie: &Instantane,
         export: bool,
         volumes: &[String],
+        garder: u64,
         alertes: &mut Vec<String>,
     ) -> Result<Option<Reserve>, Echec> {
         // La taille d'un export ne dit pas celle de la base : elle prendra à peu
@@ -1547,7 +1775,8 @@ impl Coffre {
                 ))?;
             }
         }
-        let voulu = taille.saturating_add(taille / 20).saturating_add(MARGE);
+        let marge = MARGE.saturating_add(garder);
+        let voulu = taille.saturating_add(taille / 20).saturating_add(marge);
         let service = format!("{}/{}", s.namespace, s.name);
         let libre = || Ok(self.hote.libre()?.saturating_sub(self.a_venir()));
         let (libre, reserve) = self.reprises.reserver(&service, voulu, libre)?;
@@ -1594,7 +1823,11 @@ impl Coffre {
                 (vec![(TOUT.to_owned(), vers.dossier.clone())], ordre)
             }
         };
-        let ouvert = self.relire(&c.depuis, Usage::Rendre, dossiers, None);
+        let usage = match coupure.essai {
+            true => Usage::RendreAPart,
+            false => Usage::Rendre,
+        };
+        let ouvert = self.relire(&c.depuis, usage, dossiers, None);
         let mut e = coupure.sous(ouvert).await?;
         e.dire(&ordre).await?;
         let suivi = self.suivre(&mut e, "restauration", reserve, poste, coupure);
@@ -1607,26 +1840,33 @@ impl Coffre {
     }
 
     /// Recharge un export dans une instance à part, puis l'exporte à nouveau pour
-    /// comparer. Vrai s'il a été lu sans verrou.
-    async fn recharger(
+    /// comparer. C'est aussi ce que fait l'essai de chaque semaine ([`super::essai`]) :
+    /// `essai` y exporte une fois de plus une base différente, pour savoir ce qui y change
+    /// à chaque fois.
+    pub(super) async fn recharger(
         &self,
         s: &ServiceSpec,
         c: &Choisie,
         vers: &Neufs,
-        alertes: &mut Vec<String>,
+        essai: bool,
         poste: &Poste,
         coupure: &mut Coupure,
-    ) -> Result<bool, Echec> {
+    ) -> Result<Rechargee, Echec> {
+        let debut = Instant::now();
+        // L'export de plus d'un essai n'est pas du temps de restauration.
+        let mut en_plus = Duration::ZERO;
         let load = s.load.as_deref().unwrap_or_default();
         // Tous, même éphémères : l'instance à part les attend.
         let noms = s.volumes.keys().map(ToString::to_string).collect();
         let neufs = self.hote.neufs(s, noms, &vers.dossier);
         let neufs = coupure.sous(neufs).await?;
         poste.avis("démarrage de la base à part, sans réseau").await;
-        let banc = coupure.sous(self.hote.a_part(s, neufs)).await?;
+        let banc = coupure
+            .sous(self.hote.a_part(s, neufs, coupure.essai))
+            .await?;
 
         let (lecture, ecriture) = tube()?;
-        let ouvert = self.relire(&c.depuis, Usage::Lire, vec![], Some(ecriture));
+        let ouvert = self.relire(&c.depuis, coupure.lire(), vec![], Some(ecriture));
         let mut enfant = coupure.sous(ouvert).await?;
         let rate = |e: String| Echec::new("R1729", format!("`[load]` : {e}"));
         let (mut entree, mut fin) = banc.charger(load).map_err(rate)?;
@@ -1689,33 +1929,48 @@ impl Coffre {
         }
         enfant.sortir().await;
 
-        match s.sauvegarde.as_ref().and_then(|r| r.export.as_ref()) {
-            None => alertes.push(
-                "base rechargée, mais pas contrôlée : le service n'a plus d'`export` à comparer"
-                    .into(),
-            ),
+        let avant = avant.finir();
+        let controle = match s.sauvegarde.as_ref().and_then(|r| r.export.as_ref()) {
+            None => Recontrole::Sans,
             Some(export) => {
                 poste
                     .avis("contrôle : nouvel export, comparé à la copie")
                     .await;
                 match coupure.sous(exporter(&*banc, export)).await {
-                    Ok(apres) if apres == avant.finir() => {
+                    Ok(apres) if apres.pareille(&avant) => {
                         poste.avis("contrôle : contenu identique à la copie").await;
+                        let encore = None;
+                        Recontrole::Fait { apres, encore }
                     }
-                    Ok(_) => alertes.push(
-                        "base rechargée, mais son nouvel export n'est pas identique à la copie : contrôlez-la une fois relancée".into(),
-                    ),
+                    Ok(apres) => {
+                        let depart = Instant::now();
+                        let mut encore = None;
+                        if essai {
+                            encore = match coupure.sous(exporter(&*banc, export)).await {
+                                Err(e) if coupee(&e) => return Err(e),
+                                r => r.ok(),
+                            };
+                        }
+                        en_plus = depart.elapsed();
+                        Recontrole::Fait { apres, encore }
+                    }
                     Err(e) if coupee(&e) => return Err(e),
-                    Err(e) => alertes.push(format!(
-                        "base rechargée, mais pas contrôlée : {}",
-                        e.texte
-                    )),
+                    Err(e) => Recontrole::Rate(e),
                 }
             }
-        }
+        };
         poste.avis("arrêt de la base à part").await;
         coupure.sous(banc.arreter()).await?;
-        Ok(sans_verrou)
+        self.essais.mesurer(&nom(&cle_objet(s)), |m| {
+            let duree = debut.elapsed().saturating_sub(en_plus);
+            let disque = c.depuis.disque.name.as_str();
+            m.noter(disque, Mesuree::new(c.copie.octets, duree, true).base());
+        });
+        Ok(Rechargee {
+            sans_verrou,
+            avant,
+            controle,
+        })
     }
 
     /// Montre ce qui va changer, attend l'accord, puis échange.
@@ -2202,6 +2457,10 @@ impl Coffre {
     /// Où en sont les copies de chaque service qui en a, ou devrait en avoir.
     pub fn tableau(&self) -> Vec<Value> {
         let suivi = self.suivis.lire();
+        // Lues avant d'ouvrir l'état : elles le lisent elles-mêmes.
+        let sujets = self.sujets().unwrap_or_default();
+        let fichiers = self.relectures.essais();
+        let maintenant = i64::try_from(secondes(SystemTime::now())).unwrap_or(i64::MAX);
         let voulues = self.horaires_voulus();
         let quand = |service: &str, l: &mut Value| {
             for c in l["copies"].as_array_mut().into_iter().flatten() {
@@ -2265,6 +2524,18 @@ impl Coffre {
             l["sur"] = json!(porteur.nom.filter(|_| !porteur.ici));
             l["perdue"] = json!(porteur.perdue);
             l["restaurable"] = json!(self.annulable(&nom));
+            if let Some(sujet) = sujets.get(&nom) {
+                l["essai"] = self.essais.montrer(&nom, sujet, &fichiers, maintenant);
+                // Le premier disque de `vers` est celui qu'une restauration lit d'abord.
+                let premier = sujet.disques[0].as_str();
+                let octets = copies
+                    .get(premier)
+                    .and_then(derniere)
+                    .map_or(0, |c| c.octets);
+                let tot = s.sauvegarde.as_ref().filter(|_| !sujet.base);
+                let tot = tot.map_or(&[][..], |r| &r.demarrer_apres);
+                l["reprise"] = self.essais.estimer(&nom, premier, octets, tot, sujet.base);
+            }
             [l["reste"], l["manques"]] = self.reste_json(&nom);
             lignes.push(l);
         }
@@ -2474,8 +2745,8 @@ async fn echanger_sur_disque(
     fait.map_err(|x| x.to_string())
 }
 
-/// Exporte la base à part, et rend l'empreinte de ce qu'elle écrit.
-async fn exporter(banc: &dyn super::banc::Banc, commande: &[String]) -> Result<Vec<u8>, Echec> {
+/// Exporte la base à part, et mesure ce qu'elle écrit.
+async fn exporter(banc: &dyn super::banc::Banc, commande: &[String]) -> Result<Mesure, Echec> {
     let rate = |e: String| Echec::new("R1729", format!("nouvel export : {e}"));
     let (lecture, ecriture) = tube()?;
     let fin = banc.exporter(commande, ecriture).map_err(rate)?;
@@ -2608,8 +2879,8 @@ mod tests {
             t.as_bytes().chunks(pas).for_each(|b| c.lire(b));
             c.finir()
         };
-        let a = "\\restrict abc\nSET x;\n\nCOPY t;\n1\t\\N\n\\.\n\\unrestrict abc\n-- Dump completed on 1\nfin";
-        let b = a.replace("abc", "zyx").replace("on 1", "on 22");
+        let a = "\\restrict abc\nSET x;\n\nCOPY t;\n1\t\\N\n\\.\n\\unrestrict abc\nfin";
+        let b = a.replace("abc", "zyx");
         let voulu = de("SET x;\n\nCOPY t;\n1\t\\N\n\\.\nfin", 1);
         for pas in [1, 3, 7, 1000] {
             assert_eq!(de(a, pas), voulu, "{pas}");
@@ -2619,5 +2890,59 @@ mod tests {
         assert_ne!(de("a\\restrict b\n", 5), de("a\n", 5));
         assert_ne!(de("fin\\", 5), de("fin", 5));
         assert_ne!(de("\\restr", 5), de("", 5));
+        // La version de l'outil change avec l'image, pas la base.
+        assert_eq!(
+            de("-- Dumped by pg_dump version 17.1\nx\n", 4),
+            de("x\n", 1)
+        );
+        assert_eq!((voulu.lignes, voulu.octets), (6, 27));
+    }
+
+    /// Hors de l'en-tête, une ligne qui ressemble à une version est une donnée.
+    #[test]
+    fn version_lines_are_skipped_only_in_headers() {
+        let de = |t: &str| {
+            let mut c = Controle::new();
+            t.as_bytes().chunks(3).for_each(|b| c.lire(b));
+            c.finir()
+        };
+        let meme = |t: &str, de_: &str, vers: &str| {
+            assert!(t.contains(de_));
+            de(t) == de(&t.replace(de_, vers))
+        };
+        let pg = "--\n-- PostgreSQL database dump\n--\n\n\\restrict abc\n\n-- Dumped from database version 17.1\n-- Dumped by pg_dump version 17.1\n\nSET x = 0;\n\nCOPY public.notes (texte) FROM stdin;\n-- Server version A\n-- Dumped by pg_dump version B\n-- Dump completed on C\n\\restrict D\n\\unrestrict E\n\\.\n\n\\unrestrict abc\n\n";
+        assert!(meme(pg, "17.1", "17.2") && meme(pg, "abc", "xyz"));
+        for perdue in [
+            "version A",
+            "version B",
+            "on C",
+            "restrict D",
+            "unrestrict E",
+        ] {
+            assert!(!meme(pg, perdue, "perdue"), "{perdue}");
+        }
+        // Une ligne à elle seule aussi.
+        assert!(!meme(pg, "-- Server version A\n", ""));
+        // `pg_dumpall` : un en-tête par base.
+        let tous = format!("{pg}\\connect b\n\n{}", pg.replace("17.1", "17.9"));
+        assert!(meme(&tous, "17.9", "18.0") && !meme(&tous, "on C", "on F"));
+
+        let my = "/*M!999999\\- enable the sandbox mode */ \n-- MariaDB dump 10.19  Distrib 11.4.2\n--\n-- Host: localhost    Database: b\n-- ------------------------------------------------------\n-- Server version\t11.4.2-MariaDB\n\n/*!40101 SET NAMES utf8mb4 */;\nINSERT INTO `t` VALUES (1);\n-- Server version 5\n\n-- Dump completed on 2026-12-28  3:01:02\n";
+        assert!(meme(my, "11.4.2", "11.4.3") && meme(my, "3:01:02", "4:05:06"));
+        assert!(!meme(my, "version 5", "version 6"));
+    }
+
+    /// Les mêmes lignes dans un autre ordre : pas le même export, mais la même base.
+    #[test]
+    fn shuffled_lines_are_recognized() {
+        let de = |t: &str, pas: usize| {
+            let mut c = Controle::new();
+            t.as_bytes().chunks(pas).for_each(|b| c.lire(b));
+            c.finir()
+        };
+        let (a, b) = (de("un\ndeux\ntrois\n", 1), de("trois\nun\ndeux\n", 5));
+        assert!(!a.pareille(&b) && a.memes_lignes(&b));
+        assert!(!a.memes_lignes(&de("un\ndeux\nTrois\n", 5)));
+        assert!(!a.memes_lignes(&de("un\ndeux\n", 5)));
     }
 }

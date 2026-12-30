@@ -121,7 +121,7 @@ pub fn soucis() -> Vec<(String, String)> {
 
 /// Vrai pour un code des copies.
 pub(super) fn copie(code: &str) -> bool {
-    famille(code).starts_with("168")
+    famille(code).starts_with("168") || famille(code).starts_with("169")
 }
 
 /// Le même problème, au même endroit. Un seul disque porte Ruche, mais chaque

@@ -394,11 +394,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         )));
     }
 
-    let bancs = Bancs {
-        dossier: o.data.join("reprises"),
-        cgroup: o.cgroup.clone(),
-        secrets: crate::keyring::SecretReader(keyring.clone()),
-    };
+    let secrets = crate::keyring::SecretReader(keyring.clone());
+    let bancs = Bancs::new(&o.data, o.cgroup.clone(), secrets);
     if let Some(n) = &subsystems {
         bancs.balayer(&n.driver).await;
     }
@@ -481,6 +478,20 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         async move {
             let horloge = crate::coffre::horaire::Systeme::new();
             coffre.suivre_l_horaire(&horloge, &*audit).await;
+        }
+    });
+    let essais = tokio::spawn({
+        let (coffre, audit) = (coffre.clone(), audit.clone());
+        async move {
+            let horloge = crate::coffre::horaire::Systeme::new();
+            coffre.suivre_les_essais(&horloge, &*audit).await;
+        }
+    });
+    let relecture = tokio::spawn({
+        let coffre = coffre.clone();
+        async move {
+            let horloge = crate::coffre::horaire::Systeme::new();
+            coffre.relire_la_nuit(&horloge).await;
         }
     });
     let operator: Arc<dyn ruche_api::Operator> = match &subsystems {
@@ -580,6 +591,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     mesures.abort();
     gardes.abort();
     horaire.abort();
+    essais.abort();
+    relecture.abort();
     if let Some(s) = subsystems {
         s.stop().await;
     }

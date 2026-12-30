@@ -1,6 +1,7 @@
 //! Restaurations d'un service réel : instance, volume chiffré, quotas, vraie base,
 //! démon tué en route. Lancé dans la VM avec `coffre_vm`.
 
+mod essai;
 mod nfs;
 mod recette;
 mod s3;
@@ -69,9 +70,14 @@ impl Essai {
             std::fs::read_dir(&neufs).map_or(0, |d| d.count()) == 0
         });
         let a_part = PathBuf::from(format!("{CGROUP}-reprise"));
-        let restees = std::fs::read_dir(a_part).into_iter().flatten().flatten();
-        let restees: Vec<_> = restees.filter(|e| e.path().is_dir()).collect();
-        assert!(restees.is_empty(), "{restees:?}");
+        let dossiers = |d: PathBuf| {
+            let l = std::fs::read_dir(d).into_iter().flatten().flatten();
+            l.map(|e| e.path()).filter(|p| p.is_dir())
+        };
+        // Le groupe des essais part avec eux : la 0.5.0 ne sait pas le balayer.
+        attendre("groupe des essais effacé", || {
+            dossiers(a_part.clone()).next().is_none()
+        });
     }
 }
 
