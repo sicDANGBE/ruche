@@ -455,6 +455,32 @@ fn damaged_pack_is_repaired_from_the_other_copy() {
     assert!(lu == hasard(9_000_000, 1));
 }
 
+/// Relire ce qui vient d'être remis peut durer : l'arrêt y est entendu aussi, et rien n'est à
+/// refaire.
+#[test]
+fn stop_is_heard_while_the_repair_is_reread() {
+    let d = Deux::new();
+    gater(&d.essai);
+    let suspects = suspects(&d.essai);
+    let autre = d.autre.ouvrir().unwrap();
+    let mut depot = d.essai.ouvrir().unwrap();
+    let [avant, index] = ["data", "index"].map(|n| d.essai.fichiers(n).len());
+    let r = {
+        let mut chercheur = autre.chercheur().unwrap();
+        let mut chercher = |m: &Manque| chercheur.trouver(m);
+        // Le paquet neuf a son nom : il ne reste qu'à le relire.
+        let mut suivi = || match d.essai.fichiers("index").len() > index {
+            true => ControlFlow::Break(()),
+            false => encore(),
+        };
+        depot.soigner(&suspects, (GIO, None), &mut chercher, &mut suivi)
+    };
+    assert!(matches!(r, Err(CoffreError::Annule)), "{r:?}");
+    assert!(d.essai.fichiers("data").len() > avant);
+    let soin = soigner(&mut d.essai.ouvrir().unwrap(), &suspects, None).unwrap();
+    assert_eq!((soin.repris, soin.restent.len()), (0, 0));
+}
+
 /// Un paquet absent, un coupé : ce qui s'y lit encore est remis, le reste vient d'à côté.
 #[test]
 fn missing_and_cut_packs_are_repaired_without_being_reported() {

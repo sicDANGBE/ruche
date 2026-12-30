@@ -212,9 +212,7 @@ impl DebugRuntime {
         for id in &left {
             self.close(id).await?;
         }
-        for g in self.0.groupes().iter().rev() {
-            self.0.retirer_groupe(g);
-        }
+        self.retirer_groupes();
         Ok(left)
     }
 
@@ -229,6 +227,14 @@ impl DebugRuntime {
         self.0.preparer_debit()?;
         self.0.ceder_le_disque(&g);
         self.0.plafonner(&g, &peripherique(data)?, Some(debit))
+    }
+
+    /// Retire les groupes qui ne servent plus. Une version d'avant eux ne sait pas les
+    /// balayer.
+    pub fn retirer_groupes(&self) {
+        for g in self.0.groupes().iter().rev() {
+            self.0.retirer_groupe(g);
+        }
     }
 
     /// Monte la racine d'une session et construit sa spécification. `cible` :

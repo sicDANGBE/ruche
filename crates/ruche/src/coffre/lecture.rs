@@ -15,16 +15,16 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use ruche_coffre::{CoffreError, Depot, Progres, Rendu};
+use ruche_coffre::{CoffreError, Depot, Progres, Rendu, repond_encore};
 use ruche_runtime::volume::Identite;
 
 use super::etat::secondes;
 use super::processus::{
     Attendu, EXPORT, EnDeux, Illisibles, Nouvelle, Ordre, Ouvrir, Place, Restant, Revenu, TOUT,
-    Voix, coupure, interne, lire, lire_petit, mauvais_disque, rate,
+    Usage, Voix, coupure, interne, lire, lire_petit, mauvais_disque, rate,
 };
 use super::veille::{Battement, Surveille};
 use super::{Echec, cle};
@@ -43,12 +43,13 @@ pub(super) fn servir(
 ) -> Result<(), Echec> {
     let rate = |e| rate(&place.nom, e);
     let support = Arc::new(Surveille::ouvrir(&place, battement).map_err(rate)?);
-    let cle = lire_petit(&support, cle::FICHIER).map_err(rate)?;
+    let cle = lire_petit(&support, cle::FICHIER).map_err(|e| du_disque(&support, rate(e)))?;
     voix.dire(&Nouvelle::Cle(cle.unwrap_or_default()))?;
     let Ordre::Ouvrir(ouvrir) = lire(canal).map_err(interne)? else {
         return Err(interne("ordre inattendu"));
     };
-    let depot = ouvrir_depot(support, &ouvrir, &place.nom)?;
+    let depot = ouvrir_depot(support.clone(), &ouvrir, &place.nom);
+    let depot = depot.map_err(|e| du_disque(&support, e))?;
     drop(ouvrir);
     voix.dire(&Nouvelle::Pret(depot.id().to_owned()))?;
 
@@ -76,6 +77,19 @@ pub(super) fn servir(
         arret: &arret,
         dite: Instant::now(),
     };
+    let fait = obeir(&support, &depot, &mut place, ordres, &mut avance);
+    fait.map_err(|e| du_disque(&support, e))
+}
+
+/// Suit ces ordres, l'un après l'autre.
+fn obeir(
+    support: &Surveille,
+    depot: &Depot,
+    place: &mut Place,
+    ordres: Receiver<Ordre>,
+    avance: &mut Annonce<'_>,
+) -> Result<(), Echec> {
+    let voix = avance.voix;
     let mut chercheur = None;
     for ordre in ordres {
         let fait = match ordre {
@@ -117,7 +131,7 @@ pub(super) fn servir(
                 lu += debut.elapsed();
                 Nouvelle::Preleve(Box::new(r.map_err(|e| echec(&e))?), lu)
             }
-            Ordre::Lister(service) => lister(&depot, &service, voix)?,
+            Ordre::Lister(service) => lister(support, depot, &service, voix)?,
             Ordre::Verifier(id) => {
                 let r = depot.verifier(&id, &mut |f, t| avance.passe(f, t));
                 r.map_err(|e| echec(&e))?;
@@ -126,22 +140,27 @@ pub(super) fn servir(
             Ordre::Extraire(id) => {
                 let tube = place.tube.take();
                 let tube = tube.ok_or_else(|| interne("tube de l'export absent"))?;
-                extraire(&depot, &id, tube, &mut avance)?;
+                extraire(depot, &id, tube, avance)?;
                 // Sortir ferme le tube : sa fin suit la réponse.
                 return voix.dire(&Nouvelle::Extrait {
                     sans_verrou: depot.lu_sans_verrou(),
                 });
             }
             Ordre::Rendre { id, base_uid } => {
-                let r = rendre(&depot, &id, base_uid, &place.volumes, &mut avance)?;
+                let r = rendre(depot, &id, base_uid, &place.volumes, avance)?;
+                // Une vraie restauration garde ce qu'elle a sauvé ; un essai ne sauve rien.
+                let essai = place.usage == Usage::RendreAPart;
+                if essai && r.manquants_total > 0 && !repond_encore(support) {
+                    return Err(muet());
+                }
                 Nouvelle::Rendue(Box::new(r))
             }
             Ordre::RendreEnDeux(o) => {
                 let racine = place.volumes.iter().find(|(n, _)| n == TOUT);
                 let racine = racine.ok_or_else(|| interne("dossier des volumes absent"))?;
                 match o.suite {
-                    false => debuter(&depot, &o, &racine.1, &mut avance)?,
-                    true => suivre(&depot, &o, &racine.1, &mut avance)?,
+                    false => debuter(depot, &o, &racine.1, avance)?,
+                    true => suivre(depot, &o, &racine.1, avance)?,
                 }
             }
             _ => return Err(interne("ordre inattendu")),
@@ -169,6 +188,19 @@ fn ouvrir_depot(support: Arc<Surveille>, o: &Ouvrir, nom: &str) -> Result<Depot,
         true => Err(mauvais_disque(nom)),
         false => Ok(depot),
     }
+}
+
+/// Avant de dire du mal d'une copie : un disque débranché, un stockage ou une machine qui ne
+/// rend plus rien refuse aussi tout ce qui est bon.
+fn du_disque(support: &Surveille, e: Echec) -> Echec {
+    if !matches!(&*e.code, "R1723" | "R1728") || repond_encore(support) {
+        return e;
+    }
+    muet().avec(e.to_string())
+}
+
+fn muet() -> Echec {
+    Echec::new("R1720", "le disque ne répond plus")
 }
 
 /// Ce qui empêche de relire. Un nom de fichier n'est que dans le détail.
@@ -234,8 +266,16 @@ impl Annonce<'_> {
 }
 
 /// Les copies d'un service, de la plus ancienne à la plus récente, une par trame.
-fn lister(depot: &Depot, service: &str, voix: &Voix) -> Result<Nouvelle, Echec> {
+fn lister(
+    support: &Surveille,
+    depot: &Depot,
+    service: &str,
+    voix: &Voix,
+) -> Result<Nouvelle, Echec> {
     let copies = depot.instantanes().map_err(|e| echec(&e))?;
+    if !copies.abimes.is_empty() && !repond_encore(support) {
+        return Err(muet());
+    }
     for i in copies.instantanes {
         if i.service == service {
             voix.dire(&Nouvelle::Copie(Box::new(i)))?;

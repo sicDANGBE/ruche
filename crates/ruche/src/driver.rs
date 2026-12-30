@@ -1211,6 +1211,11 @@ impl RuntimeDriver {
         self.tirer(&spec.namespace, &spec.image).await
     }
 
+    /// Va chercher l'image de `spec` si elle n'est pas déjà là, sans rien lancer.
+    pub async fn obtenir(&self, spec: &ServiceSpec) -> Result<(), String> {
+        self.layers(spec).await.map(|_| ())
+    }
+
     async fn tirer(
         &self,
         ns: &NamespacePath,

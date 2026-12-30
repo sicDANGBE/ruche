@@ -485,6 +485,8 @@ fn hasard() -> u64 {
 struct Source {
     disque: DisqueSpec,
     lecteur: Option<Enfant>,
+    /// Vrai dès que nous y lisons : `lecteur` ne se regarde pas pendant ce temps.
+    lue: Arc<AtomicBool>,
     muette: bool,
 }
 
@@ -492,7 +494,9 @@ impl Coffre {
     /// Relit chaque nuit, jusqu'à l'arrêt.
     pub async fn relire_la_nuit(&self, horloge: &dyn Horloge) {
         let mut arret = self.arret.subscribe();
+        let mut cle = self.keyring.watch();
         loop {
+            let ouvert = *cle.borrow_and_update();
             let attente = match self.nuit(jour(horloge.maintenant())).await {
                 Etape::Remise => REPRISE,
                 _ => REGARD,
@@ -500,6 +504,8 @@ impl Coffre {
             tokio::select! {
                 _ = arret.wait_for(|a| *a) => return,
                 () = horloge.pendant(attente) => {}
+                // Verrouillée, elle n'a pas pu tout faire.
+                _ = cle.wait_for(|ouvert| *ouvert), if !ouvert => {}
             }
         }
     }
@@ -1040,6 +1046,17 @@ impl Coffre {
             apres: suivi.vu,
         });
         let mut sources = self.sources(d);
+        let lues: Vec<_> = (sources.iter())
+            .map(|s| (self.menages.acces(s.disque.name.as_str()), s.lue.clone()))
+            .collect();
+        let source_voulue = async {
+            while !lues
+                .iter()
+                .any(|(a, lue)| lue.load(SeqCst) && a.voulu(true))
+            {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
         // Un S3 a déjà dit qu'il n'a pas ces blocs : le lui redemander se paie. Une fois par
         // semaine suffit, une copie a pu les y mettre.
         let demandes = suivi.restent.iter().flat_map(|a| &a.blocs);
@@ -1073,9 +1090,12 @@ impl Coffre {
         let fait = tokio::select! {
             r = mener => r,
             () = self.derange(disque, 0, false) => Err(interrompue()),
+            () = source_voulue => Err(interrompue()),
             () = tokio::time::sleep(self.delais.relecture_temps) => Err(interrompue()),
         };
         if fait.is_err() {
+            // Les autres disques d'abord : eux ont fini.
+            sources.iter_mut().for_each(|s| s.lecteur = None);
             e.congedier(SORTIE).await;
         }
         e.sortir().await;
@@ -1105,6 +1125,7 @@ impl Coffre {
         let source = |disque| Source {
             disque,
             lecteur: None,
+            lue: Arc::default(),
             muette: false,
         };
         autres.into_iter().map(source).collect()
@@ -1126,10 +1147,10 @@ impl Coffre {
             let nom = s.disque.name.as_str();
             // Une restauration ou un ménage y passe d'abord.
             let acces = self.menages.acces(nom);
-            let nous = usize::from(s.lecteur.is_some());
-            if *acces.veulent.borrow() > nous || *acces.menage.borrow() {
+            if acces.voulu(s.lue.load(SeqCst)) {
                 return Err(interrompue());
             }
+            s.lue.store(true, SeqCst);
             match self.demander_a(s, m).await {
                 Ok(Some(t)) => return Ok(Some(t)),
                 Ok(None) => {}
@@ -1137,6 +1158,7 @@ impl Coffre {
                     let nom = &s.disque.name;
                     ruche_journal::warn!("rien à reprendre de « {nom} » : {e}");
                     (s.muette, s.lecteur) = (true, None);
+                    s.lue.store(false, SeqCst);
                 }
             }
         }

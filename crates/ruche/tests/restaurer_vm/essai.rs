@@ -245,6 +245,14 @@ async fn wrong_image_is_caught() {
     let (bien, dit) = b.essayer();
     assert!(!bien && dit.contains('✗') && dit.contains("R1729"), "{dit}");
     b.propre();
+    // Une image que le registre n'a pas ne dit rien de la copie.
+    let nom = b.e.image.split('@').next().unwrap();
+    let vide = format!("ref = \"{nom}@sha256:{}\"", "0".repeat(64));
+    b.e.appliquer(&b.toml.replace(l, &vide));
+    let (_, dit) = b.essayer();
+    assert!(dit.contains("ne s'obtient pas"), "{dit}");
+    assert!(!dit.contains('✗') && !dit.contains("R1687"), "{dit}");
+    b.propre();
 }
 
 #[tokio::test(flavor = "multi_thread")]

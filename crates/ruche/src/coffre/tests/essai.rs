@@ -20,6 +20,42 @@ impl Essais {
         self.coffre.essayer_base(&k, None, a).await.unwrap()
     }
 
+    /// Essaie `base` et `site`, leur disque débranché de plus en plus tard : tout est reporté,
+    /// et rien n'est gardé.
+    pub(super) async fn debrancher_en_route(&self, depot: &Path) {
+        let fil = depot.with_file_name("debranche");
+        let coupe = |n: u32| std::fs::write(&fil, n.to_string()).unwrap();
+        let site = cle_de("site");
+        let projet = "m".parse().unwrap();
+        let mut vus = [0; 3];
+        for n in 0..6 {
+            coupe(n);
+            let r = self.mise(NUIT).await;
+            // Il a pu rendre juste ce qu'il fallait.
+            if matches!(r.resultat, Resultat::Reporte(_)) {
+                assert!(reporte(&r).contains("ne répond plus"), "{n} : {r:?}");
+                vus[0] += 1;
+            }
+            coupe(n);
+            let v = self.coffre.essayer_service(&site, None, NUIT).await;
+            let v = v.unwrap();
+            vus[1] += u32::from(v["resultat"] == "reporte");
+            let suspects = super::relecture::codes(&self.coffre, "W1690");
+            assert!(suspects.is_empty() && v["mauvais"] != true, "{n} : {v}");
+            assert!(self.mauvais().is_empty(), "{n} : {:?}", self.mauvais());
+            coupe(n);
+            let v = self.coffre.essayer_projet(&projet, NUIT);
+            let v = v.await.unwrap();
+            vus[2] += u32::from(v["resultat"] == "reporte");
+            assert!(
+                v["resultat"] != "echec" && v["mauvais"] != true,
+                "{n} : {v}"
+            );
+        }
+        assert!(vus.iter().all(|n| *n > 1), "{vus:?}");
+        std::fs::remove_file(&fil).unwrap();
+    }
+
     /// Codes et titres de ce qui ne va pas dans les essais.
     pub(super) fn mauvais(&self) -> Vec<Value> {
         let p = self.coffre.problemes().into_iter();
@@ -236,6 +272,39 @@ async fn altered_copy_is_a_failure() {
     let r = e.mise(NUIT + 1).await;
     assert!(matches!(r.resultat, Resultat::Echec(_)), "{r:?}");
     assert!(!e.mauvais()[0].to_string().contains("1970"));
+}
+
+/// Un disque débranché au milieu d'un essai ne dit rien de la copie : ni base, ni fichiers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disk_unplugged_midway_is_not_a_bad_copy() {
+    let e = Essais::new().await;
+    base(&e, FIDELE).await;
+    e.remplir("[sauvegarde]\nvers = [\"coffre\"]\n", 100_000)
+        .await;
+    // Plusieurs fichiers : les premiers reviennent, les autres non.
+    for n in 0..4u8 {
+        let f = e.page().with_file_name(n.to_string());
+        std::fs::write(f, vec![n; 1 << 20]).unwrap();
+    }
+    e.tout_copier().await;
+    e.debrancher_en_route(&e.depot()).await;
+    assert_eq!(e.mise(NUIT + 1).await.resultat, Resultat::Identique);
+}
+
+/// Le registre refuse l'image, ou elle ne tient pas sur le disque : la copie n'y est pour
+/// rien, seule ou dans son projet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_that_cannot_be_fetched_postpones() {
+    let e = Essais::new().await;
+    base(&e, FIDELE).await;
+    e.hote.sans_image.store(true, SeqCst);
+    let r = e.mise(NUIT).await;
+    assert!(reporte(&r).contains("R0838"), "{r:?}");
+    let projet = "m".parse().unwrap();
+    let v = e.coffre.essayer_projet(&projet, NUIT).await.unwrap();
+    assert_eq!(v["resultat"], "reporte", "{v}");
+    assert!(e.mauvais().is_empty() && e.coffre.projets_essayes().is_empty());
+    e.intacte();
 }
 
 /// Ni l'ordre des lignes, ni un export qui change à chaque fois, n'est un problème.

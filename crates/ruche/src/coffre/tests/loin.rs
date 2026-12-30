@@ -890,3 +890,13 @@ async fn file_trial_never_looks_like_a_copy() {
     assert!(vue > 100, "{vue}");
     assert_eq!(occupe, None);
 }
+
+/// Le disque de l'autre machine se débranche au milieu d'un essai : la copie n'y est pour rien.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_disk_unplugged_midway_is_not_a_bad_copy() {
+    let d = Deux::new().await;
+    std::fs::write(d.page(), hasard(100_000)).unwrap();
+    d.a.copier("site").await.unwrap();
+    base_de(&d.a, "cat > base", "loin", "bonjour\n").await;
+    d.a.debrancher_en_route(&d.depot()).await;
+}

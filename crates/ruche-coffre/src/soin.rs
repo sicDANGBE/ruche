@@ -11,7 +11,6 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ops::ControlFlow;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -126,7 +125,7 @@ impl Depot {
         clos?;
         for n in avant..neufs {
             if let Some(nom) = self.index.paquet(n as u32).copied() {
-                self.relire_paquet(&nom)?
+                self.relire_paquet(&nom, suivi)?
                     .then_some(())
                     .ok_or_else(|| CoffreError::Altere(chemin(&nom)))?;
             }
@@ -135,11 +134,20 @@ impl Depot {
     }
 
     /// Vrai si ce paquet a l'empreinte de son nom. Relu une fois avant de dire non.
-    fn relire_paquet(&self, nom: &Empreinte) -> Result<bool, CoffreError> {
+    fn relire_paquet(&self, nom: &Empreinte, suivi: Suivi<'_>) -> Result<bool, CoffreError> {
         let fichier = chemin(nom);
-        let une = || {
-            let mut tout = |_: &[u8]| ControlFlow::Continue(());
-            match empreinte(&*self.support, &fichier, &mut tout).map_err(lu(&fichier)) {
+        let mut une = || {
+            let mut arrete = false;
+            let mut tout = |_: &[u8]| {
+                let suite = suivi();
+                arrete = suite.is_break();
+                suite
+            };
+            let lue = empreinte(&*self.support, &fichier, &mut tout).map_err(lu(&fichier));
+            if arrete {
+                return Err(CoffreError::Annule);
+            }
+            match lue {
                 Ok(lue) => Ok(lue == *nom),
                 Err(e) if est_abime(&e) => Ok(false),
                 Err(e) => Err(e),
@@ -410,7 +418,7 @@ impl Depot {
             }
         }
         vu.bon = !douteux && vu.perdus.is_empty();
-        if vu.bon && !self.relire_paquet(&nom)? {
+        if vu.bon && !self.relire_paquet(&nom, suivi)? {
             vu.bon = false;
             self.index.noter_casse(n);
         }

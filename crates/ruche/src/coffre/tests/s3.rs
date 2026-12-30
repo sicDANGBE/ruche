@@ -448,3 +448,32 @@ async fn trial_moves_on_when_the_key_is_unreadable() {
     reporte(&l.e.mise(NUIT + 2).await);
     assert!(l.e.mauvais().is_empty());
 }
+
+/// Le stockage refuse tout à partir du milieu d'un essai : la copie n'y est pour rien. S'il ne
+/// refuse que les paquets, si.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_lost_midway_is_not_a_bad_copy() {
+    use faux_s3::Panne;
+    let l = Loin::new().await;
+    l.garni("site", &"bonjour".repeat(20_000)).await;
+    let site = cle_de("site");
+    let essayer = async |a| l.e.coffre.essayer_service(&site, None, a).await.unwrap();
+    l.faux.recues();
+    l.faux.panne("GET", "/data/", Panne::Statut(403), 1000);
+    let (v, ()) = tokio::join!(essayer(NUIT), async {
+        let vu = || {
+            let e = l.faux.etat();
+            e.recues.iter().any(|r| r.to_string().contains("/data/"))
+        };
+        while !vu() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        l.faux.panne("GET", "", Panne::Statut(403), 1000);
+    });
+    assert_eq!(v["resultat"], "reporte", "{v}");
+    assert!(super::relecture::codes(&l.e.coffre, "W1690").is_empty());
+    l.faux.etat().pannes.truncate(1);
+    // Une lecture coupée d'un S3 ne reprend que le lendemain.
+    let v = essayer(NUIT + super::horaire::JOUR).await;
+    assert_eq!(v["mauvais"], true, "{v}");
+}

@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, watch};
 
 use super::Echec;
+use super::banc::est_sans_image;
 use super::estimation::Mesurees;
 use super::etat::secondes;
 use super::horaire::{Horloge, RETOUR, change};
@@ -1251,4 +1252,5 @@ pub(super) fn reporte(e: &Echec) -> bool {
         || e.passager()
         || matches!(&*e.code, "R1726" | "R1727")
         || e.texte == PAS_FINI
+        || est_sans_image(e)
 }

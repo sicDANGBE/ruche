@@ -355,6 +355,13 @@ pub(super) struct Acces {
     pub(super) menage: watch::Sender<bool>,
 }
 
+impl Acces {
+    /// Vrai si une copie, une lecture ou un ménage le veut, en plus de `nous`.
+    pub(super) fn voulu(&self, nous: bool) -> bool {
+        *self.veulent.borrow() > usize::from(nous) || *self.menage.borrow()
+    }
+}
+
 /// Quelqu'un veut le disque : aucun ménage n'y commence, tant qu'on la garde.
 #[derive(Debug)]
 pub(super) struct Appel(watch::Sender<usize>);

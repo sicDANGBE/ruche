@@ -228,6 +228,21 @@ pub(crate) fn repond(
     })
 }
 
+/// Vrai si ce dépôt répond encore : sa configuration, ou une clé, se lit. Un disque débranché
+/// ou un stockage éteint refuse tout, et aucun refus ne dit alors rien d'une copie.
+pub fn repond_encore(support: &dyn Support) -> bool {
+    let lit = |nom: &str| {
+        let lu = support.derouler(nom, &mut |_| ControlFlow::Break(()));
+        // Coupé, c'est une réponse ; absent, non : le disque a peut-être été démonté.
+        lu.map_or_else(|e| abime(&e), |()| true)
+    };
+    let cles = || support.lister(CLES).unwrap_or_default().into_iter();
+    lit("config")
+        || cles()
+            .take(TEMOINS)
+            .any(|(n, _)| lit(&format!("{CLES}/{n}")))
+}
+
 fn un(
     support: &dyn Support,
     nom: &str,

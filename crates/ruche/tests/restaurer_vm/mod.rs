@@ -74,13 +74,10 @@ impl Essai {
             let l = std::fs::read_dir(d).into_iter().flatten().flatten();
             l.map(|e| e.path()).filter(|p| p.is_dir())
         };
-        // Le groupe des essais, vide, peut rester : lui seul a un point dans son nom.
-        let restees = dossiers(a_part).flat_map(|d| match d.extension() {
-            Some(_) => dossiers(d).collect(),
-            None => vec![d],
+        // Le groupe des essais part avec eux : la 0.5.0 ne sait pas le balayer.
+        attendre("groupe des essais effacé", || {
+            dossiers(a_part.clone()).next().is_none()
         });
-        let restees: Vec<_> = restees.collect();
-        assert!(restees.is_empty(), "{restees:?}");
     }
 }
 

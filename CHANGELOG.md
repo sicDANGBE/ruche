@@ -40,7 +40,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   comparée ; d'un service copié par ses fichiers, une part est relue. Le service n'est pas touché, et
   passe avant pour le processeur, la mémoire et le disque. Colonne ESSAI de `ruche sauvegarde` ; `R1687`,
   `W1688` et `W1689` disent une copie qui ne se recharge pas, qui diffère, ou pas essayée depuis deux
-  semaines. Un export qui change à chaque fois est dit « non comparable ».
+  semaines. Un disque débranché en route ou une image introuvable reporte l'essai, sans accuser la copie. Un
+  export qui change à chaque fois est dit « non comparable ».
   `sudo ruche sauvegarde essayer <service> -n <projet>` en lance un tout de suite, avec `--depuis <disque>`
   pour choisir la copie.
   [Référence](docs/reference-sauvegarde.md#lessai-de-chaque-semaine).

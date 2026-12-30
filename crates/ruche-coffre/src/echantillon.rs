@@ -293,7 +293,9 @@ impl Preleve {
             CoffreError::Support { cause, .. } => cause.kind() == absent,
             _ => false,
         };
-        if !manque && !est_abime(&e) {
+        // Le refus d'un disque qui ne rend plus rien ne dit rien de ce fichier.
+        let refus = matches!(e, CoffreError::Support { .. });
+        if (!manque && !est_abime(&e)) || (refus && !lecteur.repond()) {
             return Err(e);
         }
         let index = lecteur.index();

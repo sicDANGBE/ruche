@@ -788,12 +788,14 @@ réparée la nuit suivante, puis essayée de nouveau ; sinon, `W1690`.
 - **Reporté** s'il ne resterait pas 10 % de la mémoire libre, ou, la base écrite une seconde fois, 10 % du
   disque des volumes (20 Gio au plus). Si l'une ou l'autre vient à manquer en route, il s'arrête et rend tout.
   Des fichiers sont comparés sans rien écrire : un disque des volumes presque plein ne les gêne pas.
+  De même si le disque de sauvegarde n'est pas là, refuse l'accès ou cesse de répondre en route, si l'image du
+  service ne s'obtient pas, ou si l'essai n'a pas fini en 24 h (retenté le lendemain). Rien n'est alors dit de la
+  copie. Sinon, il est retenté après 1 h, puis de moins en moins souvent, au moins une fois par jour. Deux
+  semaines sans essai : `W1689`.
 - **Vos services d'abord** : processeur au poids le plus bas, et 64 Mio lus et autant d'écrits par seconde au
   plus sur le disque des volumes. Ce frein demande le contrôleur `io` des cgroups et un disque simple, comme
   `debit_disque` ; sinon, le journal dit « disque de l'essai non freiné » et l'essai a lieu quand même. Une vraie
   restauration n'est pas freinée. Un essai ne compte dans le quota d'aucune équipe.
-  De même si le disque de sauvegarde n'est pas là ou refuse l'accès, ou si l'essai n'a pas fini en 24 h
-  (retenté le lendemain). Sinon, il est retenté après 1 h, puis de moins en moins souvent, au moins une fois par jour. Deux semaines sans essai : `W1689`.
 - **Une base sur plusieurs disques** : chacun son tour. Celui dont la copie était mauvaise passe d'abord, une semaine
   sur deux, et toujours si vous lancez l'essai à la main. Une mauvaise copie reste dite tant qu'une autre du
   même disque n'est pas passée ; « non comparable » n'y suffit pas après un « contenu différent ».
@@ -1251,4 +1253,6 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1687` | la copie de cette base ne se recharge pas | corriger `export` ou `[load]`, recopier, puis `ruche sauvegarde essayer` ([détails](#lessai-de-chaque-semaine)) |
 | `W1688` | rechargée, la base ne donne pas le même export | comparer `export` et `[load]` ([détails](#lessai-de-chaque-semaine)) |
 | `W1689` | aucun essai depuis deux semaines | régler ce que dit le détail, ou `ruche sauvegarde essayer` |
+| `W1690` | un disque a abîmé des copies, et rien n'a pu tout réparer | regarder ce disque avec `smartctl -a`, recopier ce qui manque ([détails](#un-disque-qui-abîme-ses-copies)) |
+| `W1691` | un disque n'est plus relu depuis trente jours | le laisser branché quelques heures ; la relecture reprend seule ([détails](#un-disque-qui-abîme-ses-copies)) |
 | `R1750` | pas de copie : une restauration n'a pas fini de rendre les fichiers de ce service | attendre, `ruche status` dit combien ; ou `ruche restaurer <service> --renoncer` ([détails](#repartir-avant-la-fin)) |

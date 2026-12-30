@@ -97,10 +97,48 @@ pub struct Bancs {
     pub reseaux: PathBuf,
     /// Secrets des services.
     pub secrets: SecretReader,
+    /// Instances d'essai en cours, qui partagent un groupe.
+    essais: Arc<Mutex<usize>>,
+}
+
+/// Une instance d'essai, tant qu'elle n'est pas effacée. La dernière emporte leur groupe : la
+/// 0.5.0 ne saurait pas le balayer. Compté, il ne part pas pendant qu'une autre y entre.
+#[derive(Debug)]
+struct EnEssai(Arc<Mutex<usize>>, DebugRuntime);
+
+impl EnEssai {
+    fn new(essais: &Arc<Mutex<usize>>, rt: &DebugRuntime) -> Self {
+        *essais.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        EnEssai(essais.clone(), rt.clone())
+    }
+}
+
+impl Drop for EnEssai {
+    fn drop(&mut self) {
+        let mut n = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *n -= 1;
+        if *n == 0 {
+            self.1.retirer_groupes();
+        }
+    }
 }
 
 fn rate(e: impl std::fmt::Display) -> Echec {
     Echec::new("R1729", format!("instance à part : {e}"))
+}
+
+/// Début de ce que dit une image introuvable.
+const SANS_IMAGE: &str = "son image ne s'obtient pas";
+
+/// Le registre refuse, ou la place manque : rien n'a été lancé.
+pub(super) fn sans_image(e: impl std::fmt::Display) -> Echec {
+    Echec::new("R1729", format!("{SANS_IMAGE} : {e}"))
+}
+
+/// Vrai si l'instance n'a pas été lancée faute d'image. Une image obtenue, et mauvaise, est
+/// une autre erreur.
+pub(super) fn est_sans_image(e: &Echec) -> bool {
+    e.code == "R1729" && e.texte.starts_with(SANS_IMAGE)
 }
 
 /// Ce que l'instance reçoit : le service avec ses `config`, ses variables, et ses
@@ -151,6 +189,7 @@ impl Bancs {
             cgroup,
             reseaux: reseaux(data),
             secrets,
+            essais: Arc::default(),
         }
     }
 
@@ -187,6 +226,7 @@ impl Bancs {
         essai: bool,
     ) -> Result<Base, Echec> {
         let ou = if essai { Ou::Essai } else { Ou::Seul };
+        driver.obtenir(s).await.map_err(sans_image)?;
         let base = self.demarrer(driver, s, &volumes, plage, ou).await?;
         let max = patience(s);
         match base.attendre(s, Instant::now() + max).await {
@@ -214,6 +254,10 @@ impl Bancs {
         services: Vec<(ServiceSpec, Vec<(String, PathBuf)>)>,
         plage: UidRange,
     ) -> Result<Vec<Releve>, Echec> {
+        for (s, _) in &services {
+            let image = driver.obtenir(s).await;
+            image.map_err(|e| sans_image(format!("{} : {e}", s.name)))?;
+        }
         self.outil()?.creer_cgroups().map_err(rate)?;
         let net = driver.project_net(ns).await.map_err(rate)?;
         let noms = services.iter().map(|(s, _)| s.name.clone()).collect();
@@ -301,6 +345,7 @@ impl Bancs {
         let a = appreter(s, &self.secrets)?;
         let netns = Reseau::creer(link::netns_path(&self.reseaux, &id)).await?;
         let espace = netns.0.clone();
+        let essai = (!matches!(ou, Ou::Seul)).then(|| EnEssai::new(&self.essais, &rt));
         let mut base = Base {
             sonde: match ou {
                 // Comme en vrai : jointe de dehors, à son adresse.
@@ -308,6 +353,7 @@ impl Bancs {
                 Ou::Seul | Ou::Essai => (espace.clone(), Ipv4Addr::LOCALHOST),
             },
             netns: Some(netns),
+            essai,
             id,
             rt,
             _garde: None,
@@ -521,6 +567,7 @@ pub struct Base {
     rt: DebugRuntime,
     /// Vide une fois qu'elle est fermée.
     netns: Option<Reseau>,
+    essai: Option<EnEssai>,
     /// D'où la sonder, et à quelle adresse.
     sonde: (PathBuf, Ipv4Addr),
     /// La tue si le démon meurt.
@@ -530,8 +577,11 @@ pub struct Base {
 impl Drop for Base {
     fn drop(&mut self) {
         if let Some(netns) = self.netns.take() {
-            let (rt, id) = (self.rt.clone(), self.id.clone());
-            tokio::spawn(async move { fermer(&rt, &id, Some(netns)).await });
+            let (rt, id, essai) = (self.rt.clone(), self.id.clone(), self.essai.take());
+            tokio::spawn(async move {
+                fermer(&rt, &id, Some(netns)).await;
+                drop(essai);
+            });
         }
     }
 }
@@ -735,6 +785,22 @@ mod tests {
         ruche_config::load(Path::new("x.toml"), toml)
             .unwrap()
             .object
+    }
+
+    /// Le groupe des essais part avec le dernier, jamais sous un autre qui commence.
+    #[test]
+    fn trial_group_leaves_with_the_last_trial() {
+        let d = tempfile::tempdir().unwrap();
+        let groupe = d.path().join("cgroup/eq.essais");
+        std::fs::create_dir_all(&groupe).unwrap();
+        let racine = d.path().join("cgroup");
+        let rt = DebugRuntime::new(d.path().join("etat"), racine, "/bin/true").unwrap();
+        let essais = Arc::default();
+        let [un, deux] = [(); 2].map(|()| EnEssai::new(&essais, &rt));
+        drop(un);
+        assert!(groupe.exists());
+        drop(deux);
+        assert!(!groupe.exists());
     }
 
     #[test]

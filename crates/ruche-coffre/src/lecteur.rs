@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use crate::arbre::{Lecture, Noeud};
 use crate::index::{Index, Place};
 use crate::paquet::chemin;
+use crate::relecture::repond_encore;
 use crate::verrou::Verrou;
 use crate::{CoffreError, Depot, Empreinte, Sorte, Support};
 
@@ -136,6 +137,11 @@ impl<'d> Lecteur<'d> {
             let bloc = tranche.get(de..de + p.taille as usize);
             Ok(bloc.ok_or(io::ErrorKind::UnexpectedEof)?.to_vec())
         })
+    }
+
+    /// Vrai si le dépôt répond encore.
+    pub(crate) fn repond(&self) -> bool {
+        repond_encore(&*self.depot.support)
     }
 
     /// Octets demandés au dépôt depuis le début, utiles ou non.

@@ -670,6 +670,66 @@ async fn night_and_the_others_wait_for_each_other() {
     assert!(f.exists() && donnees(&e.depot()).len() > avant);
 }
 
+/// Le disque où la réparation cherche répond mal, et une copie le veut : elle n'attend pas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_to_the_source_disk_stops_a_repair() {
+    let e = Essais::new().await;
+    let second = tempfile::tempdir_in("/dev/shm").unwrap();
+    e.declarer_disque("second", second.path()).await;
+    e.remplir(DEUX, 3_000_000).await;
+    let c = e.regle(Delais {
+        muet: Duration::from_secs(60),
+        ..delais()
+    });
+    attendre_nuit(&c, JOUR).await;
+    gater(&e.depot());
+    let gel = second.path().join("gel");
+    std::fs::create_dir(&gel).unwrap();
+    let (ici, autre) = (c.menages.acces("coffre"), c.menages.acces("second"));
+    let mut range = ici.menage.subscribe();
+    let nuit = tokio::spawn({
+        let c = c.clone();
+        async move { c.nuit(JOUR + 30).await }
+    });
+    range.wait_for(|m| *m).await.unwrap();
+    let mut veulent = autre.veulent.subscribe();
+    veulent.wait_for(|n| *n == 1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let copie = c.menages.appeler("second");
+    let fini = tokio::time::timeout(Duration::from_secs(15), range.wait_for(|m| !*m));
+    let fini = fini.await.is_ok();
+    std::fs::remove_dir(&gel).unwrap();
+    drop(copie);
+    assert!(fini, "elle attend toujours");
+    nuit.await.unwrap();
+}
+
+/// Verrouillée au départ, une machine n'attend pas une heure de plus une fois ouverte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlocking_wakes_the_night() {
+    let e = Essais::new().await;
+    e.remplir("[sauvegarde]\nvers = [\"coffre\"]\n", 1000).await;
+    let ring = e.env.restarted();
+    let c = e.avec(ici(&e.env, &e.local, &e.audit), ring.clone());
+    let h = Fausse::new(JOUR * 86_400 + 3 * 3600);
+    let tache = tokio::spawn({
+        let c = c.clone();
+        async move { c.relire_la_nuit(&*h).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let fini = || {
+        let o = e.local.lire("coffre/relecture").unwrap();
+        o.is_some_and(|o| {
+            let v: Value = serde_json::from_slice(&o).unwrap();
+            v["finis"]["coffre"] == JOUR
+        })
+    };
+    assert!(!fini());
+    ring.unlock(&e.env.shares[..2]).unwrap();
+    attendre(fini).await;
+    tache.abort();
+}
+
 /// Une machine sans la confiance de tous, ou un disque que personne n'a confirmé ici : ses
 /// copies ne se relisent pas.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

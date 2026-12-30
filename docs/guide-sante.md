@@ -267,7 +267,7 @@ Dès qu'un disque de sauvegarde est déclaré. `ruche sauvegarde`, `ruche status
 - `W1688` : elle se recharge, mais la base obtenue ne donne plus le même export : `export` ou `[load]`
   oublie peut-être des données. Un export qui change à chaque fois n'alerte que s'il en manque nettement.
 - `W1689` : la copie d'un service n'a pas été essayée depuis deux semaines. Le détail dit pourquoi : mémoire ou
-  disque trop pleins, disque de sauvegarde absent ou qui refuse l'accès, copies trop fréquentes, Ruche verrouillé.
+  disque trop pleins, disque de sauvegarde absent ou qui refuse l'accès, image introuvable, copies trop fréquentes, Ruche verrouillé.
 - `W1690` : un disque a [abîmé des copies](reference-sauvegarde.md#un-disque-qui-abîme-ses-copies), et aucun
   autre disque n'a pu les réparer, ou pas encore. Le détail nomme les services et les copies touchés. Sur la machine qui
   prête son disque, il dit seulement combien de fichiers, et de quelle machine.

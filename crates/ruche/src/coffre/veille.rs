@@ -63,15 +63,30 @@ impl Surveille {
         })
     }
 
-    fn faire<T>(&self, f: impl FnOnce(&dyn Support) -> T) -> T {
+    fn support(&self) -> &dyn Support {
+        match &self.depot {
+            Depot::Ici(d) => d,
+            Depot::Loin(d) => d,
+            Depot::S3(d) => &**d,
+        }
+    }
+
+    fn faire<T>(
+        &self,
+        #[cfg_attr(not(test), allow(unused_variables))] nom: &str,
+        f: impl FnOnce(&dyn Support) -> io::Result<T>,
+    ) -> io::Result<T> {
         self.appels.compter(|| {
             #[cfg(test)]
-            super::tests::attendre_le_disque(&self.racine);
-            match &self.depot {
-                Depot::Ici(d) => f(d),
-                Depot::Loin(d) => f(d),
-                Depot::S3(d) => f(&**d),
+            {
+                super::tests::attendre_le_disque(&self.racine);
+                super::tests::debrancher(&self.racine, nom).map_err(|e| match self.depot {
+                    // Une machine ne dit que le texte d'une telle erreur.
+                    Depot::Loin(_) => io::Error::other(e.to_string()),
+                    _ => e,
+                })?;
             }
+            f(self.support())
         })
     }
 
@@ -98,47 +113,47 @@ impl Appels {
 
 impl Support for Surveille {
     fn ecrire(&self, nom: &str, octets: &[u8]) -> io::Result<()> {
-        self.faire(|d| d.ecrire(nom, octets))
+        self.faire(nom, |d| d.ecrire(nom, octets))
     }
     fn ecrire_neuf(&self, nom: &str, octets: &[u8]) -> io::Result<()> {
-        self.faire(|d| d.ecrire_neuf(nom, octets))
+        self.faire(nom, |d| d.ecrire_neuf(nom, octets))
     }
     fn lire(&self, nom: &str, debut: u64, taille: usize) -> io::Result<Vec<u8>> {
-        self.faire(|d| d.lire(nom, debut, taille))
+        self.faire(nom, |d| d.lire(nom, debut, taille))
     }
     fn lire_tout(&self, nom: &str, max: usize) -> io::Result<Vec<u8>> {
-        self.faire(|d| d.lire_tout(nom, max))
+        self.faire(nom, |d| d.lire_tout(nom, max))
     }
     fn derouler(
         &self,
         nom: &str,
         vu: &mut dyn FnMut(&[u8]) -> std::ops::ControlFlow<()>,
     ) -> io::Result<()> {
-        self.faire(|d| d.derouler(nom, vu))
+        self.faire(nom, |d| d.derouler(nom, vu))
     }
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>> {
-        self.faire(|d| d.lister(dossier))
+        self.faire(dossier, |d| d.lister(dossier))
     }
     fn date(&self, nom: &str) -> io::Result<SystemTime> {
-        self.faire(|d| d.date(nom))
+        self.faire(nom, |d| d.date(nom))
     }
     fn effacer(&self, nom: &str) -> io::Result<()> {
-        self.faire(|d| d.effacer(nom))
+        self.faire(nom, |d| d.effacer(nom))
     }
     fn deplacer(&self, de: &str, vers: &str) -> io::Result<()> {
-        self.faire(|d| d.deplacer(de, vers))
+        self.faire(de, |d| d.deplacer(de, vers))
     }
     fn effacer_vides(&self, dossier: &str) -> io::Result<()> {
-        self.faire(|d| d.effacer_vides(dossier))
+        self.faire(dossier, |d| d.effacer_vides(dossier))
     }
     fn nettoyer(&self) -> io::Result<()> {
-        self.faire(|d| d.nettoyer())
+        self.faire("", |d| d.nettoyer())
     }
     fn cache(&self) -> bool {
-        self.faire(|d| d.cache())
+        self.support().cache()
     }
     fn sans_cache(&self) {
-        self.faire(|d| d.sans_cache())
+        self.support().sans_cache()
     }
     fn garde(&self) -> bool {
         matches!(self.depot, Depot::Loin(_))

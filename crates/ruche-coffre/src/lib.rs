@@ -48,7 +48,7 @@ pub use menage::{Abime, Bilan, Bornes, Regle, Retire, Retreci, Tri};
 pub use recevoir::{
     DE_COTE, Depositaire, Droit, Horloge, Pas, Recu, Regles, Vue, mettre_de_cote, occupe, retenir,
 };
-pub use relecture::{NUITS, Relu, Ronde, lire_relus, noter_relus, relire, sonder};
+pub use relecture::{NUITS, Relu, Ronde, lire_relus, noter_relus, relire, repond_encore, sonder};
 pub use soin::{Chercheur, Lieu, Manque, Soin, paquets};
 pub use support::{Avance, Dossier, Support};
 pub use verrou::Jeton;

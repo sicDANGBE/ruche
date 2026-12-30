@@ -146,3 +146,13 @@ async fn second_ruche_is_told_to_take_its_own_export() {
     deux.poser(&export(&sien)).await;
     garni(&deux, "autre").await;
 }
+
+/// Le partage se coupe au milieu d'un essai : la copie n'y est pour rien.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn share_lost_midway_is_not_a_bad_copy() {
+    let e = Essais::new().await;
+    nas(&e).await;
+    garni(&e, &"bonjour".repeat(20_000)).await;
+    super::restaurer::base_vers(&e, "cat > base", "nas").await;
+    e.debrancher_en_route(&e.depot()).await;
+}

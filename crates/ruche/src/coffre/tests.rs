@@ -110,6 +110,23 @@ pub fn attendre_le_disque(depot: &Path) {
     }
 }
 
+/// Un fichier `debranche` à côté du dépôt : le disque rend encore autant de bouts de paquets
+/// qu'il le dit, puis plus rien, comme un disque débranché.
+pub fn debrancher(depot: &Path, nom: &str) -> std::io::Result<()> {
+    let fil = depot.with_file_name("debranche");
+    let Ok(reste) = std::fs::read_to_string(&fil) else {
+        return Ok(());
+    };
+    let reste: u32 = reste.trim().parse().unwrap_or(0);
+    if reste == 0 {
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    if nom.starts_with("data") {
+        std::fs::write(&fil, (reste - 1).to_string())?;
+    }
+    Ok(())
+}
+
 /// Un fichier `gel` à côté d'un volume : le disque des données ne répond plus.
 pub fn attendre_la_source(volume: &Path) {
     while volume.with_file_name("gel").exists() {
@@ -156,6 +173,8 @@ struct Faux {
     memoire: AtomicU64,
     /// Instances lancées à part.
     a_part: AtomicUsize,
+    /// Aucune image ne s'obtient.
+    sans_image: AtomicBool,
     /// Projets lancés à part.
     ensembles: Mutex<projet::Ensembles>,
     /// Fichier sans lequel `v` ne permet pas d'être prêt.
@@ -353,6 +372,9 @@ impl Hote for Arc<Faux> {
     ) -> BoxFuture<'a, Result<Box<dyn super::banc::Banc>, Echec>> {
         self.a_part.fetch_add(1, SeqCst);
         let v = volumes.dossiers[0].1.clone();
+        if self.sans_image.load(SeqCst) {
+            return Box::pin(async { Err(super::banc::sans_image("R0838")) });
+        }
         Box::pin(async move { Ok(Box::new(restaurer::FauxBanc(v)) as _) })
     }
 
@@ -361,6 +383,9 @@ impl Hote for Arc<Faux> {
         projet: &'a NamespacePath,
         services: Vec<(ServiceSpec, Volumes)>,
     ) -> BoxFuture<'a, Result<Vec<super::banc::Releve>, Echec>> {
+        if self.sans_image.load(SeqCst) {
+            return Box::pin(async { Err(super::banc::sans_image("R0838")) });
+        }
         Box::pin(projet::ensemble(self, projet, services))
     }
 }
